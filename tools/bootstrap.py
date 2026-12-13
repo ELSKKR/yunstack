@@ -531,6 +531,7 @@ def main(argv: list[str] | None = None) -> int:
 
     print("\n=== 下一步 ===")
     print(f'  1. 把 yunstack 裝成 Claude Code plugin（裝一次，之後每次開都在）：claude plugin marketplace add "{yunstack_posix}"，再執行 claude plugin install yunstack@yunstack；裝完重開 Claude Code')
+    print(f'     Antigravity：agy plugin install "{yunstack_posix}"（會自動轉成 agy 格式；git pull 更新後重跑一次）')
     print(f'  2. 執行設定面板完成專案設定：python "{yunstack_posix}/tools/settings_panel.py" --setup')
     print("  3. 或在 AI CLI 中執行 setup Skill 產生 AGENTS.md、CLAUDE.md、roles.yaml 與 constitution.md")
     return 1 if had_install_failure else 0

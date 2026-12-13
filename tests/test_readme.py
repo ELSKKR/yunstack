@@ -60,6 +60,7 @@ class TestReadmeConstraints(unittest.TestCase):
         paste = text.split("```text", 1)[1].split("```", 1)[0]
         self.assertIn("claude plugin marketplace add", paste)
         self.assertIn("claude plugin install yunstack@yunstack", paste)
+        self.assertIn("agy plugin install", paste)
         self.assertNotIn("<yunstack>", text, "README.md 不應依賴未解釋的 <yunstack> 佔位符")
 
 

@@ -19,8 +19,8 @@
 1. 若本機還沒有，請用 git clone https://github.com/ELSKKR/yunstack.git 下載到 ~/tools/yunstack（Windows 放到 $HOME\tools\yunstack）。
 2. 對目前專案執行安裝腳本（Windows 用 bootstrap.ps1 -Project .，macOS/Linux 用 bootstrap.sh --project .；若要一併裝缺少的工具可加 -InstallTools / --install-tools）。
 3. 若需要無人值守完成初始化設定，請執行 settings_panel.py --setup --apply（預設已自動對齊 git 主分支與單／雙引擎 roles.yaml）。
-4. 若本機有 Claude Code，執行 claude plugin marketplace add ~/tools/yunstack（Windows 用 $HOME\tools\yunstack）和 claude plugin install yunstack@yunstack，把 yunstack 的 Skill 永久裝進 Claude Code。
-5. 執行 doctor.py --level 1 --project . 確認健檢通過；最後提醒我重開 Claude Code（Skill 要重開才會出現），再告訴我怎麼開始第一個規格。
+4. 若本機有 Claude Code，執行 claude plugin marketplace add ~/tools/yunstack（Windows 用 $HOME\tools\yunstack）和 claude plugin install yunstack@yunstack，把 yunstack 的 Skill 永久裝進 Claude Code；若本機有 Antigravity（agy），再執行 agy plugin install ~/tools/yunstack（Windows 用 $HOME\tools\yunstack）。
+5. 執行 doctor.py --level 1 --project . 確認健檢通過；最後提醒我重開 Claude Code 或 agy（Skill 要重開才會出現），再告訴我怎麼開始第一個規格。
 ```
 
 ---
@@ -96,7 +96,12 @@ git clone https://github.com/ELSKKR/yunstack.git ~/tools/yunstack
      claude plugin install yunstack@yunstack
      ```
      （Windows PowerShell 把路徑換成 `"$HOME\tools\yunstack"`。`git pull` 更新後執行 `claude plugin marketplace update yunstack` 與 `claude plugin update yunstack@yunstack`。只想試用、不安裝：`claude --plugin-dir ~/tools/yunstack`，只對那一次啟動有效。）
-   - Antigravity（`agy`）或其他引擎：直接指示讀取 `~/tools/yunstack/skills/setup/SKILL.md` 與 `~/tools/yunstack/skills/yun-help/SKILL.md`。
+   - Antigravity（`agy`，裝一次即可，裝完重開 agy）：
+     ```bash
+     agy plugin install ~/tools/yunstack
+     ```
+     （會自動把 Claude 格式轉成 agy 格式；`git pull` 更新後重跑同一行。）
+   - 其他引擎：直接指示讀取 `~/tools/yunstack/skills/setup/SKILL.md` 與 `~/tools/yunstack/skills/yun-help/SKILL.md`。
 3. **完成專案設定（瀏覽器或無瀏覽器皆可）**：
    - 開啟本機瀏覽器設定面板完成選值設定：
      ```bash
