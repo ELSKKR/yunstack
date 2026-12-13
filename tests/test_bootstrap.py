@@ -180,6 +180,7 @@ class TestBootstrapWindowsPs1(unittest.TestCase):
 
             # Default mode MUST NOT install any external tool
             self.assertEqual(_read_calls(log_file), [], "不加全裝選項時不可執行任何外部工具安裝")
+            self.assertIn("claude plugin install yunstack@yunstack", out, "下一步要教永久安裝 plugin，不是只對一次啟動有效的 --plugin-dir")
 
             # Must list missing tools and Windows install commands
             self.assertIn("herdr", out)

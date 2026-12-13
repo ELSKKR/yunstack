@@ -530,7 +530,7 @@ def main(argv: list[str] | None = None) -> int:
         print("  [OK] 全部 5 項外部工具（git、herdr、gh、claude、agy）均已就緒")
 
     print("\n=== 下一步 ===")
-    print(f'  1. 在專案啟動 Claude Code 載入 yunstack：claude --plugin-dir "{yunstack_posix}"')
+    print(f'  1. 把 yunstack 裝成 Claude Code plugin（裝一次，之後每次開都在）：claude plugin marketplace add "{yunstack_posix}"，再執行 claude plugin install yunstack@yunstack；裝完重開 Claude Code')
     print(f'  2. 執行設定面板完成專案設定：python "{yunstack_posix}/tools/settings_panel.py" --setup')
     print("  3. 或在 AI CLI 中執行 setup Skill 產生 AGENTS.md、CLAUDE.md、roles.yaml 與 constitution.md")
     return 1 if had_install_failure else 0

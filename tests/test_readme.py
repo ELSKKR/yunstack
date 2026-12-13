@@ -56,6 +56,10 @@ class TestReadmeConstraints(unittest.TestCase):
         self.assertIn("git clone https://github.com/ELSKKR/yunstack", text)
         self.assertIn("貼給 AI", text)
         self.assertIn("--setup --apply", text)
+        # --plugin-dir only lasts one launch and an AI cannot relaunch itself, so the paste must install the plugin for good.
+        paste = text.split("```text", 1)[1].split("```", 1)[0]
+        self.assertIn("claude plugin marketplace add", paste)
+        self.assertIn("claude plugin install yunstack@yunstack", paste)
         self.assertNotIn("<yunstack>", text, "README.md 不應依賴未解釋的 <yunstack> 佔位符")
 
 

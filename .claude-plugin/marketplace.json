@@ -1,0 +1,13 @@
+{
+  "name": "yunstack",
+  "owner": {
+    "name": "YuN"
+  },
+  "plugins": [
+    {
+      "name": "yunstack",
+      "source": "./",
+      "description": "Spec-driven AI engineering workflow: configurable workflow.yaml, Herdr async orchestration, safety hooks, context hygiene."
+    }
+  ]
+}
