@@ -1,0 +1,3 @@
+# 開發期測試相依：pip install -r requirements-dev.txt
+hypothesis==6.170.33
+coverage==7.16.2  # 覆蓋率（.coveragerc 的 patch = subprocess 要 7.10 以上）

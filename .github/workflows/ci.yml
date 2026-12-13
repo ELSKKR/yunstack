@@ -1,0 +1,31 @@
+name: 'yunstack CI'
+on:
+  pull_request:
+    branches:
+      - 'main'
+  push:
+    branches:
+      - 'main'
+permissions:
+  contents: 'read'
+defaults:
+  run:
+    shell: 'bash'
+jobs:
+  ci:
+    runs-on: 'ubuntu-latest'
+    steps:
+      -
+        uses: 'actions/checkout@v5'
+      -
+        uses: 'actions/setup-python@v6'
+        with:
+          python-version: '3.13'
+      -
+        run: 'python -m pip install -r requirements-dev.txt'
+      -
+        run: 'python tools/parallel_unittest.py tests'
+      -
+        run: 'python tools/lint_context.py'
+      -
+        run: 'python tools/lint_context.py README.md'

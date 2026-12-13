@@ -1,0 +1,10 @@
+# 多帳號選配的設定範例：複製成專案的 .yunstack/accounts.local.yaml 再改（*.local.yaml 不進 git）。
+# readings_dir：狀態列寫入器寫讀數的資料夾；相對路徑以專案資料夾為準，沒寫就用 ~/.yunstack/usage。
+readings_dir: ~/.yunstack/usage
+accounts:  # 寫的順序就是同分時的優先順序
+  main:  # 帳號代號：英數、- 與 _；也是讀數檔名（main.json）
+    five_hour_threshold: 80  # 5 小時用量到這個百分比就不派它；沒寫 config_dir = 預設帳號
+    week_threshold: 95       # 選填：週用量到這個百分比就當週額度已滿、不派它，留緩衝；沒寫是 100
+  acc2:
+    config_dir: ~/.claude-acc2  # 這個帳號登入用的設定資料夾（CLAUDE_CONFIG_DIR）
+    five_hour_threshold: 80

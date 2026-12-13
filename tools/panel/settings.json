@@ -1,0 +1,1474 @@
+{
+ "pages": [
+  {
+   "id": "dispatch",
+   "title": {
+    "zh": "派工與帳號",
+    "en": "Dispatch & accounts"
+   },
+   "items": [
+    {
+     "path": "runtime.platform",
+     "kind": "choice",
+     "label": {
+      "zh": "派工平台",
+      "en": "Dispatch platform"
+     },
+     "help": {
+      "zh": "主 session 要不要把工作派出去、派給誰。",
+      "en": "Whether the main session hands work out, and to what."
+     },
+     "options": [
+      {
+       "value": "herdr",
+       "zh": "開新的 Claude session 去做，各自有完整對話，可以同時跑好幾個。",
+       "en": "Opens new sessions with their own full conversation; several can run at once."
+      },
+      {
+       "value": "none",
+       "zh": "不派工，主 session 自己從頭做到尾。",
+       "en": "No dispatch; the main session does everything itself."
+      },
+      {
+       "value": "subagent",
+       "zh": "用內建子代理做，做完把結果交回主 session。",
+       "en": "Built-in subagents do the work and hand results back to the main session."
+      }
+     ]
+    },
+    {
+     "path": "runtime.auto_handoff",
+     "kind": "bool",
+     "label": {
+      "zh": "自動換手",
+      "en": "Auto handoff"
+     },
+     "help": {
+      "zh": "主 session 做完一份規格後，要不要自動換一個新的 session 接手。",
+      "en": "Whether a fresh session takes over after each spec ships."
+     },
+     "options": [
+      {
+       "value": true,
+       "zh": "每份規格 ship 完，主 session 自動把工作交給新的 session。",
+       "en": "After each spec ships, the main session hands over to a new session."
+      },
+      {
+       "value": false,
+       "zh": "只提醒該換手，你說換才換。",
+       "en": "Only a reminder; it hands over when you say so."
+      }
+     ]
+    },
+    {
+     "path": "runtime.auto_trust_worktree",
+     "kind": "bool",
+     "label": {
+      "zh": "自動信任工作資料夾",
+      "en": "Auto-trust work folders"
+     },
+     "help": {
+      "zh": "派工開新資料夾時，要不要自動信任它。",
+      "en": "Whether new work folders are trusted automatically."
+     },
+     "options": [
+      {
+       "value": true,
+       "zh": "派工時自動把工作資料夾加進引擎的信任清單，不用你按。",
+       "en": "Work folders join the engine's trust list without asking you."
+      },
+      {
+       "value": false,
+       "zh": "每次派工都跳出信任提示，要你自己按同意。",
+       "en": "Every dispatch shows the trust prompt for you to accept."
+      }
+     ]
+    },
+    {
+     "path": "runtime.autocompact_tokens",
+     "kind": "number",
+     "label": {
+      "zh": "自動壓縮門檻",
+      "en": "Auto-compact threshold"
+     },
+     "help": {
+      "zh": "做事的 Claude session 用到這麼多 token 就自動壓縮對話，至少 100000。",
+      "en": "A working Claude session compacts its conversation at this many tokens; at least 100000."
+     }
+    },
+    {
+     "path": "engines.primary",
+     "kind": "choice",
+     "label": {
+      "zh": "主要引擎",
+      "en": "Primary engine"
+     },
+     "help": {
+      "zh": "主 session 用哪個 AI 引擎。",
+      "en": "Which AI engine the main session uses."
+     },
+     "options": [
+      {
+       "value": "antigravity",
+       "zh": "",
+       "en": ""
+      },
+      {
+       "value": "claude",
+       "zh": "",
+       "en": ""
+      }
+     ],
+     "nohelp": true
+    },
+    {
+     "path": "engines.workers",
+     "kind": "list",
+     "label": {
+      "zh": "可派的引擎",
+      "en": "Worker engines"
+     },
+     "help": {
+      "zh": "子 session 可以用哪些引擎；一行一個，名稱對應 engines/ 裡的檔名。",
+      "en": "Engines sub-sessions may use; one per line, named after the files in engines/."
+     },
+     "advanced": true
+    }
+   ]
+  },
+  {
+   "id": "review",
+   "title": {
+    "zh": "審查",
+    "en": "Review"
+   },
+   "items": [
+    {
+     "path": "review.acceptance",
+     "kind": "choice",
+     "label": {
+      "zh": "驗收方式",
+      "en": "Acceptance"
+     },
+     "help": {
+      "zh": "合併前那一次驗收怎麼做；這是唯一總開關，AI 審查不能整個關掉。",
+      "en": "How the one check before merge is done; the only master switch, and AI review cannot be turned off."
+     },
+     "options": [
+      {
+       "value": "both",
+       "zh": "先審程式碼，再照規格實際跑一遍。",
+       "en": "Review the code first, then run it against the spec."
+      },
+      {
+       "value": "code",
+       "zh": "AI 審程式碼差異。",
+       "en": "AI reviews the code diff."
+      },
+      {
+       "value": "result",
+       "zh": "不看程式碼，只照規格實際跑；改動含可讀的程式碼或設定檔時，ship 會自動補審。",
+       "en": "Only run it against the spec without reading code; ship adds a code review when readable code or config changed."
+      }
+     ]
+    },
+    {
+     "path": "review.depth",
+     "kind": "choice",
+     "label": {
+      "zh": "審查深度",
+      "en": "Review depth"
+     },
+     "help": {
+      "zh": "每次審查派哪一級的審查崗位；standard 只有手動選才會用到。",
+      "en": "Which level of reviewers each review sends; standard is only used when picked by hand."
+     }
+    },
+    {
+     "path": "review.deep_over_lines",
+     "kind": "number",
+     "label": {
+      "zh": "超過幾行升 deep",
+      "en": "Deep over N lines"
+     },
+     "help": {
+      "zh": "by-risk 時改動超過這麼多行就升 deep（不算自動產生的檔）；留空＝關閉，只看敏感檔。",
+      "en": "With by-risk, a change over this many lines goes deep (generated files excluded); empty = off, only sensitive files count."
+     }
+    },
+    {
+     "path": "review.human_merge_gate",
+     "kind": "choice",
+     "label": {
+      "zh": "要人看過才合併",
+      "en": "Human merge gate"
+     },
+     "help": {
+      "zh": "哪些 PR 合併前一定要人看過。",
+      "en": "Which PRs a person must see before merge."
+     },
+     "options": [
+      {
+       "value": "all-prs",
+       "zh": "每個 PR 合併前都等你點頭。",
+       "en": "Every PR waits for your OK before merge."
+      },
+      {
+       "value": "release-only",
+       "zh": "平常 PR 自己合，只有發布給別人用的那個等你測。",
+       "en": "Normal PRs merge themselves; only the release waits for your test."
+      },
+      {
+       "value": "ui-and-risk",
+       "zh": "畫面操作變、花真錢、動使用者資料等高風險的 PR 才等你。",
+       "en": "Only risky PRs wait: UI changes, real money, user data."
+      },
+      {
+       "value": "upstream-pr",
+       "zh": "在自己 fork 裡自己合，只有送給原作者的 PR 送出前等你看。",
+       "en": "Merges freely in your fork; only the PR to upstream waits for you."
+      }
+     ]
+    },
+    {
+     "path": "review.completion_report",
+     "kind": "bool",
+     "label": {
+      "zh": "完成報告",
+      "en": "Completion report"
+     },
+     "help": {
+      "zh": "ship 合併前要不要做完成報告：白話總覽、report.html、你回 OK 時記下的 commit。",
+      "en": "Whether ship makes the completion report before merging: plain overview, report.html, and the commit recorded at your OK."
+     },
+     "options": [
+      {
+       "value": true,
+       "zh": "三樣都做；合併前由程式檢查，缺一樣就不准合併。",
+       "en": "All three are made; a program checks them before merging and refuses if one is missing."
+      },
+      {
+       "value": false,
+       "zh": "三樣都不做，也不因為缺它們擋合併。",
+       "en": "None of the three is made, and their absence never blocks a merge."
+      }
+     ]
+    },
+    {
+     "path": "review.max_rounds",
+     "kind": "number",
+     "label": {
+      "zh": "最多審幾輪",
+      "en": "Max review rounds"
+     },
+     "help": {
+      "zh": "審查到第幾輪還沒過就停下來，請主 session 重想做法。",
+      "en": "After this many failed rounds the review stops and the main session rethinks."
+     },
+     "advanced": true
+    },
+    {
+     "path": "review.sensitive_paths",
+     "kind": "list",
+     "label": {
+      "zh": "敏感檔",
+      "en": "Sensitive paths"
+     },
+     "help": {
+      "zh": "改到這些檔（glob，一行一個）時 by-risk 升 deep，ship 也一定列進「等你測」。",
+      "en": "Changing these files (globs, one per line) makes by-risk go deep, and ship always lists them for you to test."
+     },
+     "advanced": true
+    },
+    {
+     "path": "review.static_analysis",
+     "kind": "list",
+     "label": {
+      "zh": "靜態分析工具",
+      "en": "Static analysis"
+     },
+     "help": {
+      "zh": "審查時一起讀結果的分析工具，名稱對應 analyzers/ 裡的檔名；一行一個。",
+      "en": "Analyzers whose results the review reads, named after files in analyzers/; one per line."
+     },
+     "advanced": true
+    },
+    {
+     "path": "review.blackbox.hidden_files",
+     "kind": "list",
+     "label": {
+      "zh": "結果驗收看不到的檔",
+      "en": "Files hidden from blackbox"
+     },
+     "help": {
+      "zh": "blackbox_tester 不准讀的檔（例：proof.md），一行一個。",
+      "en": "Files blackbox_tester may not read (e.g. proof.md), one per line."
+     },
+     "advanced": true
+    },
+    {
+     "path": "review.blackbox.read_allow",
+     "kind": "list",
+     "label": {
+      "zh": "結果驗收可讀的檔",
+      "en": "Files blackbox may read"
+     },
+     "help": {
+      "zh": "blackbox_tester 除了規格以外可以讀的檔（glob），一行一個。",
+      "en": "Files besides the spec that blackbox_tester may read (globs), one per line."
+     },
+     "advanced": true
+    }
+   ]
+  },
+  {
+   "id": "roles",
+   "title": {
+    "zh": "崗位與模型",
+    "en": "Roles & models"
+   },
+   "items": []
+  },
+  {
+   "id": "safety",
+   "title": {
+    "zh": "安全",
+    "en": "Safety"
+   },
+   "items": [
+    {
+     "path": "safety_hooks.protected_paths",
+     "kind": "list",
+     "label": {
+      "zh": "受保護的檔",
+      "en": "Protected paths"
+     },
+     "help": {
+      "zh": "用指令或編輯工具改到這些檔時照 protected_paths 規則處理；一行一個。",
+      "en": "Changing these files by command or edit tool follows the protected_paths rule; one per line."
+     },
+     "advanced": true
+    },
+    {
+     "path": "safety_hooks.blocked_branches",
+     "kind": "list",
+     "label": {
+      "zh": "封鎖分支",
+      "en": "Blocked branches"
+     },
+     "help": {
+      "zh": "push 到這些分支照 push_blocked_branch 規則處理；一行一個。",
+      "en": "Pushing to these branches follows the push_blocked_branch rule; one per line."
+     },
+     "advanced": true
+    },
+    {
+     "path": "safety_hooks.blocked_remotes",
+     "kind": "list",
+     "label": {
+      "zh": "封鎖遠端",
+      "en": "Blocked remotes"
+     },
+     "help": {
+      "zh": "push 到這些遠端（例：upstream）照 push_blocked_remote 規則處理；一行一個。",
+      "en": "Pushing to these remotes (e.g. upstream) follows the push_blocked_remote rule; one per line."
+     },
+     "advanced": true
+    },
+    {
+     "path": "safety_hooks.custom",
+     "kind": "records",
+     "label": {
+      "zh": "自訂規則",
+      "en": "Custom rules"
+     },
+     "help": {
+      "zh": "自己加的規則：指令符合 match（正規表示式）時照 action 處理，並顯示 reason。",
+      "en": "Your own rules: a command matching match (a regex) gets action, with reason shown."
+     },
+     "advanced": true,
+     "fields": [
+      {
+       "key": "match",
+       "zh": "match（正規表示式）",
+       "en": "match (regex)"
+      },
+      {
+       "key": "reason",
+       "zh": "reason（原因）",
+       "en": "reason"
+      },
+      {
+       "key": "action",
+       "zh": "action（block／ask／off）",
+       "en": "action (block/ask/off)"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "testing",
+   "title": {
+    "zh": "測試與 CI",
+    "en": "Tests & CI"
+   },
+   "items": [
+    {
+     "path": "verification.stop_hook",
+     "kind": "bool",
+     "label": {
+      "zh": "回合結束跑檢查",
+      "en": "Checks at end of turn"
+     },
+     "help": {
+      "zh": "Claude 結束回合前要不要先跑檢查。",
+      "en": "Whether Claude runs the checks before ending a turn."
+     },
+     "options": [
+      {
+       "value": true,
+       "zh": "Claude 每次要結束回合前，先跑一遍 verification 的檢查指令，沒過不能停。",
+       "en": "Before each turn ends, Claude runs the checks and cannot stop until they pass."
+      },
+      {
+       "value": false,
+       "zh": "回合結束不自動跑檢查。",
+       "en": "No checks at the end of a turn."
+      }
+     ]
+    },
+    {
+     "path": "verification.checks",
+     "kind": "list",
+     "label": {
+      "zh": "檢查指令",
+      "en": "Check commands"
+     },
+     "help": {
+      "zh": "驗證時要跑的指令，一行一個；全部通過才算過。",
+      "en": "Commands run to verify, one per line; all must pass."
+     }
+    },
+    {
+     "path": "verification.slow_checks",
+     "kind": "checks",
+     "label": {
+      "zh": "慢的檢查",
+      "en": "Slow checks"
+     },
+     "help": {
+      "zh": "檢查清單上標「慢」的，只在 ship 和 CI 跑，每回合不跑。",
+      "en": "Checks marked slow only run in ship and CI, not every turn."
+     }
+    },
+    {
+     "path": "testing.sandbox_level",
+     "kind": "choice",
+     "label": {
+      "zh": "沙盒等級",
+      "en": "Sandbox level"
+     },
+     "help": {
+      "zh": "規格裡的操作情境由誰、在哪裡測。",
+      "en": "Who tests the spec scenarios, and where."
+     },
+     "options": [
+      {
+       "value": "L0",
+       "zh": "只跑單元測試，不跑操作情境；情境全部等人驗收。",
+       "en": "Unit tests only; people accept every scenario."
+      },
+      {
+       "value": "L1",
+       "zh": "在隔離環境跑指令看輸出。",
+       "en": "Commands run in an isolated environment and the output is checked."
+      },
+      {
+       "value": "L2",
+       "zh": "加上無頭瀏覽器開網頁、截圖比對。",
+       "en": "Adds a headless browser that opens pages and compares screenshots."
+      },
+      {
+       "value": "L3",
+       "zh": "沒有自動情境，由人實際操作測。",
+       "en": "No automated scenarios; a person tests by hand."
+      }
+     ]
+    },
+    {
+     "path": "testing.quickstart_required",
+     "kind": "bool",
+     "label": {
+      "zh": "要寫快速上手",
+      "en": "Quickstart required"
+     },
+     "help": {
+      "zh": "交付時要不要附快速上手說明。",
+      "en": "Whether delivery includes a quickstart."
+     },
+     "options": [
+      {
+       "value": true,
+       "zh": "交付時一定要附讓人照著跑起來的快速上手說明。",
+       "en": "Delivery must include a quickstart anyone can follow."
+      },
+      {
+       "value": false,
+       "zh": "不強制寫快速上手說明。",
+       "en": "No quickstart required."
+      }
+     ]
+    },
+    {
+     "path": "testing.spec_check_in_ci",
+     "kind": "bool",
+     "label": {
+      "zh": "CI 檢查規格",
+      "en": "Spec check in CI"
+     },
+     "help": {
+      "zh": "CI 要不要順便檢查規格格式。",
+      "en": "Whether CI also checks the spec format."
+     },
+     "options": [
+      {
+       "value": true,
+       "zh": "CI 跑的時候順便檢查這個分支的規格格式。",
+       "en": "CI checks this branch's spec format too."
+      },
+      {
+       "value": false,
+       "zh": "CI 不檢查規格格式。",
+       "en": "CI does not check specs."
+      }
+     ]
+    },
+    {
+     "path": "cicd.tier",
+     "kind": "choice",
+     "label": {
+      "zh": "CI 等級",
+      "en": "CI tier"
+     },
+     "help": {
+      "zh": "產生的 CI 要做多少事。",
+      "en": "How much the generated CI does."
+     },
+     "options": [
+      {
+       "value": "deep",
+       "zh": "PR 跑 Fast Gate，主幹和每週排程再跑 Deep Gate 深度掃描。",
+       "en": "PRs run the Fast Gate; main and a weekly schedule also run the Deep Gate."
+      },
+      {
+       "value": "diff-gate",
+       "zh": "只跑 Fast Gate，只判這個分支的 commit。",
+       "en": "Fast Gate only, judging only this branch's commits."
+      },
+      {
+       "value": "fast",
+       "zh": "每個 PR 跑 Fast Gate 快速檢查。",
+       "en": "Every PR runs the Fast Gate."
+      },
+      {
+       "value": "full-cd",
+       "zh": "Fast Gate、Deep Gate 都跑，再加自動部署。",
+       "en": "Fast and Deep Gates, plus automatic deploy."
+      },
+      {
+       "value": "off",
+       "zh": "不產生 CI。",
+       "en": "No CI is generated."
+      },
+      {
+       "value": "upstream-only",
+       "zh": "不加任何 CI，交給原專案自己的 CI。",
+       "en": "No CI added; the upstream project's CI decides."
+      }
+     ]
+    },
+    {
+     "path": "cicd.trigger",
+     "kind": "choice",
+     "label": {
+      "zh": "CI 觸發時機",
+      "en": "CI trigger"
+     },
+     "help": {
+      "zh": "CI 什麼時候跑。",
+      "en": "When CI runs."
+     },
+     "options": [
+      {
+       "value": "every-push",
+       "zh": "每次 push 都跑 CI。",
+       "en": "CI runs on every push."
+      },
+      {
+       "value": "pr-and-main",
+       "zh": "只在開 PR 和主幹更新時跑 CI。",
+       "en": "CI runs only for PRs and main updates."
+      }
+     ]
+    },
+    {
+     "path": "cicd.coverage_min_pct",
+     "kind": "number",
+     "label": {
+      "zh": "最低覆蓋率",
+      "en": "Minimum coverage"
+     },
+     "help": {
+      "zh": "測試覆蓋率低於這個百分比 CI 就失敗；0 表示不檢查。",
+      "en": "CI fails below this coverage percent; 0 = not checked."
+     }
+    },
+    {
+     "path": "verification.check_timeout_seconds",
+     "kind": "number",
+     "label": {
+      "zh": "檢查逾時秒數",
+      "en": "Check timeout (seconds)"
+     },
+     "help": {
+      "zh": "每條檢查指令最多跑幾秒，超過就停掉算失敗。",
+      "en": "Longest a check may run before it is stopped and fails."
+     },
+     "advanced": true
+    },
+    {
+     "path": "verification.max_failures",
+     "kind": "number",
+     "label": {
+      "zh": "連續失敗上限",
+      "en": "Max failures in a row"
+     },
+     "help": {
+      "zh": "檢查連續失敗幾次就停下來找人，1 到 10。",
+      "en": "After this many failures in a row, stop and ask a person; 1 to 10."
+     },
+     "advanced": true
+    },
+    {
+     "path": "verification.no_tests_reason",
+     "kind": "text",
+     "label": {
+      "zh": "沒有測試的原因",
+      "en": "Why there are no tests"
+     },
+     "help": {
+      "zh": "專案沒有測試指令時，寫明為什麼；有測試就留空。",
+      "en": "When the project has no test command, say why; leave empty when it has tests."
+     },
+     "advanced": true
+    },
+    {
+     "path": "verification.review_rules_ref",
+     "kind": "text",
+     "label": {
+      "zh": "審查規則的分支",
+      "en": "Review rules branch"
+     },
+     "help": {
+      "zh": "審查時讀哪個分支的 REVIEW.md；留空＝主幹分支。",
+      "en": "Which branch's REVIEW.md the review reads; empty = the main branch."
+     },
+     "advanced": true
+    },
+    {
+     "path": "cicd.quality_gate.provider",
+     "kind": "choice",
+     "label": {
+      "zh": "品質門檻服務",
+      "en": "Quality gate service"
+     },
+     "help": {
+      "zh": "CI 用哪個外部服務檢查程式品質。",
+      "en": "Which outside service checks code quality in CI."
+     },
+     "options": [
+      {
+       "value": "codacy",
+       "zh": "用 Codacy 檢查。",
+       "en": "Codacy checks the code."
+      },
+      {
+       "value": "codeql",
+       "zh": "用 GitHub CodeQL 檢查。",
+       "en": "GitHub CodeQL checks the code."
+      },
+      {
+       "value": "none",
+       "zh": "不接外部品質服務。",
+       "en": "No outside quality service."
+      },
+      {
+       "value": "sonarcloud",
+       "zh": "用 SonarCloud 檢查。",
+       "en": "SonarCloud checks the code."
+      }
+     ],
+     "advanced": true
+    },
+    {
+     "path": "cicd.quality_gate.fail_on_missing_token",
+     "kind": "bool",
+     "label": {
+      "zh": "沒設權杖就失敗",
+      "en": "Fail without token"
+     },
+     "help": {
+      "zh": "品質服務的權杖沒設時，CI 要不要失敗。",
+      "en": "Whether CI fails when the quality service token is missing."
+     },
+     "options": [
+      {
+       "value": true,
+       "zh": "沒設權杖 CI 就失敗，提醒你去設。",
+       "en": "CI fails without the token, reminding you to set it."
+      },
+      {
+       "value": false,
+       "zh": "沒設權杖就跳過品質檢查。",
+       "en": "Without the token the quality check is skipped."
+      }
+     ],
+     "advanced": true
+    },
+    {
+     "path": "cicd.quality_gate.allow_small_fix_without_spec",
+     "kind": "bool",
+     "label": {
+      "zh": "小修不用規格",
+      "en": "Small fixes need no spec"
+     },
+     "help": {
+      "zh": "很小的修正能不能不寫規格就過品質門檻。",
+      "en": "Whether tiny fixes pass the quality gate without a spec."
+     },
+     "options": [
+      {
+       "value": true,
+       "zh": "小修正不用規格也能過。",
+       "en": "Small fixes pass without a spec."
+      },
+      {
+       "value": false,
+       "zh": "每個改動都要有規格。",
+       "en": "Every change needs a spec."
+      }
+     ],
+     "advanced": true
+    },
+    {
+     "path": "cicd.quality_gate.coverage_commands",
+     "kind": "list",
+     "label": {
+      "zh": "產生覆蓋率的指令",
+      "en": "Coverage commands"
+     },
+     "help": {
+      "zh": "品質掃描前先跑這些指令產生覆蓋率報告；一行一個，可留空。",
+      "en": "Commands that produce the coverage report before the quality scan; one per line, may be empty."
+     },
+     "advanced": true
+    }
+   ]
+  },
+  {
+   "id": "modules",
+   "title": {
+    "zh": "零件",
+    "en": "Modules"
+   },
+   "items": [
+    {
+     "path": "modules.decision-rules",
+     "kind": "bool",
+     "label": {
+      "zh": "decision-rules",
+      "en": "decision-rules"
+     },
+     "help": {
+      "zh": "遇到分岔點時怎麼決定、留紀錄。",
+      "en": "How forks in the road are decided and recorded."
+     },
+     "options": [
+      {
+       "value": true,
+       "zh": "遇到分岔點照決策分流規則決定並留紀錄。",
+       "en": "Forks follow the decision rules and leave a record."
+      },
+      {
+       "value": false,
+       "zh": "不載入 decision-rules，分岔點由當下的 session 自己判斷。",
+       "en": "decision-rules is not loaded. The session decides forks on its own."
+      }
+     ]
+    },
+    {
+     "path": "modules.proof",
+     "kind": "bool",
+     "label": {
+      "zh": "proof",
+      "en": "proof"
+     },
+     "help": {
+      "zh": "完成條件要不要交證據。",
+      "en": "Whether done conditions need evidence."
+     },
+     "options": [
+      {
+       "value": true,
+       "zh": "每條完成條件都要附證據（指令輸出、截圖等）。",
+       "en": "Every done condition needs evidence (command output, screenshots)."
+      },
+      {
+       "value": false,
+       "zh": "不載入 proof，完成時不強制附證據。",
+       "en": "proof is not loaded. Evidence is not required."
+      }
+     ]
+    },
+    {
+     "path": "modules.test-integrity",
+     "kind": "bool",
+     "label": {
+      "zh": "test-integrity",
+      "en": "test-integrity"
+     },
+     "help": {
+      "zh": "寫測試、改測試時防假綠燈的規則。",
+      "en": "Rules against fake green tests when writing or changing tests."
+     },
+     "options": [
+      {
+       "value": true,
+       "zh": "寫測試、改測試要照防假綠燈的規則。",
+       "en": "Writing or changing tests follows the anti-fake-green rules."
+      },
+      {
+       "value": false,
+       "zh": "不載入 test-integrity，沒有防假綠燈的額外規則。",
+       "en": "test-integrity is not loaded. No extra anti-fake-green rules."
+      }
+     ]
+    },
+    {
+     "path": "modules.tdd",
+     "kind": "bool",
+     "label": {
+      "zh": "tdd",
+      "en": "tdd"
+     },
+     "help": {
+      "zh": "要不要先寫會失敗的測試再實作。",
+      "en": "Whether a failing test comes before the code."
+     },
+     "options": [
+      {
+       "value": true,
+       "zh": "寫程式先寫會失敗的測試（紅燈），再實作轉綠。",
+       "en": "Write a failing test (red) first, then make it green."
+      },
+      {
+       "value": false,
+       "zh": "不載入 tdd，不要求先寫測試。",
+       "en": "tdd is not loaded. Tests first is not required."
+      }
+     ]
+    },
+    {
+     "path": "modules.advisor",
+     "kind": "bool",
+     "label": {
+      "zh": "advisor",
+      "en": "advisor"
+     },
+     "help": {
+      "zh": "分岔點能不能問顧問。",
+      "en": "Whether forks may ask the advisor."
+     },
+     "options": [
+      {
+       "value": true,
+       "zh": "遇到分岔點可以問顧問聽第二意見。",
+       "en": "Forks may ask the advisor for a second opinion."
+      },
+      {
+       "value": false,
+       "zh": "不載入 advisor，不問顧問。",
+       "en": "advisor is not loaded. The advisor is not asked."
+      }
+     ]
+    },
+    {
+     "path": "modules.experiment-rules",
+     "kind": "bool",
+     "label": {
+      "zh": "experiment-rules",
+      "en": "experiment-rules"
+     },
+     "help": {
+      "zh": "能用資料比高下的題目怎麼做。",
+      "en": "How questions that data can settle are run."
+     },
+     "options": [
+      {
+       "value": true,
+       "zh": "能用資料比高下的題目走實驗單，不縮水。",
+       "en": "Questions data can settle go through an experiment sheet, in full."
+      },
+      {
+       "value": false,
+       "zh": "不載入 experiment-rules，沒有實驗單規則。",
+       "en": "experiment-rules is not loaded. No experiment sheet rules."
+      }
+     ]
+    },
+    {
+     "path": "modules.git-pr",
+     "kind": "bool",
+     "label": {
+      "zh": "git-pr",
+      "en": "git-pr"
+     },
+     "help": {
+      "zh": "push、開 PR、合併時的規則。",
+      "en": "Rules for push, opening PRs and merging."
+     },
+     "options": [
+      {
+       "value": true,
+       "zh": "push、開 PR、合併照 git-pr 規則。",
+       "en": "Push, PRs and merges follow the git-pr rules."
+      },
+      {
+       "value": false,
+       "zh": "不載入 git-pr，沒有 PR 專用規則。",
+       "en": "git-pr is not loaded. No PR-specific rules."
+      }
+     ]
+    },
+    {
+     "path": "modules.ci-gate",
+     "kind": "bool",
+     "label": {
+      "zh": "ci-gate",
+      "en": "ci-gate"
+     },
+     "help": {
+      "zh": "設定 CI、合併與品質門檻時的規則。",
+      "en": "Rules for CI, merging and quality gates."
+     },
+     "options": [
+      {
+       "value": true,
+       "zh": "設定 CI 和品質門檻時照 ci-gate 規則。",
+       "en": "CI and quality gates follow the ci-gate rules."
+      },
+      {
+       "value": false,
+       "zh": "不載入 ci-gate，沒有 CI 門檻規則。",
+       "en": "ci-gate is not loaded. No CI gate rules."
+      }
+     ]
+    },
+    {
+     "path": "modules.rule-maintenance",
+     "kind": "bool",
+     "label": {
+      "zh": "rule-maintenance",
+      "en": "rule-maintenance"
+     },
+     "help": {
+      "zh": "新增或改寫規則時規則該放哪。",
+      "en": "Where a new or rewritten rule belongs."
+     },
+     "options": [
+      {
+       "value": true,
+       "zh": "新增或改寫規則時照規則維護的規定放。",
+       "en": "New or rewritten rules are placed by the rule-maintenance rules."
+      },
+      {
+       "value": false,
+       "zh": "不載入 rule-maintenance，沒有規則維護的規定。",
+       "en": "rule-maintenance is not loaded. No rule-maintenance rules."
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "other",
+   "title": {
+    "zh": "Git 與其他",
+    "en": "Git & more"
+   },
+   "items": [
+    {
+     "path": "ui.language",
+     "kind": "choice",
+     "label": {
+      "zh": "介面語言",
+      "en": "Language"
+     },
+     "help": {
+      "zh": "這個面板用哪種語言；沒設時跟著瀏覽器。",
+      "en": "The language of this panel; unset follows the browser."
+     },
+     "options": [
+      {
+       "value": "zh-TW",
+       "zh": "繁體中文。",
+       "en": "Traditional Chinese."
+      },
+      {
+       "value": "en",
+       "zh": "English。",
+       "en": "English."
+      }
+     ]
+    },
+    {
+     "path": "git.remote_mode",
+     "kind": "choice",
+     "label": {
+      "zh": "遠端模式",
+      "en": "Remote mode"
+     },
+     "help": {
+      "zh": "這個專案怎麼和遠端 repo 往來。",
+      "en": "How this project works with remote repos."
+     },
+     "options": [
+      {
+       "value": "local-only",
+       "zh": "沒有遠端，只在本機 commit。",
+       "en": "No remote; commits stay on this machine."
+      },
+      {
+       "value": "pr-workflow",
+       "zh": "推到自己的遠端，開 PR 合併。",
+       "en": "Push to your own remote and merge by PR."
+      },
+      {
+       "value": "upstream-fork",
+       "zh": "在 fork 上做，給別人的專案送 PR。",
+       "en": "Work in a fork and send PRs to someone else's project."
+      }
+     ]
+    },
+    {
+     "path": "git.main_branch",
+     "kind": "text",
+     "label": {
+      "zh": "主幹分支名",
+      "en": "Main branch"
+     },
+     "help": {
+      "zh": "主幹分支叫什麼，例如 main；安全規則、CI、規格檢查都讀它。",
+      "en": "The main branch name, e.g. main; safety rules, CI and spec checks read it."
+     }
+    },
+    {
+     "path": "git.open_as_draft",
+     "kind": "bool",
+     "label": {
+      "zh": "PR 開成草稿",
+      "en": "Open PRs as drafts"
+     },
+     "help": {
+      "zh": "開 PR 時要不要先開成草稿。",
+      "en": "Whether PRs open as drafts."
+     },
+     "options": [
+      {
+       "value": true,
+       "zh": "ship 開 PR 時先開成草稿，準備好再轉正式。",
+       "en": "Ship opens drafts and marks them ready later."
+      },
+      {
+       "value": false,
+       "zh": "ship 開 PR 直接開成正式 PR。",
+       "en": "Ship opens ready PRs."
+      }
+     ]
+    },
+    {
+     "path": "retro.auto_run",
+     "kind": "bool",
+     "label": {
+      "zh": "合併後自動複盤",
+      "en": "Auto-run retro after merge"
+     },
+     "help": {
+      "zh": "規格合併後要不要自動派寫複盤報告的崗位（retro_writer）；關掉時你主動要求才跑。",
+      "en": "Whether to send retro_writer automatically after a spec merges; when off, it runs only when you ask."
+     },
+     "options": [
+      {
+       "value": true,
+       "zh": "規格合併檢查會提醒合併後自動派 retro_writer 寫 5 節複盤報告。",
+       "en": "Merge readiness reminds you to send retro_writer automatically after merging."
+      },
+      {
+       "value": false,
+       "zh": "不自動跑複盤，等你說「複盤」或打 /retro 才跑。",
+       "en": "Does not run automatically; runs only when you ask for a retro."
+      }
+     ]
+    },
+    {
+     "path": "retro.max_human_items",
+     "kind": "number",
+     "label": {
+      "zh": "複盤給人看的上限",
+      "en": "Retro items for you"
+     },
+     "help": {
+      "zh": "複盤時最多列幾條要人決定的改善項目，1 到 20。",
+      "en": "Most improvement items a retro lists for you to decide, 1 to 20."
+     }
+    },
+    {
+     "path": "experiment.stop_factor",
+     "kind": "number",
+     "label": {
+      "zh": "實驗超支倍數",
+      "en": "Experiment stop factor"
+     },
+     "help": {
+      "zh": "實驗實際用量超過估計幾倍就停下來，要大於 1。",
+      "en": "Stop an experiment when usage passes this many times the estimate; above 1."
+     }
+    },
+    {
+     "path": "git.workflow_docs",
+     "kind": "list",
+     "label": {
+      "zh": "工作流程文件",
+      "en": "Workflow docs"
+     },
+     "help": {
+      "zh": "算成工作流程文件的路徑（結尾 / 表示整個資料夾），一行一個。",
+      "en": "Paths counted as workflow docs (a trailing / means the whole folder), one per line."
+     },
+     "advanced": true
+    },
+    {
+     "path": "workspace.decisions_doc",
+     "kind": "text",
+     "label": {
+      "zh": "需求決定文件",
+      "en": "Decisions doc"
+     },
+     "help": {
+      "zh": "需求決定文件的路徑，相對專案根目錄。",
+      "en": "Path of the decisions doc, relative to the project root."
+     },
+     "advanced": true
+    },
+    {
+     "path": "environment.pinned_runtime",
+     "kind": "text",
+     "label": {
+      "zh": "固定 Python 版本",
+      "en": "Pinned runtime"
+     },
+     "help": {
+      "zh": "CI 用哪個 Python：none、lock-existing、follow-upstream 或加引號的版本號（例 \"3.12\"）。",
+      "en": "Which Python CI uses: none, lock-existing, follow-upstream, or a quoted version such as \"3.12\"."
+     },
+     "advanced": true
+    },
+    {
+     "path": "context_hygiene.l0_max_lines",
+     "kind": "number",
+     "label": {
+      "zh": "規則檔建議行數",
+      "en": "Rules file soft limit"
+     },
+     "help": {
+      "zh": "AGENTS.md 這類常駐規則檔超過這麼多行就提醒，至少 10。",
+      "en": "Warn when always-loaded rule files such as AGENTS.md pass this many lines; at least 10."
+     },
+     "advanced": true
+    },
+    {
+     "path": "context_hygiene.l0_hard_limit",
+     "kind": "number",
+     "label": {
+      "zh": "規則檔上限行數",
+      "en": "Rules file hard limit"
+     },
+     "help": {
+      "zh": "常駐規則檔超過這麼多行就算失敗，要不小於建議行數。",
+      "en": "Always-loaded rule files over this many lines fail; not below the soft limit."
+     },
+     "advanced": true
+    },
+    {
+     "path": "context_hygiene.stale_days",
+     "kind": "number",
+     "label": {
+      "zh": "規則過期天數",
+      "en": "Stale after (days)"
+     },
+     "help": {
+      "zh": "規則多少天沒被用到就列為可能過期。",
+      "en": "Rules unused for this many days are listed as possibly stale."
+     },
+     "advanced": true
+    },
+    {
+     "path": "context_hygiene.promote_min_repeats",
+     "kind": "number",
+     "label": {
+      "zh": "升級規則的次數",
+      "en": "Repeats to promote"
+     },
+     "help": {
+      "zh": "同一個錯犯幾次以上，才建議寫成規則或測試。",
+      "en": "How many repeats of a mistake before it is suggested as a rule or test."
+     },
+     "advanced": true
+    }
+   ]
+  }
+ ],
+ "roles": {
+  "coordinator": [
+   "主 session：和你對話、拆工作、把工作派給其他崗位。",
+   "Main session: talks with you, splits the work and hands it to other roles."
+  ],
+  "spec_writer": [
+   "另開一個 session 寫規格；拷問題目回報主 session。",
+   "Writes specs in its own session; sends interview questions back to the main session."
+  ],
+  "implementer": [
+   "照規格寫程式、做事的 agent。",
+   "The agent that builds what the spec asks."
+  ],
+  "reviewer_standards": [
+   "審查 Standards 軸：程式有沒有照專案的寫法規範。",
+   "Standards axis: does the code follow the project's conventions."
+  ],
+  "reviewer_spec": [
+   "審查 Spec 軸：做出來的東西和規格要的是否一致。",
+   "Spec axis: does the result match the spec."
+  ],
+  "reviewer_bugs": [
+   "審查找 bug：邏輯錯誤與根因。",
+   "Finds bugs: logic errors and root causes."
+  ],
+  "reviewer_security": [
+   "安全審查：有未處理的安全發現就不合併。",
+   "Security review: open findings block the merge."
+  ],
+  "reviewer_verifier": [
+   "一次確認前面所有審查發現是不是真的，確認不了就刪掉。",
+   "Checks every review finding at once; findings it cannot confirm are dropped."
+  ],
+  "blackbox_tester": [
+   "結果驗收：不看程式碼，照規格實際跑一遍。",
+   "Result acceptance: runs it against the spec without reading the code."
+  ],
+  "notifier_summary": [
+   "全部做完後，寫一份完成告知總覽給你看。",
+   "Writes a completion overview for you when everything is done."
+  ],
+  "advisor": [
+   "顧問：實作卡住時問它，聽第二意見。",
+   "Advisor: asked for a second opinion when work is stuck."
+  ],
+  "experimenter": [
+   "對照實驗：run-experiment 時跑實驗、比結果。",
+   "Runs experiments and compares results for run-experiment."
+  ],
+  "retro_writer": [
+   "寫複盤報告：讀主機收集好的統計與紀錄，產出 5 節 retro 報告。",
+   "Writes the 5-section retro report from the host-collected data pack."
+  ],
+  "retro_scanner": [
+   "複盤掃描：retro 時掃描出錯的 session。",
+   "Scans sessions that went wrong for retro."
+  ]
+ },
+ "rule_groups": [
+  {
+   "zh": "推送",
+   "en": "Push",
+   "rules": [
+    "push_main",
+    "push_blocked_branch",
+    "push_blocked_remote",
+    "push_other",
+    "force_push_protected"
+   ]
+  },
+  {
+   "zh": "刪除",
+   "en": "Delete",
+   "rules": [
+    "delete_branch",
+    "destructive_rm"
+   ]
+  },
+  {
+   "zh": "檔案",
+   "en": "Files",
+   "rules": [
+    "protected_paths"
+   ]
+  },
+  {
+   "zh": "對外",
+   "en": "Outside",
+   "rules": [
+    "publish",
+    "outbound_write"
+   ]
+  }
+ ],
+ "rules": {
+  "push_main": [
+   "push 到主幹分支（git.main_branch、main 或 master）。",
+   "Push to the main branch (git.main_branch, main or master).",
+   "push 到主幹",
+   "pushing to main"
+  ],
+  "push_blocked_branch": [
+   "push 到 blocked_branches 列出的分支。",
+   "Push to a branch listed in blocked_branches.",
+   "push 到封鎖分支",
+   "pushing to a blocked branch"
+  ],
+  "push_blocked_remote": [
+   "push 到 blocked_remotes 列出的遠端（例：upstream）。",
+   "Push to a remote listed in blocked_remotes (e.g. upstream).",
+   "push 到封鎖遠端",
+   "pushing to a blocked remote"
+  ],
+  "push_other": [
+   "push 到其他一般分支（功能分支等）。",
+   "Push to any other branch (feature branches and so on).",
+   "push 一般分支",
+   "pushing other branches"
+  ],
+  "force_push_protected": [
+   "對主幹或封鎖分支 force push，會覆蓋遠端歷史。",
+   "Force push to main or a blocked branch, rewriting remote history.",
+   "force push 主幹或封鎖分支",
+   "force pushing main or a blocked branch"
+  ],
+  "delete_branch": [
+   "刪分支（git branch -d／-D）。",
+   "Delete a branch (git branch -d/-D).",
+   "刪分支",
+   "deleting a branch"
+  ],
+  "destructive_rm": [
+   "遞迴刪除碰到專案根目錄、家目錄或 .git。",
+   "Recursive delete touching the project root, home folder or .git.",
+   "這種大範圍刪除",
+   "such a wide delete"
+  ],
+  "protected_paths": [
+   "用指令刪除或改寫 protected_paths 列出的檔案。",
+   "Deleting or rewriting a file listed in protected_paths.",
+   "動受保護檔案",
+   "touching a protected file"
+  ],
+  "publish": [
+   "對外發布：npm publish、gh release、docker push 等。",
+   "Publishing: npm publish, gh release, docker push and so on.",
+   "對外發布",
+   "publishing"
+  ],
+  "outbound_write": [
+   "其他把資料送出本機的動作：gh 留言、開 PR、curl 送資料等。",
+   "Other ways data leaves this machine: gh comments, opening PRs, curl posts.",
+   "把資料送出本機",
+   "sending data out"
+  ]
+ },
+ "actions": {
+  "block": [
+   "{act}會直接被擋下，Claude 做不了，要你自己動手。",
+   "{act} is blocked; Claude cannot do it, you do it yourself."
+  ],
+  "ask": [
+   "{act}前跳確認框問你，你按同意才做。",
+   "Before {act}, a prompt asks you; it goes ahead only if you agree."
+  ],
+  "off": [
+   "不檢查：{act}時 Claude 不停下來，直接照做。",
+   "Not checked: Claude goes ahead with {act} without stopping."
+  ]
+ },
+ "modes": {
+  "default": [
+   "平常模式：你在電腦前，跳確認框有人按。",
+   "Normal mode: you are at the computer to answer prompts."
+  ],
+  "sleep": [
+   "睡覺模式：你不在，沒人能按確認框，所以這一欄的 ask 一律當 block。",
+   "Sleep mode: nobody answers prompts, so ask counts as block here."
+  ],
+  "limit": [
+   "額度快沒了的模式；沒另外設就跟 default 一樣。",
+   "Low-quota mode; same as default unless set."
+  ]
+ },
+ "depth": {
+  "lite": [
+   "只派少數崗位，快。",
+   "Sends a few reviewers; fast."
+  ],
+  "standard": [
+   "手動選項，by-risk 不會用到。",
+   "A manual choice; by-risk never uses it."
+  ],
+  "deep": [
+   "派最多崗位，最仔細。",
+   "Sends the most reviewers; most thorough."
+  ],
+  "by-risk": [
+   "改到敏感檔、超過設定行數或高風險時走 deep，其他走 lite。",
+   "Deep for sensitive files, big or risky changes; lite otherwise."
+  ],
+  "_custom": [
+   "專案自訂的等級。",
+   "A level this project defined."
+  ]
+ },
+ "presets": {
+  "personal-app": [
+   "個人桌面或網頁產品開發。",
+   "Building your own desktop or web product."
+  ],
+  "prototype": [
+   "快速原型、個人小工具。",
+   "Quick prototypes and small personal tools."
+  ],
+  "research": [
+   "量化、機器學習、資料科學實驗專案。",
+   "Quant, machine learning and data science experiments."
+  ],
+  "legacy-takeover": [
+   "接手做到一半或雜亂的大型專案。",
+   "Taking over a half-done or messy large project."
+  ],
+  "oss-contrib": [
+   "給 GitHub 大型開源專案貢獻、接 Issue。",
+   "Contributing to large open source projects on GitHub."
+  ],
+  "team-prod": [
+   "多人協作、正式上線的服務。",
+   "Team work on a service in production."
+  ]
+ }
+}

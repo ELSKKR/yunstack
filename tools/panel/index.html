@@ -1,0 +1,2155 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>yunstack 設定面板</title>
+<meta name="referrer" content="no-referrer">
+<link rel="icon" href="data:,">
+<style>
+:root {
+  --paper: oklch(97.6% 0.006 215);
+  --paper-2: oklch(94.8% 0.01 215);
+  --line: oklch(88.5% 0.014 215);
+  --ink: oklch(24% 0.02 250);
+  --ink-2: oklch(42% 0.02 250);
+  --rail: oklch(27% 0.045 205);
+  --rail-2: oklch(33% 0.05 205);
+  --rail-line: oklch(45% 0.04 205);
+  --rail-ink: oklch(95% 0.015 205);
+  --rail-ink-2: oklch(80% 0.03 205);
+  --mod: oklch(52% 0.09 195);
+  --mod-soft: oklch(93% 0.03 195);
+  --dirty: oklch(70% 0.15 65);
+  --dirty-ink: oklch(42% 0.11 60);
+  --dirty-soft: oklch(94% 0.05 75);
+  --err: oklch(53% 0.19 28);
+  --err-soft: oklch(95% 0.03 28);
+  --st-mod: oklch(50% 0.14 250); --st-dirty: oklch(48% 0.2 305); --st-err: oklch(52% 0.2 27);  /* 三種狀態專用色，不和重點色共用 */
+  --focus: oklch(60% 0.14 240);
+  --block-bg: oklch(90% 0.06 25);  --block-ink: oklch(40% 0.14 25);  --block-edge: oklch(78% 0.1 25);
+  --ask-bg: oklch(93% 0.07 85);    --ask-ink: oklch(42% 0.1 65);     --ask-edge: oklch(80% 0.1 75);
+  --off-bg: oklch(96% 0.004 250);  --off-ink: oklch(45% 0.02 250);   --off-edge: oklch(85% 0.01 250);
+  --sans: "Segoe UI", "Microsoft JhengHei", "PingFang TC", system-ui, sans-serif;
+  --mono: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  --mono-cjk: "Cascadia Mono", Consolas, "Microsoft JhengHei", "PingFang TC", monospace;
+  --rail-w: 16.5rem;
+  --card: white;
+  --hover-edge: var(--hover-edge);
+  --sel-bg: oklch(96.5% 0.025 195);
+  --frame-bg: oklch(98.8% 0.006 195);
+  --frame-ink: oklch(36% 0.08 195);
+  --frame-edge: var(--mod);
+  --edge: oklch(68% 0.025 230);
+  --faint: oklch(68% 0.015 250);
+  --on-mod: white;
+  --input-edge: oklch(80% 0.018 215);
+  --head: var(--sans);
+  --shadow: 0 2px 6px -3px oklch(24% 0.02 250 / 0.2);
+}
+* { box-sizing: border-box; }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+html, body { height: 100%; }
+body { margin: 0; background: var(--paper); color: var(--ink); font: 15px/1.5 var(--sans); overflow: hidden; }
+::selection { background: var(--mod-soft); color: var(--ink); }
+:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; border-radius: 4px; }
+code { font-family: var(--mono); font-size: 0.8125rem; }
+button, select, input { font: inherit; color: inherit; }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; background: var(--card); color: var(--ink); }  /* 底色只給對比檢查用，畫面上看不到 */
+
+/* 左側目錄：p2 的深色欄，分頁改成步驟式 */
+.rail {
+  position: fixed; inset: 0 auto 0 0; width: var(--rail-w);
+  display: flex; flex-direction: column; gap: 1.25rem;
+  background: var(--rail); color: var(--rail-ink); padding: 1.5rem 1rem 1.25rem;
+}
+.brand { margin: 0 0.5rem; }
+.brand h1 { margin: 0; font-family: var(--head); font-size: 1.0625rem; font-weight: 650; }
+.brand p { margin: 0.15rem 0 0; font-size: 0.8125rem; color: var(--rail-ink-2); overflow-wrap: anywhere; cursor: default; width: fit-content; }
+.steps { list-style: none; margin: 0; padding: 0; overflow-y: auto; }
+.steps li { position: relative; }
+.steps li:not(:last-child)::after {  /* 從這一站的圓點連到下一站的圓點 */
+  content: ""; position: absolute; left: calc(1rem - 1.5px); top: 1.05rem; bottom: -1.05rem; width: 3px;
+  background: var(--rail-line);
+}
+.step {
+  all: unset; box-sizing: border-box; cursor: pointer; width: 100%;
+  display: grid; grid-template-columns: 1rem 1fr; column-gap: 0.7rem; row-gap: 0.3rem; align-items: center;
+  padding: 0.55rem 0.5rem; border-radius: 6px; color: var(--rail-ink-2);
+  transition: background-color 160ms ease-out, color 160ms ease-out;
+}
+.step:hover { background: var(--rail-2); color: var(--rail-ink); }
+.step:focus-visible { outline: 2px solid oklch(80% 0.09 200); outline-offset: 0; }
+.step[aria-current="page"] { background: var(--rail-2); color: var(--rail-ink); font-weight: 600; }
+.dot {
+  position: relative; z-index: 1; width: 1rem; height: 1rem; border-radius: 50%;
+  background: var(--rail); border: 3px solid var(--rail-line);
+  transition: border-color 160ms ease-out, background-color 160ms ease-out;
+}
+.step[aria-current="page"] .dot { background: var(--rail-ink); border-color: var(--rail-ink); }
+.step .t { display: flex; justify-content: space-between; gap: 0.5rem; }
+.step .count { font-size: 0.75rem; font-weight: 400; font-variant-numeric: tabular-nums; color: var(--rail-ink-2); }
+.step .count.pending { color: var(--st-dirty); font-weight: 600; }
+.step .count.bad { color: var(--st-err); font-weight: 600; }
+.ticks { grid-column: 2; display: flex; gap: 3px; flex-wrap: wrap; }
+.tick { width: 7px; height: 12px; border-radius: 2px; background: var(--rail-line); }
+.ticks { align-items: center; }
+.mark { width: 7px; height: 12px; border-radius: 2px; }  /* 和目錄小格同一個小方塊，三種狀態只靠顏色分 */
+:is(.tick, .mark).mod { background: var(--st-mod); }
+:is(.tick, .mark).dirty { background: var(--st-dirty); }
+:is(.tick, .mark).err { background: var(--st-err); }
+.legend { margin: 0 0.5rem; display: flex; flex-wrap: wrap; gap: 0.25rem 0.75rem; font-size: 0.75rem; color: var(--rail-ink-2); }
+.legend span { display: inline-flex; align-items: center; gap: 0.35rem; }
+.savebox { margin-top: auto; display: grid; gap: 0.5rem; padding: 0 0.5rem; }
+.restart { border-top: 1px solid var(--rail-line); padding-top: 0.4rem; }
+.restart[hidden] { display: none; }
+.restart p { color: var(--rail-ink) !important; font-size: 0.75rem !important; line-height: 1.45; }
+.savebox p { margin: 0; font-size: 0.8125rem; color: var(--rail-ink-2); min-height: 1.3em; font-variant-numeric: tabular-nums; }
+.btn {
+  border: 1px solid transparent; border-radius: 6px; padding: 0.5rem 0.75rem; cursor: pointer; white-space: nowrap;
+  font-weight: 600; transition: background-color 160ms ease-out, opacity 160ms ease-out;
+}
+.btn:disabled { cursor: not-allowed; opacity: 0.55; }
+.btn-save { background: var(--dirty); color: oklch(22% 0.04 60); }
+.btn-save:disabled { background: transparent; border-color: var(--rail-line); color: var(--rail-ink-2); }
+.btn-save:not(:disabled):hover { background: oklch(76% 0.15 70); }
+.btn-ghost { background: transparent; border-color: var(--rail-line); color: var(--rail-ink); }
+.btn-ghost:not(:disabled):hover { background: var(--rail-2); }
+.btn-plain { background: var(--card); border-color: var(--line); color: var(--ink); }
+.btn-plain:not(:disabled):hover { background: var(--paper-2); }
+.btn-primary { background: var(--rail); color: var(--rail-ink); }
+.btn-primary:not(:disabled):hover { background: var(--rail-2); }
+.save-row { display: flex; gap: 0.5rem; }
+.save-row .btn-save { flex: 1; }
+
+main { margin-left: var(--rail-w); height: 100vh; display: flex; flex-direction: column; padding: 1.25rem 1.5rem; }
+.top { flex: none; }
+#preset-panel { flex: none; max-height: 45vh; overflow: auto; }
+.top { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 0.75rem 2rem; padding-bottom: 1rem; border-bottom: 1px solid var(--line); }
+.top h2 { margin: 0; font-family: var(--head); font-size: 1.75rem; line-height: 1.25; font-weight: 650; }
+.presetbtn {
+  display: inline-flex; align-items: baseline; gap: 0.6rem; padding: 0.45rem 0.8rem; border-radius: 6px;
+  border: 1px solid var(--line); background: var(--card); cursor: pointer; transition: border-color 160ms ease-out;
+}
+.presetbtn:hover, .presetbtn.is-sel { border-color: oklch(62% 0.06 205); }
+.presetbtn span { color: var(--ink-2); font-size: 0.8125rem; }
+.presetbtn code { font-size: 0.875rem; font-weight: 600; }
+
+.panel {
+  margin-top: 1.25rem; border: 1px solid var(--line); border-radius: 8px; background: var(--card); padding: 1.25rem 1.5rem;
+  box-shadow: 0 6px 20px -8px oklch(24% 0.02 250 / 0.18);
+}
+.panel h3 { margin: 0 0 0.25rem; font-size: 1.0625rem; }
+.panel > p { margin: 0 0 1rem; color: var(--ink-2); }
+.diff { width: 100%; border-collapse: collapse; font-size: 0.875rem; }
+.diff th { text-align: left; font-weight: 600; color: var(--ink-2); padding: 0.4rem 0.75rem 0.4rem 0; border-bottom: 1px solid var(--line); }
+.diff td { padding: 0.5rem 0.75rem 0.5rem 0; border-bottom: 1px solid var(--paper-2); vertical-align: top; }
+.diff .arrow { color: var(--ink-2); padding: 0 0.35rem; }
+.panel .actions { display: flex; gap: 0.5rem; margin-top: 1rem; }
+.general { margin: 1rem 0 0; padding: 0.75rem 1rem; border: 1px solid var(--st-err); border-radius: 6px; background: var(--err-soft); color: var(--ink); }
+
+/* 左清單、右詳細 */
+.split { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(20rem, 1fr) minmax(22rem, 1fr); gap: 1.5rem; margin-top: 1.25rem; }
+.list { min-width: 0; min-height: 0; overflow: auto; padding: 0 0.5rem 1rem 0.3rem; }
+.list h3 { margin: 1.75rem 0 0.4rem; font-size: 0.875rem; font-weight: 600; color: var(--ink-2); }
+.rows { border-top: 1px solid var(--line); }
+.row {
+  all: unset; box-sizing: border-box; cursor: pointer; width: 100%;
+  display: grid; grid-template-columns: 1fr auto 0.6rem; gap: 1rem; align-items: center;
+  padding: 0.65rem 0.75rem; border-bottom: 1px solid var(--line);
+  transition: background-color 160ms ease-out;
+}
+.row:hover { background: var(--paper-2); }
+.row:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.row.is-sel { background: var(--mod-soft); }
+.row.is-dirty .val { color: var(--st-dirty); font-weight: 600; }
+.row .name { font-weight: 550; }
+.row .val { font-family: var(--mono); font-size: 0.875rem; font-variant-numeric: tabular-nums; color: var(--ink-2); text-align: right; overflow-wrap: anywhere; }
+
+/* 安全頁矩陣 */
+.matrix { width: 100%; border-collapse: separate; border-spacing: 0.3rem; margin: 0 -0.3rem; }
+.matrix thead th { font-weight: 600; font-size: 0.8125rem; color: var(--ink-2); text-align: center; padding: 0 0 0.15rem; }
+.matrix thead th:first-child { text-align: left; }
+.modeh { all: unset; cursor: pointer; font-family: var(--mono); padding: 0.15rem 0.4rem; border-radius: 4px; }
+.modeh:hover, .modeh.is-sel { background: var(--mod-soft); color: var(--ink); }
+.modeh:focus-visible { outline: 2px solid var(--focus); }
+.matrix .grp th { text-align: left; font-size: 0.8125rem; font-weight: 600; color: var(--ink-2); padding: 0.55rem 0 0.1rem; border-bottom: 1px solid var(--line); }
+.matrix tbody th[scope="row"] { text-align: left; font-weight: 500; padding-right: 0.5rem; white-space: nowrap; }
+.matrix tbody th[scope="row"] code { font-size: 0.875rem; }
+.matrix td { padding: 0; width: 22%; }
+.cell {
+  all: unset; box-sizing: border-box; cursor: pointer; position: relative; display: block; width: 100%;
+  padding: 0.3rem 0; border-radius: 6px; text-align: center; font-family: var(--mono); font-size: 0.875rem; font-weight: 600;
+  border: 1px solid transparent; transition: background-color 140ms ease-out, border-color 140ms ease-out, box-shadow 140ms ease-out;
+}
+.act-block { background: var(--block-bg); color: var(--block-ink); border-color: var(--block-edge); }
+.act-ask { background: var(--ask-bg); color: var(--ask-ink); border-color: var(--ask-edge); }
+.act-off { background: var(--off-bg); color: var(--off-ink); border-color: var(--off-edge); }
+.cell:hover { box-shadow: 0 2px 6px -2px oklch(24% 0.02 250 / 0.3); }
+.cell.is-sel { box-shadow: 0 0 0 2px var(--ink); }
+.cell:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.cell.differs::after {
+  content: ""; position: absolute; top: 3px; right: 3px; width: 6px; height: 6px; border-radius: 50%; background: currentColor;
+}
+.cell.is-dirty { outline: 2px dashed var(--st-dirty); outline-offset: 2px; }
+.cell.is-err { outline: 2px solid var(--st-err); outline-offset: 2px; }
+.matrix-note { margin: 0.6rem 0 0; font-size: 0.8125rem; color: var(--ink-2); display: flex; flex-wrap: wrap; gap: 0.25rem 1rem; }
+.matrix-note span { display: inline-flex; align-items: center; gap: 0.35rem; }
+.matrix-note i { width: 6px; height: 6px; border-radius: 50%; background: var(--ink-2); }
+
+/* 右側詳細 */
+.detail {
+  min-width: 0; min-height: 0; overflow: auto;
+  border: 1px solid var(--line); border-radius: 8px; background: var(--card); padding: 1.25rem 1.5rem 1.5rem;
+  box-shadow: 0 6px 20px -10px oklch(24% 0.02 250 / 0.18);
+}
+.detail h3 { margin: 0; font-size: 1.25rem; font-weight: 650; overflow-wrap: anywhere; }
+.detail .path { display: block; margin-top: 0.2rem; color: var(--ink-2); overflow-wrap: anywhere; }
+.detail .help { margin: 0.75rem 0 0; max-width: 65ch; text-wrap: pretty; }
+.detail p, .oh, .flowhelp { text-wrap: pretty; }
+.meta { display: flex; flex-wrap: wrap; gap: 0.35rem 0.75rem; align-items: center; margin-top: 0.75rem; font-size: 0.8125rem; color: var(--ink-2); }
+.tag { display: inline-block; font-size: 0.75rem; font-weight: 600; padding: 0.05rem 0.45rem; border-radius: 999px; white-space: nowrap; }
+.tag.mod, .tag.kept { background: color-mix(in oklch, var(--st-mod) 14%, transparent); color: var(--st-mod); }
+.tag.dirty { background: color-mix(in oklch, var(--st-dirty) 14%, transparent); color: var(--st-dirty); }
+
+.tag.rec, .pz.rec { background: oklch(94% 0.035 290); color: oklch(40% 0.12 290); border-color: oklch(85% 0.05 290); }
+.row .name .tag.rec, th .tag.rec { margin-left: 0.5rem; vertical-align: 0.1em; }
+.recbox { margin-top: 1rem; padding: 0.75rem 0.9rem; border: 1px solid oklch(85% 0.05 290); border-radius: 8px; background: oklch(97.5% 0.015 290); display: grid; gap: 0.35rem; }
+.recbox p { margin: 0; font-size: 0.875rem; }
+.recbox .btn { justify-self: start; margin-top: 0.25rem; padding: 0.3rem 0.7rem; font-size: 0.8125rem; }
+.opts { border: 0; margin: 1.1rem 0 0; padding: 0; display: grid; gap: 0.5rem; }
+.opt {
+  position: relative; display: grid; grid-template-columns: 1.25rem 1fr; column-gap: 0.75rem; row-gap: 0.15rem;
+  padding: 0.7rem 0.9rem; border: 1px solid var(--line); border-radius: 8px; cursor: pointer;
+  transition: border-color 160ms ease-out, background-color 160ms ease-out;
+}
+.opt:hover { border-color: var(--hover-edge); }
+.opt:has(input:checked) { border-color: var(--mod); background: var(--sel-bg); }
+.opt:has(input:focus-visible) { outline: 2px solid var(--focus); outline-offset: 2px; }
+.check {
+  grid-row: 1 / span 2; width: 1.25rem; height: 1.25rem; border-radius: 50%; border: 1.5px solid oklch(75% 0.02 215);
+  display: grid; place-items: center; margin-top: 0.1rem; color: white;
+}
+.check svg { width: 0.8rem; height: 0.8rem; opacity: 0; }
+.opt:has(input:checked) .check { background: var(--mod); border-color: var(--mod); }
+.opt:has(input:checked) .check svg { opacity: 1; }
+.ov { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
+.ov code { font-size: 0.9375rem; font-weight: 600; }
+.ov b { font-weight: 600; }
+.swatch { width: 0.8rem; height: 0.8rem; border-radius: 3px; border: 1px solid; }
+.oh { color: var(--ink-2); font-size: 0.875rem; }
+.pz { font-size: 0.75rem; color: var(--ink-2); border: 1px solid var(--line); border-radius: 999px; padding: 0 0.45rem; }
+.field { margin-top: 1.1rem; display: grid; gap: 0.35rem; }
+.field label { font-weight: 600; font-size: 0.875rem; }
+.field input {
+  width: 14rem; border: 1px solid var(--input-edge); border-radius: 6px; background: var(--card); padding: 0.4rem 0.6rem;
+  font-family: var(--mono); font-variant-numeric: tabular-nums; caret-color: var(--mod);
+}
+.field input:hover { border-color: oklch(62% 0.02 250); }
+[aria-invalid="true"] { border-color: var(--st-err) !important; background: var(--err-soft) !important; }
+.field-err { margin: 0.6rem 0 0; color: var(--st-err); font-size: 0.875rem; font-weight: 600; }
+.field-err:empty { display: none; }
+.note { margin: 1rem 0 0; font-size: 0.8125rem; color: var(--ink-2); }
+.keys { margin-top: 1.25rem; padding-top: 0.75rem; border-top: 1px solid var(--paper-2); font-size: 0.75rem; color: var(--ink-2); }
+kbd { font-family: var(--mono); font-size: 0.75rem; border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 4px; padding: 0 0.3rem; background: var(--paper); }
+
+/* 審查、崗位與模型兩頁：流程圖＋設定（v3）。A：流程直式、設定在右；B：流程橫式、設定在上 */
+.split.is-flowpage { grid-template-columns: minmax(0, 1fr) clamp(18rem, 22vw, 25rem); }
+.split.is-review { grid-template-columns: minmax(0, 1fr) clamp(19.5rem, 25vw, 26rem); }
+.split.is-flowpage .list { padding: 0.25rem 0.25rem 0.5rem 0.1rem; }
+.split.is-flowpage .detail { padding: 1rem 1rem 1.1rem; }
+.ed { grid-template-columns: minmax(0, 1fr); }
+.chart { display: grid; gap: 0.75rem; }
+.charthead { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.25rem 1rem; }
+.charthead h3 { margin: 0; font-size: 0.9375rem; font-weight: 650; }
+.charthead p { margin: 0; font-size: 0.8125rem; color: var(--ink-2); text-wrap: pretty; }
+.frame { border: 1.5px solid var(--frame-edge); border-radius: 10px; padding: 0.75rem 0.75rem 0.9rem; background: var(--frame-bg); }
+.frame .charthead h3 { color: var(--frame-ink); }
+
+/* 流程圖元件：節點、連線、箭頭兩頁共用 */
+.flow { position: relative; display: grid; column-gap: 0.75rem; row-gap: 1.5rem; align-items: start; }
+.edges { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; overflow: visible; z-index: 1; }  /* 疊在有定位的外框（例：機箱）上面，線不會被底色蓋掉 */
+.edges path { fill: none; stroke: var(--edge); stroke-width: 1.5; }
+.edges path.ask { stroke-dasharray: 5 4; }
+.edges path.faint { stroke: oklch(87% 0.01 230); }
+.node {
+  all: unset; box-sizing: border-box; position: relative; z-index: 1; min-width: 0; display: grid; align-content: start;
+  border: 1px solid var(--line); border-radius: 8px; background: var(--card);
+  box-shadow: var(--shadow); transition: border-color 160ms ease-out, background-color 160ms ease-out;
+}
+button.node { cursor: pointer; }
+button.node:hover { border-color: var(--hover-edge); }
+.node:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.node.is-sel { border-color: var(--ink); box-shadow: 0 0 0 1px var(--ink); }
+.node.is-off { background: transparent; border-style: dashed; box-shadow: none; }
+.node.is-off .nodename { color: var(--ink-2); font-weight: 500; }
+.node.is-dirty { border-color: var(--st-dirty); }
+.node.is-err { border-color: var(--st-err); }
+.nodehead { display: flex; align-items: baseline; flex-wrap: wrap; gap: 0.15rem 0.45rem; padding: 0.4rem 0.55rem 0.35rem; }
+.nodename { font: 600 0.75rem/1.4 var(--mono); white-space: nowrap; }
+.nodecap { font-size: 0.6875rem; color: var(--ink-2); white-space: nowrap; }
+.nodehead .tag { font-size: 0.6875rem; }
+.chips { display: grid; gap: 0.2rem; padding: 0 0.35rem 0.4rem; }
+.chip { font: 0.6875rem/1.4 var(--mono); white-space: nowrap; color: var(--ink-2); background: var(--paper-2); border-radius: 4px; padding: 0.12rem 0.35rem; }
+.chip.is-unused { background: transparent; border: 1px dashed var(--line); color: var(--faint); }
+.stepper { display: flex; align-items: center; justify-content: space-between; gap: 0.25rem; border-top: 1px solid var(--paper-2); padding: 0.15rem 0.35rem; }
+.stepper b { font: 600 0.75rem var(--mono); font-variant-numeric: tabular-nums; }
+.stepper button { all: unset; cursor: pointer; width: 1.6rem; height: 1.6rem; display: grid; place-items: center; border-radius: 4px; color: var(--ink-2); }
+.stepper button:hover { background: var(--paper-2); color: var(--ink); }
+.stepper button:disabled { cursor: not-allowed; opacity: 0.35; }
+.stepper button:focus-visible { outline: 2px solid var(--focus); }
+.stepper svg { width: 0.75rem; height: 0.75rem; }
+
+/* 設定（審查頁）與節點編輯（崗位頁）：同一種單選膠囊 */
+.detail h3 + .help { margin-top: 0.35rem; }
+.sets { display: grid; gap: 0.8rem; }
+.sets-title { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.sc { display: grid; gap: 0.35rem; align-content: start; }
+.sc-head { display: flex; align-items: baseline; gap: 0.5rem; flex-wrap: wrap; }
+.sc-name { font-weight: 600; font-size: 0.875rem; }
+.sc-head .sc-preset { font-size: 0.75rem; color: var(--ink-2); }
+.sc-inline { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; }
+.sc-help { margin: 0; font-size: 0.8125rem; color: var(--ink-2); text-wrap: pretty; }
+.sc .field-err { margin: 0; }
+.sc input[type=text] {
+  width: 5rem; border: 1px solid var(--input-edge); border-radius: 6px; background: var(--card); padding: 0.3rem 0.55rem;
+  font-family: var(--mono); font-variant-numeric: tabular-nums; caret-color: var(--mod);
+}
+.sc input[type=text]:hover { border-color: oklch(62% 0.02 250); }
+.sc input:disabled { background: var(--paper-2); cursor: not-allowed; }
+.depthblock { display: grid; gap: 0.7rem; padding: 0.55rem 0.7rem; border-radius: 8px; background: var(--paper); }
+.depthblock .locknote { grid-column: 1 / -1; margin: 0; }
+.pills { display: flex; flex-wrap: wrap; gap: 0.3rem; border: 0; margin: 0; padding: 0; min-width: 0; }
+.pill {
+  display: inline-flex; align-items: center; gap: 0.35rem; padding: 0.2rem 0.55rem; border: 1px solid var(--line); border-radius: 6px; background: var(--card);
+  font: 0.8125rem/1.4 var(--mono); white-space: nowrap; cursor: pointer; transition: border-color 140ms ease-out, background-color 140ms ease-out;
+}
+.pill:hover { border-color: var(--hover-edge); }
+.pill:has(input:checked) { border-color: var(--mod); background: var(--mod); color: var(--on-mod); }
+.pill:has(input:focus-visible) { outline: 2px solid var(--focus); outline-offset: 2px; }
+.pill:has(input:disabled) { cursor: not-allowed; opacity: 0.5; }
+.pill .pz { font-family: var(--sans); font-size: 0.6875rem; padding: 0 0.35rem; }
+.pill:has(input:checked) .pz { color: var(--on-mod); border-color: oklch(85% 0.04 195); }
+.pill b { font-family: var(--sans); font-weight: 600; }
+.ed { display: grid; gap: 0.75rem; margin-top: 0.9rem; }
+.entries { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.3rem; }
+.entries li { display: flex; align-items: center; gap: 0.2rem; min-width: 0; }
+.entries .icon-btn { flex: none; }  /* a long model name shortens; the move and delete buttons stay */
+.entry { all: unset; flex: 1; min-width: 0; cursor: pointer; display: flex; gap: 0.5rem; align-items: center; padding: 0.3rem 0.5rem; border: 1px solid var(--line); border-radius: 6px; font: 0.75rem var(--mono); white-space: nowrap; }
+.entry:hover { border-color: var(--hover-edge); }
+.entry[aria-pressed="true"] { border-color: var(--mod); background: var(--sel-bg); }
+.entry:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.entry { white-space: nowrap; }
+.entry-tools { display: flex; align-items: center; gap: 0.2rem; }
+.entry-tools .add { margin-right: auto; }
+.ed > div { min-width: 0; }
+.entry i { font-style: normal; color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.entry.is-unused { color: var(--off-ink); border-style: dashed; }
+.icon-btn { all: unset; cursor: pointer; width: 1.5rem; height: 1.6rem; display: grid; place-items: center; border-radius: 4px; color: var(--ink-2); }
+.icon-btn:hover { background: var(--paper-2); color: var(--ink); }
+.icon-btn:disabled { cursor: not-allowed; opacity: 0.3; }
+.icon-btn:focus-visible { outline: 2px solid var(--focus); }
+.icon-btn svg { width: 0.9rem; height: 0.9rem; }
+.add { justify-self: start; padding: 0.3rem 0.7rem; font-size: 0.8125rem; }
+.ed h4 { margin: 0 0 0.3rem; font-size: 0.8125rem; font-weight: 600; color: var(--ink-2); }
+.locknote { margin: 0; padding: 0.45rem 0.7rem; border-left: 3px solid var(--ask-edge); background: var(--ask-bg); color: var(--ask-ink); font-size: 0.8125rem; text-wrap: pretty; }
+.locknote:empty { display: none; }
+
+.chk { display: flex; align-items: center; gap: 0.6rem; padding: 0.5rem 0.6rem; border: 1px solid var(--line); border-radius: 6px; cursor: pointer; }
+.chk + .chk { margin-top: 0.35rem; }
+.chk code { flex: 1; font-size: 0.8125rem; overflow-wrap: anywhere; }
+
+/* 方向 C：B 的橫式圖（蛇行）＋A 的右側設定欄 */
+.flow-s { column-gap: 2rem; row-gap: 2rem; align-items: center; }
+
+.frame .flow-s > .node:not(.group) { justify-self: center; min-width: min(7rem, 100%); }
+.mrow, .frame .member.mrow, .rvframe .member.mrow { display: grid; grid-template-columns: minmax(0, 1fr) repeat(3, 5rem); align-items: center; gap: 0.25rem; padding: 0.15rem 0.15rem 0.15rem 0.55rem; }
+.mhead { padding-top: 0; padding-bottom: 0; }
+.mhead span { display: grid; justify-items: center; text-align: center; font-size: 0.6875rem; color: var(--ink-2); line-height: 1.25; }
+.mhead b { font: 600 0.75rem var(--mono); color: var(--ink); }
+.mhead small { font-size: 0.6875rem; word-break: keep-all; }
+.stepper.cell { border-top: 0; padding: 0; gap: 0; justify-content: center; border-radius: 6px; }
+.stepper.cell b { min-width: 1.1rem; text-align: center; }
+.stepper.cell.zero b { color: var(--faint); font-weight: 500; }
+.stepper.cell.is-dirty { box-shadow: inset 0 0 0 1.5px var(--st-dirty); }
+.stepper.cell.is-err { box-shadow: inset 0 0 0 1.5px var(--st-err); }
+.flow-s .node { min-height: 2.6rem; }
+@media (min-height: 860px) { .flow-s { row-gap: 3rem; } .members { gap: 0.5rem; } .mrow, .member .nodehead { padding-top: 0.4rem; padding-bottom: 0.4rem; } .chart { gap: 1.1rem; } }
+.node.group { background: var(--paper); }
+.members { display: grid; gap: 0.35rem; padding: 0 0.4rem 0.45rem; }
+.member { all: unset; box-sizing: border-box; display: grid; min-width: 0; border: 1px solid var(--line); border-radius: 6px; background: var(--card); }
+.frame .member { grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
+.frame .member .stepper, .rvframe .member .stepper { border-top: 0; }
+button.member { cursor: pointer; }
+button.member:hover { border-color: var(--hover-edge); }
+.member:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.member.is-sel { border-color: var(--ink); box-shadow: 0 0 0 1px var(--ink); }
+.member.is-off { background: transparent; border-style: dashed; }
+.member.is-off .nodename { color: var(--ink-2); font-weight: 500; }
+.member.is-dirty { border-color: var(--st-dirty); }
+.member.is-err { border-color: var(--st-err); }
+.branchlane { display: grid; gap: 0.5rem; padding: 0.6rem 0.75rem 0.75rem; border-radius: 10px; background: var(--paper-2); }
+.lanehead { margin: 0; display: flex; gap: 0.6rem; align-items: baseline; font-size: 0.8125rem; color: var(--ink-2); }
+.lanehead b { color: var(--ink); font-size: 0.875rem; }
+.branches { display: grid; grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr)); gap: 0.75rem; }
+.node.branch .nodehead { display: grid; gap: 0.1rem; }
+.node.branch .nodecap { white-space: normal; word-break: keep-all; }
+
+/* 方向 D：崗位頁 U 字兩欄（使用者草稿）、審查頁框高跟著圖、框下「這次會派誰」 */
+.layout-u .flow-s { row-gap: clamp(1.5rem, 3vh, 2.25rem); }  /* 連線至少 24px */
+.layout-u .vnode { justify-self: stretch; padding: 0 0.4rem; }
+.layout-u .mrow { padding-block: 0.1rem; }
+.rvchart .flow-s { row-gap: clamp(1.5rem, 2.2vh, 2.25rem); }  /* 審查頁多了「這次會派誰」，列距收緊；下限 1.5rem 讓連線至少 24px */
+.rvframe > .charthead { margin-bottom: calc(0.5rem - var(--rvgap)); }  /* 標題下沒有連線，不用留 24px */
+.rvframe .members { padding-bottom: 0; }
+.rvchart .rvframe { --rvgap: clamp(1.5rem, 1.8vh, 2rem); padding-bottom: 0.5rem; }
+.rvchart .rvframe > .charthead { margin-bottom: calc(0.25rem - var(--rvgap)); }
+.rvchart .rvframe .members { gap: 0.25rem; }
+.layout-u .vnode { display: grid; align-content: center; }
+.layout-e .split.is-flowpage .list:has(> .preview) { display: flex; flex-direction: column; }  /* 預覽撐到底，和右側設定欄切齊，不留白 */
+.layout-e .preview { flex: 1; grid-template-rows: auto 1fr; }
+/* 方向 E：右側每個設定自成一塊，塊和塊之間有分隔線 */
+.layout-e .sets { gap: 0; }
+.layout-e .depthblock { display: contents; }
+.layout-e .sets .sc { padding-block: 0.75rem; border-top: 1px solid var(--line); }
+.layout-e .sets > .sc:first-child { border-top: 0; padding-top: 0.1rem; }
+.layout-e .sets > .sc:last-child { padding-bottom: 0; }
+.layout-e .depthblock .locknote { margin-top: 0.5rem; font-size: 0.75rem; padding: 0.3rem 0.6rem; }
+.sc-toggle { all: unset; display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.2rem 0.5rem; cursor: pointer; border-radius: 4px; }
+.sc-toggle::before { content: "▸"; color: var(--ink-2); font-size: 0.75rem; width: 0.6rem; }
+.sc-toggle[aria-expanded="true"]::before { content: "▾"; color: var(--mod); }
+.sc-toggle:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.sc-toggle:hover .sc-name { color: var(--frame-ink); }
+.sc-now { margin-left: auto; font-size: 0.75rem; background: var(--paper-2); border-radius: 4px; padding: 0 0.4rem; }
+.sc-now code, .sc-now b { font-size: 0.75rem; }
+.layout-e .sets .sc:not(.is-open) { padding-block: 0.4rem; gap: 0.15rem; }
+.layout-e .sets .sc.is-open { padding-block: 0.6rem; }
+.layout-e .sets .sc:not(.is-open) .sc-help { font-size: 0.75rem; line-height: 1.35; padding-left: 1.1rem; }
+.sc-toggle .sc-preset { font-size: 0.75rem; color: var(--ink-2); }
+.opts { border: 0; margin: 0; padding: 0 0 0 1.1rem; display: grid; gap: 0.2rem; min-width: 0; }
+.opt { display: grid; grid-template-columns: auto minmax(0, 1fr); column-gap: 0.5rem; align-items: baseline; padding: 0.15rem 0.5rem; border: 1px solid var(--line); border-radius: 6px; background: var(--card); cursor: pointer; }
+.opt input { margin: 0; accent-color: var(--mod); }
+.opt:hover { border-color: var(--hover-edge); }
+.opt-v { display: flex; gap: 0.4rem; align-items: baseline; font-size: 0.8125rem; font-weight: 600; }
+.opt-v .pz { font-size: 0.6875rem; font-weight: 500; }
+.opt-help { grid-column: 2; margin: 0; font-size: 0.75rem; line-height: 1.35; color: var(--ink-2); text-wrap: pretty; }
+.opt:has(input:checked) { border-color: var(--mod); background: var(--sel-bg); }
+.opt:has(input:focus-visible) { outline: 2px solid var(--focus); outline-offset: 2px; }
+.opt:has(input:disabled) { opacity: 0.55; cursor: not-allowed; }
+.opt-num { display: grid; gap: 0.35rem; padding-left: 1.1rem; }
+.opt-num input { justify-self: start; }
+@media (min-width: 1800px) and (min-height: 1000px) {  /* 大螢幕：右欄字放大，用掉下半的空白 */
+  .layout-e .split.is-flowpage .detail > * { zoom: 1.3; }
+}
+.layout-u .flow-s, .layout-u .branchlane, .layout-u .preview { zoom: var(--flowzoom, 1); }
+.layout-u .chart { display: flex; flex-direction: column; }
+.rvframe { --rvgap: clamp(1.5rem, 2.6vh, 2.25rem); display: grid; gap: var(--rvgap); align-content: start; border: 1.5px solid var(--frame-edge); border-radius: 10px; padding: 0.7rem 0.75rem 0.9rem; background: var(--frame-bg); }
+.rvframe .charthead h3 { color: var(--frame-ink); }
+.rvframe .charthead { margin-bottom: -0.6rem; }
+.layout-u .flow > .node[data-node="notifier_summary"] { align-self: end; margin-bottom: 0.9rem; }  /* 和框裡最下面的 blackbox_tester 對齊 */
+.preview { margin-top: clamp(0.5rem, 1.6vh, 1rem); display: grid; gap: 0.4rem; }
+.preview h3 { margin: 0; font-size: 0.9375rem; font-weight: 650; }
+.pcols { display: grid; grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr)); gap: 0.75rem; }
+.pcol { border: 1px solid var(--line); border-radius: 8px; background: var(--card); padding: 0.5rem 0.75rem 0.55rem; }
+.pcol h4 { margin: 0 0 0.3rem; font-size: 0.875rem; font-weight: 600; display: flex; gap: 0.5rem; align-items: baseline; }
+.pcol h4 small { font: 0.75rem var(--mono); color: var(--ink-2); }
+.pcol p { margin: 0; font-size: 0.875rem; }
+.pcol ul { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 0.25rem; }
+.pcol li { display: inline-flex; gap: 0.4rem; align-items: baseline; font-size: 0.75rem; white-space: nowrap; background: var(--paper-2); border-radius: 4px; padding: 0.05rem 0.45rem; }
+.pcol li code { font-size: 0.75rem; }
+.pcol li span { color: var(--ink-2); font-variant-numeric: tabular-nums; }
+@media (max-width: 1000px) {
+  body { overflow: auto; }
+  main { height: auto; }
+  .list, .detail { overflow: visible; }
+  .rail { position: sticky; inset: auto; top: 0; width: auto; z-index: 10; padding: 0.6rem 0.75rem; gap: 0.5rem; }
+  .legend, .ticks, .steps li::after, .dot { display: none; }
+  .steps { display: flex; overflow-x: auto; }
+  .step { grid-template-columns: 1fr; padding: 0.35rem 0.6rem; white-space: nowrap; }
+  .step .count { display: none; }
+  .savebox { margin: 0; padding: 0; grid-template-columns: 1fr auto; align-items: center; }
+  main { margin-left: 0; padding: 1rem 1rem 4rem; }
+  .split, .split.is-flowpage { grid-template-columns: 1fr; }
+  .list { overflow-x: auto; }
+}
+
+/* ===== 美術：rack 機架面板。深色＝預設變數，淺色＝body.rack-light。版面照方向 E =====
+   語彙：崗位＝可插拔的 agent 模組（狀態燈、上緣插孔、晶片標籤、四角螺絲）；審查框＝兩側有安裝孔的機箱；開關＝撥桿 */
+.theme-rack {
+  --paper: oklch(22% 0.006 250); --paper-2: oklch(27% 0.007 250); --line: oklch(38% 0.008 250);
+  --ink: oklch(94% 0.005 250); --ink-2: oklch(78% 0.008 250);
+  --rail: oklch(15% 0.004 250); --rail-2: oklch(22% 0.006 250); --rail-line: oklch(36% 0.008 250);
+  --rail-ink: oklch(94% 0.005 250); --rail-ink-2: oklch(76% 0.008 250);
+  --card: oklch(29% 0.008 250); --mod: oklch(80% 0.14 72); --mod-soft: oklch(36% 0.06 72); --on-mod: oklch(18% 0.02 72);
+  --sel-bg: oklch(33% 0.03 72); --hover-edge: oklch(80% 0.14 72);
+  --frame-edge: oklch(52% 0.01 250); --frame-bg: oklch(19% 0.005 250); --frame-ink: oklch(94% 0.005 250);
+  --edge: oklch(72% 0.01 250); --faint: oklch(74% 0.008 250); --input-edge: oklch(50% 0.01 250);
+  --st-mod: oklch(74% 0.12 245); --st-dirty: oklch(76% 0.15 305); --st-err: oklch(70% 0.19 27);
+  --dirty: oklch(72% 0.16 45); --dirty-ink: oklch(84% 0.1 50); --err: oklch(70% 0.18 25); --err-soft: oklch(30% 0.07 25); --focus: oklch(80% 0.14 72);
+  --block-bg: oklch(36% 0.1 25); --block-ink: oklch(94% 0.03 25); --block-edge: oklch(56% 0.14 25);
+  --ask-bg: oklch(38% 0.07 72); --ask-ink: oklch(94% 0.07 80); --ask-edge: oklch(62% 0.11 72);
+  --off-bg: oklch(25% 0.006 250); --off-ink: oklch(80% 0.008 250); --off-edge: oklch(40% 0.008 250);
+ 
+ 
+  --chip-bg: oklch(17% 0.005 250); --chip-edge: oklch(45% 0.01 250); --chip-ink: oklch(90% 0.01 250);
+  --sw-off: oklch(18% 0.005 250); --sw-on: oklch(58% 0.15 145); --sw-knob: oklch(88% 0.005 250); --sw-edge: oklch(55% 0.01 250);
+  --module: oklch(33% 0.008 250); --module-edge: oklch(46% 0.008 250); --screw: oklch(58% 0.008 250); --screw-slot: oklch(26% 0.006 250);
+  --well: oklch(19% 0.005 250); --rail-post: oklch(27% 0.006 250); --recess: oklch(22% 0.006 250);
+  --detail-bg: oklch(25% 0.007 250); --rec-bg: oklch(32% 0.06 300); --rec-ink: oklch(90% 0.05 300); --rec-edge: oklch(50% 0.09 300);
+  --lock-bg: oklch(34% 0.06 72); --lock-ink: oklch(94% 0.06 80); --save-ink: oklch(18% 0.03 55);
+  --head: "Segoe UI", "Microsoft JhengHei", sans-serif; --shadow: 0 2px 3px oklch(8% 0 0 / 0.5); color-scheme: dark;
+}
+.theme-rack.rack-light {
+  --paper: oklch(93.5% 0.004 250); --paper-2: oklch(90% 0.005 250); --line: oklch(78% 0.006 250);
+  --ink: oklch(22% 0.008 250); --ink-2: oklch(40% 0.01 250);
+  --rail: oklch(86% 0.005 250); --rail-2: oklch(80% 0.006 250); --rail-line: oklch(62% 0.008 250);
+  --rail-ink: oklch(20% 0.008 250); --rail-ink-2: oklch(36% 0.01 250);
+  --card: oklch(97% 0.003 250); --mod: oklch(60% 0.15 62); --mod-soft: oklch(92% 0.05 72); --on-mod: oklch(18% 0.03 60);
+  --sel-bg: oklch(94% 0.05 78); --hover-edge: oklch(58% 0.14 62);
+  --frame-edge: oklch(55% 0.008 250); --frame-bg: oklch(88% 0.005 250); --frame-ink: oklch(22% 0.008 250);
+  --edge: oklch(38% 0.01 250); --faint: oklch(44% 0.01 250); --input-edge: oklch(60% 0.01 250);
+  --st-mod: oklch(48% 0.15 250); --st-dirty: oklch(46% 0.21 305); --st-err: oklch(47% 0.19 27);
+  --dirty: oklch(66% 0.16 50); --dirty-ink: oklch(42% 0.12 50); --err: oklch(52% 0.19 27); --err-soft: oklch(94% 0.03 27); --focus: oklch(55% 0.15 62);
+  --block-bg: oklch(90% 0.06 27); --block-ink: oklch(38% 0.14 27); --block-edge: oklch(72% 0.11 27);
+  --ask-bg: oklch(92% 0.07 85); --ask-ink: oklch(40% 0.1 70); --ask-edge: oklch(74% 0.11 78);
+  --off-bg: oklch(95% 0.003 250); --off-ink: oklch(38% 0.01 250); --off-edge: oklch(78% 0.006 250);
+ 
+ 
+  --chip-bg: oklch(26% 0.008 250); --chip-edge: oklch(26% 0.008 250); --chip-ink: oklch(96% 0.003 250);
+  --sw-off: oklch(84% 0.006 250); --sw-on: oklch(56% 0.15 145); --sw-knob: white; --sw-edge: oklch(45% 0.01 250);
+  --module: oklch(97% 0.003 250); --module-edge: oklch(62% 0.008 250); --screw: oklch(68% 0.006 250); --screw-slot: oklch(45% 0.008 250);
+  --well: oklch(88.5% 0.005 250); --rail-post: oklch(76% 0.006 250); --recess: oklch(89% 0.005 250);
+  --detail-bg: oklch(96% 0.003 250); --rec-bg: oklch(94% 0.03 300); --rec-ink: oklch(40% 0.12 300); --rec-edge: oklch(80% 0.06 300);
+  --lock-bg: oklch(93% 0.06 85); --lock-ink: oklch(40% 0.1 65); --save-ink: oklch(18% 0.03 55);
+  --shadow: 0 1px 2px oklch(22% 0.008 250 / 0.25); color-scheme: light;
+}
+.theme-rack .node.group { border: 0; background: transparent; box-shadow: none; padding: 0; }
+.theme-rack .member { position: relative; }
+/* 小模組：直角面板，不放螺絲（螺絲只在外層大面板，免得擠） */
+.theme-rack .node:not(.group), .theme-rack .member { border-radius: 2px; border-color: var(--module-edge); background-color: var(--module); }
+.theme-rack .node.is-off, .theme-rack .member.is-off { background-color: transparent; }
+/* 大面板四角十字螺絲：右欄設定、審查機箱、支線區、這次會派誰的外框 */
+.theme-rack { --screws: radial-gradient(circle at 8px 8px, var(--screw-slot) 0 0.7px, var(--screw) 1.1px 2.8px, transparent 3.3px),
+    radial-gradient(circle at calc(100% - 8px) 8px, var(--screw-slot) 0 0.7px, var(--screw) 1.1px 2.8px, transparent 3.3px),
+    radial-gradient(circle at 8px calc(100% - 8px), var(--screw-slot) 0 0.7px, var(--screw) 1.1px 2.8px, transparent 3.3px),
+    radial-gradient(circle at calc(100% - 8px) calc(100% - 8px), var(--screw-slot) 0 0.7px, var(--screw) 1.1px 2.8px, transparent 3.3px); }
+.theme-rack :is(.detail, .rvframe, .branchlane, .pcol) { background-image: var(--screws); }
+.theme-rack .edges path.faint { stroke: var(--faint); stroke-dasharray: 4 3; }  /* 連到不跑的崗位：虛線，深淺兩版都看得清楚 */
+/* 晶片標籤：引擎 / 模型 / effort 印在一片實心晶片上 */
+.theme-rack .chip { box-shadow: inset 0 0 0 1px var(--chip-edge); background: var(--chip-bg); color: var(--chip-ink); border-radius: 2px; }
+.theme-rack .chip.is-unused { background: transparent; box-shadow: none; color: var(--faint); }
+/* 撥桿開關 */
+.theme-rack b[data-on] { display: inline-flex; align-items: center; gap: 0.35rem; }
+.theme-rack b[data-on]::before { content: ""; width: 1.6rem; height: 0.85rem; border-radius: 999px; box-sizing: border-box; border: 1px solid var(--sw-edge);
+  background: radial-gradient(circle at 30% 50%, var(--sw-knob) 0 0.26rem, transparent 0.28rem), var(--sw-off); }
+.theme-rack b[data-on="1"]::before { background: radial-gradient(circle at 70% 50%, var(--sw-knob) 0 0.26rem, transparent 0.28rem), var(--sw-on); }
+/* 機箱：審查框只留四角螺絲 */
+.theme-rack .rvframe { border-radius: 2px; border: 1.5px solid var(--frame-edge); padding-inline: 1rem; }
+.theme-rack .flow { background: var(--well); outline: 1px solid var(--line); outline-offset: 0.5rem; }
+.theme-rack .chart > .charthead h3, .theme-rack .lanehead b, .theme-rack .preview h3 { font-family: var(--mono-cjk); font-weight: 600; }
+.theme-rack .top h2 { font-weight: 700; }
+.theme-rack .steps li:not(:last-child)::after { background: var(--rail-post); }
+.theme-rack .step[aria-current="page"] { background: var(--rail-2); box-shadow: inset 0 0 0 1px var(--rail-line); }
+.theme-rack .step[aria-current="page"] .dot { background: var(--mod); border-color: var(--mod); }
+.theme-rack.rack-light .tick:not(.mod):not(.dirty):not(.err) { background: oklch(76% 0.006 250); }  /* 淺色：沒狀態的小格調淺，和三種狀態色拉開亮度 */
+.theme-rack .detail { background-color: var(--detail-bg); border-color: var(--module-edge); box-shadow: none; border-radius: 2px; }
+.theme-rack .pill, .theme-rack .opt, .theme-rack .entry, .theme-rack .presetbtn, .theme-rack .modebtn, .theme-rack .pcol, .theme-rack .cell { border-radius: 2px; }
+.theme-rack .pill:has(input:checked) { color: var(--on-mod); }
+.theme-rack .opt input { accent-color: var(--mod); }
+.theme-rack .pcol li { background: var(--recess); }
+.theme-rack .branchlane { background-color: var(--well); border: 1px dashed var(--line); border-radius: 2px; }
+.theme-rack .tag.rec, .theme-rack .pz.rec { background: var(--rec-bg); color: var(--rec-ink); border-color: var(--rec-edge); }
+.theme-rack .locknote { background: var(--lock-bg); color: var(--lock-ink); }
+.theme-rack .btn-save:not(:disabled) { color: var(--save-ink); }
+.theme-rack .cell.differs::after { background: var(--ink); }
+.theme-rack ::selection { background: var(--mod); color: var(--on-mod); }
+
+/* 右上角深色／淺色切換（撥桿樣式；記在瀏覽器，不寫進專案設定） */
+.top-actions { display: flex; align-items: center; gap: 0.6rem; }
+.modebtn { display: inline-flex; align-items: center; gap: 0.5rem; padding: 0.45rem 0.75rem; border-radius: 6px; border: 1px solid var(--line);
+  background: var(--card); color: var(--ink); cursor: pointer; font-size: 0.8125rem; }
+.modebtn:hover { border-color: var(--hover-edge); }
+.modebtn .sw { width: 1.6rem; height: 0.85rem; border-radius: 999px; box-sizing: border-box; border: 1px solid var(--ink-2);
+  background: radial-gradient(circle at 30% 50%, var(--ink) 0 0.26rem, transparent 0.28rem), var(--paper-2); }
+.modebtn[aria-checked="true"] .sw { background: radial-gradient(circle at 70% 50%, var(--on-mod) 0 0.26rem, transparent 0.28rem), var(--mod); border-color: var(--mod); }
+/* 安全頁：和 preset 不同的格子，直接在格子裡寫出 preset 值，不用滑鼠移上去 */
+.cell .cell-preset { display: block; font: 500 0.6875rem/1.1 var(--sans); }
+.cell.differs { padding-block: 0.1rem; line-height: 1.15; }  /* 兩行字也和一行字的格子一樣高，1280 寬不多捲 */
+
+/* ===== 正式版加的元件：搜尋、進階、清單欄位、確認框、preset 管理、setup ===== */
+.searchbox { margin: 0 0.5rem; display: grid; gap: 0.25rem; }
+.searchbox input { width: 100%; border: 1px solid var(--rail-line); border-radius: 6px; background: var(--rail-2); color: var(--rail-ink); padding: 0.35rem 0.6rem; }
+.searchbox input::placeholder { color: var(--rail-ink-2); }
+.searchbox p { margin: 0; min-height: 1.2em; font-size: 0.75rem; color: var(--rail-ink-2); }
+.advtoggle { all: unset; box-sizing: border-box; cursor: pointer; display: flex; align-items: center; gap: 0.45rem; width: 100%; margin-top: 0.75rem; padding: 0.45rem 0.6rem;
+  font-size: 0.8125rem; font-weight: 600; color: var(--ink-2); border-top: 1px solid var(--line); }
+.advtoggle:hover { color: var(--ink); background: var(--paper-2); }
+.advtoggle:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.advtoggle .chev { width: 0.45rem; height: 0.45rem; border-right: 2px solid currentColor; border-bottom: 2px solid currentColor; transform: rotate(-45deg); transition: transform 160ms ease-out; }
+.advtoggle[aria-expanded="true"] .chev { transform: rotate(45deg); }
+.rows.adv { border-top: 0; }
+.field textarea { width: 100%; min-height: 6.5rem; resize: vertical; border: 1px solid var(--input-edge); border-radius: 6px; background: var(--card); color: var(--ink);
+  padding: 0.45rem 0.6rem; font: 0.8125rem/1.5 var(--mono); caret-color: var(--mod); }
+.records { width: 100%; border-collapse: collapse; font-size: 0.8125rem; }
+.records th { text-align: left; font-weight: 600; color: var(--ink-2); padding: 0 0.4rem 0.25rem 0; }
+.records td { padding: 0.15rem 0.4rem 0.15rem 0; }
+.records input { width: 100%; border: 1px solid var(--input-edge); border-radius: 6px; background: var(--card); padding: 0.3rem 0.45rem; font-family: var(--mono); }
+.btn-small { padding: 0.3rem 0.7rem; font-size: 0.8125rem; justify-self: start; }
+.btn-danger { background: var(--st-err); color: white; }
+.btn-danger:hover { filter: brightness(1.08); }
+.meta .btn-small { margin-left: auto; }
+.sc-preset { margin: 0; display: flex; align-items: center; gap: 0.6rem; flex-wrap: wrap; font-size: 0.75rem; color: var(--ink-2); }
+.opts.compact { margin-top: 0.3rem; gap: 0.3rem; }
+.opts.compact .opt { padding: 0.35rem 0.65rem; row-gap: 0; }
+.opts.compact .oh { font-size: 0.8125rem; line-height: 1.4; }
+.split.is-flowpage .detail { padding: 0.9rem 1.1rem 0.6rem; }
+.split.is-flowpage .detail .sets { gap: 0.55rem; }
+.banner { margin: 0.75rem 0 0; padding: 0.55rem 0.9rem; border: 1px solid var(--line); border-radius: 6px; background: var(--card); font-size: 0.875rem; }
+.banner p { margin: 0; }
+.banner.warn { display: flex; align-items: center; justify-content: space-between; gap: 1rem; border-color: var(--st-err); background: var(--err-soft); }
+.banner[hidden] { display: none; }
+dialog { border: 1.5px solid var(--st-err); border-radius: 6px; background: var(--card); color: var(--ink); padding: 1.25rem 1.5rem; max-width: 34rem; }
+dialog::backdrop { background: oklch(20% 0.02 250 / 0.45); }
+dialog h3 { margin: 0 0 0.5rem; color: var(--st-err); }
+dialog ul { margin: 0.75rem 0; padding-left: 1.1rem; color: var(--st-err); }
+dialog .actions { display: flex; gap: 0.5rem; }
+.pm { margin-top: 1.1rem; padding-top: 0.9rem; border-top: 1px solid var(--line); display: grid; gap: 0.5rem; }
+.pm h4 { margin: 0; font-size: 0.875rem; }
+.pm select, .field select { justify-self: start; border: 1px solid var(--input-edge); border-radius: 6px; background: var(--card); color: var(--ink); padding: 0.3rem 0.5rem; }
+.pm-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem; }
+.pm-rename { display: inline-flex; gap: 0.3rem; }
+.pm input[type=text] { width: 9rem; border: 1px solid var(--input-edge); border-radius: 6px; background: var(--card); padding: 0.3rem 0.5rem; }
+.pm-grid { display: grid; grid-template-columns: auto 1fr; align-items: center; gap: 0.35rem 0.75rem; font-size: 0.8125rem; }
+.pm-grid input[type=text] { width: 100%; }
+.pm .note { margin: 0; }
+.pm-actions .pm-in-use { margin: 0; flex-basis: 100%; }
+.adopt { display: flex; align-items: center; gap: 0.35rem; margin-top: 0.25rem; font-size: 0.8125rem; }
+.start h3 { margin: 0 0 0.25rem; font-size: 1.0625rem; }
+.start .opts { max-width: 40rem; }
+.modcopy { margin-top: 1rem; display: grid; gap: 0.5rem; }
+.modcopy .note { margin: 0; }
+.stepper b small { margin-left: 0.15rem; font: 0.6875rem var(--mono); color: var(--ink-2); }
+.recbox .btn { white-space: normal; text-align: left; }
+.stepper.cell { position: relative; }
+.stepper .cellrec { all: unset; position: absolute; border-radius: 999px; background: var(--rec-bg); color: var(--rec-ink); box-shadow: 0 0 0 1px var(--rec-edge); top: -0.55rem; right: -0.2rem; z-index: 1; cursor: pointer; border: 0; padding: 0 0.3rem; font: 600 0.625rem/1.4 var(--sans); }
+.stepper .cellrec:focus-visible { outline: 2px solid var(--focus); }
+.sets .recbox { margin-top: 0.4rem; padding: 0.5rem 0.7rem; gap: 0.2rem; }
+.sets .recbox p { font-size: 0.8125rem; }
+.sets .recbox .btn { margin-top: 0.1rem; padding: 0.2rem 0.55rem; font-size: 0.75rem; }
+.detail.tight .sc:not(.is-open) .sc-help { display: -webkit-box; -webkit-line-clamp: 1; -webkit-box-orient: vertical; overflow: hidden; }
+.detail.tighter .sc:not(.is-open) .sc-help { display: none; }
+.detail.tighter .sets { gap: 0.5rem; }
+@media (max-height: 820px) {  /* 1280×800: the review grid and the "who this sends" boxes give back a few pixels */
+  .stepper button { width: 1.45rem; height: 1.45rem; }
+  .pcol { padding: 0.4rem 0.65rem 0.45rem; }
+  .pcol h4 { margin-bottom: 0.2rem; }
+  .pcol ul { gap: 0.2rem; }
+  .preview { margin-top: 0.35rem; }
+}
+.detail.tighter .opts.compact .opt { padding-block: 0.25rem; }
+.detail.tighter .opts.compact .oh { font-size: 0.75rem; line-height: 1.35; }
+.detail .opts, .detail .opt { min-width: 0; }
+.entry .pz { margin-left: 0.4rem; }
+.is-finished .steps, .is-finished .searchbox { opacity: 0.5; pointer-events: none; }
+</style>
+</head>
+<body class="theme-rack layout-u layout-e">
+<nav class="rail" id="rail" aria-label="設定分頁">
+  <div class="brand">
+    <h1 id="brand-title">yunstack 設定面板</h1>
+    <p id="proj"></p>
+  </div>
+  <div class="searchbox">
+    <label class="sr" for="search" id="search-label">搜尋設定</label>
+    <input type="search" id="search" autocomplete="off" spellcheck="false">
+    <p id="search-info" aria-live="polite"></p>
+  </div>
+  <ol class="steps" id="steps"></ol>
+  <p class="legend" aria-hidden="true">
+    <span><i class="tick mod"></i><span id="lg-mod">專案改過</span></span>
+    <span><i class="tick dirty"></i><span id="lg-dirty">還沒存</span></span>
+    <span><i class="tick err"></i><span id="lg-err">有錯</span></span>
+  </p>
+  <div class="savebox">
+    <p id="dirty-count" aria-live="polite"></p>
+    <div class="save-row">
+      <button class="btn btn-save" id="save" type="button" disabled>存檔</button>
+      <button class="btn btn-ghost" id="discard" type="button" disabled>放棄改動</button>
+    </div>
+    <p id="save-info" aria-live="polite"></p>
+    <div class="restart" id="restart" role="status" hidden></div>
+  </div>
+</nav>
+<main>
+  <header class="top">
+    <h2 id="page-title"></h2>
+    <div class="top-actions">
+      <button class="modebtn" id="modebtn" type="button" role="switch" aria-checked="true"><span class="sw" aria-hidden="true"></span><span class="mode-text"></span></button>
+      <button class="presetbtn" id="presetbtn" type="button"><span>Preset</span><code id="preset-name"></code></button>
+    </div>
+  </header>
+  <p class="banner" id="edit-banner" hidden></p>
+  <div class="banner warn" id="conflict" role="alert" hidden>
+    <span id="conflict-text"></span>
+    <button class="btn btn-plain" id="conflict-reload" type="button"></button>
+  </div>
+  <section class="panel" id="preset-panel" hidden aria-labelledby="pp-title">
+    <h3 id="pp-title" tabindex="-1"></h3>
+    <p id="pp-note"></p>
+    <div id="pp-body"></div>
+    <div class="actions">
+      <button class="btn btn-primary" id="pp-apply" type="button"></button>
+      <button class="btn btn-plain" id="pp-cancel" type="button"></button>
+    </div>
+  </section>
+  <p class="general" id="general-error" role="alert" hidden></p>
+  <div class="split">
+    <div class="list" id="list"></div>
+    <aside class="detail" id="detail"></aside>
+  </div>
+</main>
+<dialog id="loosen" aria-labelledby="loosen-title">
+  <h3 id="loosen-title"></h3>
+  <p id="loosen-note"></p>
+  <ul id="loosen-list"></ul>
+  <div class="actions">
+    <button class="btn btn-danger" id="loosen-ok" type="button"></button>
+    <button class="btn btn-plain" id="loosen-cancel" type="button" autofocus></button>
+  </div>
+</dialog>
+<dialog id="confirm" aria-labelledby="confirm-title">
+  <h3 id="confirm-title"></h3>
+  <p id="confirm-note"></p>
+  <div class="actions">
+    <button class="btn btn-danger" id="confirm-ok" type="button"></button>
+    <button class="btn btn-plain" id="confirm-cancel" type="button" autofocus></button>
+  </div>
+</dialog>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const QUERY = new URLSearchParams(location.search);
+const TOKEN = QUERY.get("t") || "";
+const PRESET_TARGET = QUERY.get("preset");  // editing a preset instead of the project
+const ACTIONS = ["block", "ask", "off"];
+const MAIN_REVIEWERS = ["reviewer_standards", "reviewer_spec", "reviewer_bugs", "reviewer_security"];
+const RESET = { $reset: true };  // "恢復預設": the server removes the project's value
+let state = null;
+let items = {};          // path -> item
+let edits = {};          // path -> unsaved value
+let errors = {};         // path -> message; _general for the rest
+let page = null;
+let sel = null;          // what the right side shows: {type: "item"|"cell"|"mode"|"preset"|"role"|"start", path, mode}
+let pendingPreset = null;
+let readySent = false;
+let hoverTimer = 0;
+let recBefore = {};
+let recApplied = false;
+let roleEntry = {};
+let advOpen = {};        // page id -> advanced settings shown
+let openSetting = "review.acceptance";
+let searchHits = [];
+let searchAt = -1;
+let finished = false;
+let pendingLoosen = null;  // the request to repeat once the user confirms loosening
+
+/* ---------- 中英文字：畫面文字以繁中寫，英文版查這張表 ---------- */
+const EN = {
+  "yunstack 設定面板": "yunstack settings", "搜尋設定": "Search settings", "搜尋設定（中文或英文）": "Search settings",
+  "專案改過": "Project set", "還沒存": "Unsaved", "有錯": "Error", "存檔": "Save", "放棄改動": "Discard",
+  "完成": "Done", "設定分頁": "Settings pages", "設定詳細": "Setting details", "深色": "Dark", "淺色": "Light",
+  "深色模式": "Dark mode", "專案：": "Project: ", "開始": "Start", "確認切換": "Switch", "取消": "Cancel",
+  "（沒設）": "(not set)", "（沒有）": "(none)", "開": "On", "關": "Off", "{n} 項": "{n} items", "{n} 條": "{n} rules",
+  "{n} 項標慢": "{n} marked slow", "沒有未存的改動": "No unsaved changes", "{n} 項還沒存（Ctrl+S 存檔）": "{n} unsaved (Ctrl+S saves)",
+  "存檔（{n} 項）": "Save ({n})", "{n} 項未存": "{n} unsaved", "存檔被擋下：": "Not saved: ", "存檔中…": "Saving…",
+  "已存檔，花 {s} 秒": "Saved in {s} s", "沒有存：{n} 個問題": "Not saved: {n} problems", "已放棄未存的改動": "Unsaved changes discarded",
+  "preset：": "preset: ", "推薦": "Recommended", "理由：": "Why: ", "目前就是推薦前的值（{v}）": "Already the earlier value ({v})",
+  "還原成推薦前的值（{v}）": "Back to the earlier value ({v})", "恢復預設": "Restore default",
+  "改回 preset 的值，存檔後這個設定跟著 preset 走。": "Back to the preset value; after saving it follows the preset.",
+  "值": "Value", "一行一個": "One per line", "新增一列": "Add a row", "刪除這一列": "Delete this row",
+  "verification.checks 還沒有檢查指令。": "verification.checks has no commands yet.", "慢": "Slow",
+  "進階（{n}）": "Advanced ({n})", "進階": "Advanced",
+  "換設定": "next setting", "進右側改值": "edit on the right", "回清單": "back to the list", "進選項卡片": "into the options", "回矩陣": "back to the grid",
+  "規則": "Rule", "Safety Hook 規則（列是規則、欄是模式）": "Safety Hook rules (rows are rules, columns are modes)",
+  "和 preset 不同：格子下方寫 preset 值；沒寫的就和 preset 一樣": "Differs from the preset: the preset value is written under it; blank means the same",
+  "點一下換值，或用方向鍵移動、B／A／O 直接設": "Click to change, or move with arrow keys and press B / A / O",
+  "擋什麼：": "Stops: ", "模式（.yunstack/state.json 的 mode）": "Mode (mode in .yunstack/state.json)",
+  "這一欄的每一格，是在這個模式下各條規則怎麼處理。切模式用 set-mode。": "Each cell in this column is what a rule does in this mode. Switch modes with set-mode.",
+  "（sleep 沒人能按確認框，ask 會當成 block。）": " (Nobody answers prompts in sleep, so ask counts as block.)",
+  "{rule} 在 {mode} 模式": "{rule} in {mode} mode",
+  "審查流程": "Review flow", "ship 時跑一次，過了才合併；虛線＝不跑、紫框＝還沒存、(n)＝preset 值": "Runs once at ship; merges on pass. Dashed = off, purple = unsaved, (n) = preset",
+  "敏感檔檢查": "Sensitive file check", "一定跑": "always", "審查崗位": "Reviewers", "同時跑": "run together", "同時跑；每格是這一級派幾個": "run together; each cell is how many this level sends",
+  "照規格實跑": "runs the spec", "不跑": "not run", "寫完成告知": "writes overview", "不寫": "not written", "合併": "Merge",
+  "審查・合併前唯一一次驗收": "Review · the one check before merge", "這次會派誰": "Who this sends",
+  "只照規格實跑，不派審查崗位。": "Only runs the spec; no reviewers are sent.", "一般改動": "Normal change", "改到敏感檔": "Sensitive files",
+  "敏感檔或超過 {n} 行": "Sensitive files or over {n} lines", "改到敏感檔或超過 {n} 行": "Sensitive files or over {n} lines",
+  "手動才用": "manual only", "目前用這級": "in use", "所有改動都一樣（{d}）": "Every change the same ({d})",
+  "這一級沒有派任何審查崗位。": "This level sends no reviewers.", "審完再實跑": "runs after review",
+  "{name} 少派一個": "{name}: one fewer", "{name} 多派一個": "{name}: one more", "{name} 在 {level}": "{name} at {level}", "派 {n} 個": "sends {n}",
+  "審查設定": "Review settings",
+  "驗收方式是 result：只照規格實際跑、不審程式碼，所以審查深度和各級人數鎖住。改動含程式碼時，ship 會自動補審。":
+    "Acceptance is result: it only runs the spec without reading code, so depth and counts are locked. When code changed, ship adds a review.",
+  "主流程": "Main flow", "點節點改它用的引擎、模型、effort；虛線的模型用不到": "Click a node to change its engine, model and effort; dashed models are not used",
+  "支線": "Side roles", "不在主流程上，需要時才派": "Not on the main flow; sent when needed",
+  "coordinator 派：run-experiment 時": "coordinator: run-experiment", "coordinator 派：retro 寫報告": "coordinator: retro report", "coordinator 派：retro 時": "coordinator: retro",
+  "implementer 卡住時問": "implementer: when stuck", "預設": "default", "用不到": "unused",
+  "審查頁設定的人數用不到這個模型": "The counts on the review page never reach this model",
+  "模型設定（照順序）": "Models (in order)", "新增一個模型": "Add a model", "第 {n} 個往前": "Move #{n} up", "第 {n} 個往後": "Move #{n} down",
+  "刪除第 {n} 個": "Delete #{n}", "第 {n} 個：引擎": "#{n}: engine", "引擎": "Engine", "模型": "Model",
+  "roles.yaml 還沒有這個崗位，先用 {from} 的設定；存檔時一起寫進去。": "roles.yaml has no entry yet; it starts from {from} and is written on save.",
+  "這個崗位一次只派一個，只用第 1 個設定。": "This role is sent once; only the first model is used.",
+  "派多個時照這個順序取設定，不夠就重複用最後一個。": "When several are sent they take models in this order, repeating the last.",
+  "，第 {n} 個以後用不到": ", models from #{n} on are unused",
+  "整套預設值。換 preset 會先列出哪些值會變，確認才切；你在專案裡改過的值保留。": "A full set of defaults. Switching lists what changes first; values you set in the project are kept.",
+  "有還沒存的改動，先存檔或放棄改動才能換 preset。": "There are unsaved changes; save or discard them before switching.",
+  "從 {from} 切到 {to}：這些值會變": "From {from} to {to}: these values change",
+  "兩個 preset 在這個面板列的設定上沒有差別。": "The two presets set the same values.",
+  "列出 {n} 個設定：兩邊 preset 不同的，和你在專案改過的；改過的 {k} 個預設保留你的值，勾選就改用新 preset 的值。": "{n} settings: the ones the presets disagree on and the ones you set; your {k} keep your value unless ticked.",
+  "設定": "Setting", "目前 → 切換後": "Now → after", "備註": "Note", "你改過，保留": "You set this; kept",
+  "新 preset 是 {v}": "New preset: {v}", "改用新 preset 的值": "Use the new preset's value", "已切到 {p}，花 {s} 秒": "Switched to {p} in {s} s",
+  "管理 preset": "Manage presets", "要管理的 preset": "Preset to manage", "修改": "Edit", "改名": "Rename", "新名字": "New name",
+  "刪除": "Delete", "隱藏": "Hide", "叫回來": "Show again", "恢復原廠": "Factory reset", "新增 preset": "New preset",
+  "名稱": "Name", "當底的 preset": "Based on", "一句說明": "One-line description", "建立並開始改": "Create and edit",
+  "（已隱藏）": " (hidden)", "（你改過）": " (changed by you)", "內建": "built-in", "自己的": "yours",
+  "派 {n}": "sends {n}", "各級派幾個（{levels}）；在審查頁改": "How many each level sends ({levels}); change it on the review page",
+  "刪除 preset {p}？": "Delete preset {p}?",
+  "其他專案用這個 preset 的，下次讀設定會報錯，要重選 preset。": "Other projects using this preset will get an error next time they read their settings and must pick another preset.",
+  "還在被用，不能刪：": "Still in use, cannot delete: ",
+  "（檔案壞了）": " (file broken)",
+  "內建的 preset 只會從清單隱藏，用它的專案照常能用，可以再叫回來。": "Built-in presets are only hidden; projects using them still work, and you can show them again.",
+  "修改內建 preset 會存成你資料夾裡的同名覆寫檔，「恢復原廠」把它拿掉。": "Editing a built-in saves an override in your folder; Factory reset removes it.",
+  "改名後還寫舊名字的專案照常能用，會提示已改名；目前專案自動改成新名字。": "Projects still naming the old name keep working with a notice; this project switches to the new name.",
+  "正在修改 preset {p}：存檔寫進 ~/.yunstack/presets/，不動專案。": "Editing preset {p}: saving writes to ~/.yunstack/presets/, not the project.",
+  "回到專案": "Back to the project", "已完成": "Done",
+  "設定檔在面板開著時被別人改過，沒有存。你的改動還在畫面上。": "Someone changed the settings file while the panel was open, so nothing was saved. Your changes are still here.",
+  "重新載入（保留我的改動）": "Reload (keep my changes)",
+  "這些 Safety Hook 規則會變鬆": "These Safety Hook rules get looser",
+  "調鬆後 Claude 可能不用問你就做這些事。確定要存嗎？": "Once looser, Claude may do these without asking you. Save anyway?",
+  "確認，照樣存": "Save anyway", "{rule}：{mode} 從 {from} 變 {to}": "{rule}: {mode} from {from} to {to}",
+  "已在跑的子 session 要重開才會用新設定（崗位模型、派工、零件）。": "Running sub-sessions need a restart to use the new settings (role models, dispatch, modules).",
+  "受保護的檔改了：跑 python <yunstack>/tools/protect_sync.py 更新 Claude Code 的專案設定（.claude/settings.json），再重開 Claude Code。":
+    "Protected files changed: run python <yunstack>/tools/protect_sync.py to update Claude Code's project settings (.claude/settings.json), then restart Claude Code.",
+  "複製成專案版": "Copy into the project", "這個零件已有專案版：.yunstack/modules/{n}.md": "The project already has its own copy: .yunstack/modules/{n}.md",
+  "已複製到 {p}，之後改那份檔。": "Copied to {p}; edit that file from now on.",
+  "把預設版複製到 .yunstack/modules/，之後專案讀自己的那份。": "Copies the default into .yunstack/modules/; the project then reads its own copy.",
+  "沒有符合「{q}」的設定": "No setting matches \"{q}\"", "{n} 個符合，Enter 看下一個": "{n} matches, Enter for the next",
+  "選一個 preset 當起點": "Pick a preset to start from",
+  "每個 preset 是一整套預設值，之後每一頁都還能改。選好後看看其他頁，按「完成」才寫檔。": "Each preset is a full set of defaults you can still change on every page. Look through the pages, then press Done to write the files.",
+  "自訂": "Custom", "選一個 preset 當底，再到各頁改成你要的值。": "Pick a preset as the base, then change values on each page.",
+  "當底": "Base", "設定已寫入，面板已關閉，可以關掉這個分頁回到對話。": "Settings written and the panel closed. You can close this tab and go back to the chat.",
+  "崗位模型不在 preset 裡": "Role models are not part of a preset",
+};
+let LANG = "zh";
+function T(text, vars) {
+  let out = LANG === "en" && EN[text] !== undefined ? EN[text] : text;
+  for (const [key, value] of Object.entries(vars || {})) { out = out.split("{" + key + "}").join(String(value)); }
+  return out;
+}
+
+const ICON = {
+  minus: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8h10" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>',
+  plus: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8h10M8 3v10" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>',
+  up: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 10l4-4 4 4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  down: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  trash: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 4.5h10M6.5 4.5V3h3v1.5M4.5 4.5l.6 8.5h5.8l.6-8.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+};
+const CHECK_SVG = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8.5l3.2 3L13 4.5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+
+function el(tag, attrs, children) {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(attrs || {})) {
+    if (value === null || value === undefined || value === false) { continue; }
+    if (key === "text") { node.textContent = value; }
+    else if (key === "class") { node.className = value; }
+    else if (key.startsWith("on")) { node.addEventListener(key.slice(2), value); }
+    else { node.setAttribute(key, value); }
+  }
+  for (const child of children || []) {
+    if (child === null || child === undefined || child === false) { continue; }
+    node.append(child);
+  }
+  return node;
+}
+function fill(node, ...children) {  // skips null / undefined / false so they never show as text
+  node.replaceChildren(...children.filter((child) => child !== null && child !== undefined && child !== false));
+}
+function same(a, b) { return JSON.stringify(a) === JSON.stringify(b); }
+function isReset(value) { return value !== null && typeof value === "object" && !Array.isArray(value) && value.$reset === true; }
+
+function show(value, item) {
+  if (isReset(value)) { return show(item ? item.preset : null, item); }
+  if (item && item.kind === "checks") { return value && value.length ? T("{n} 項標慢", { n: value.length }) : T("（沒有）"); }
+  if (item && item.kind === "records") { return value && value.length ? T("{n} 條", { n: value.length }) : T("（沒有）"); }
+  if (Array.isArray(value) && value.length && typeof value[0] === "object") { return value.map(entryText).join(" ＋ "); }
+  if (Array.isArray(value)) {
+    if (!value.length) { return T("（沒有）"); }
+    const joined = value.join(", ");
+    return joined.length <= 28 ? joined : T("{n} 項", { n: value.length });
+  }
+  if (value === null || value === undefined || value === "") { return T("（沒設）"); }
+  if (value === true) { return T("開"); }
+  if (value === false) { return T("關"); }
+  if (typeof value === "object") { return Object.entries(value).map(([mode, action]) => mode + " " + action).join("、"); }
+  return String(value);
+}
+function valueOf(item) {
+  if (item.path in edits) { return isReset(edits[item.path]) ? item.preset : edits[item.path]; }
+  return item.current;
+}
+function sectionOf(path) { return state.sections.find((section) => section.items.some((item) => item.path === path)); }
+function setEdit(item, value) {
+  const text = item.kind === "number" || item.kind === "text";
+  if (same(value, item.current) || (text && String(value).trim() === String(item.current ?? ""))) {
+    delete edits[item.path];
+  } else {
+    edits[item.path] = value;
+  }
+  delete errors[item.path];
+  refreshStatus();
+}
+function resetItem(item) {
+  if (item.modified) { edits[item.path] = RESET; } else { delete edits[item.path]; }  // never written: dropping the edit is already the preset
+  delete errors[item.path];
+  refreshStatus();
+  if (page === "review") { renderReviewPage(); } else { renderDetail(); }
+}
+function statusOf(item) {
+  if (item.path in errors) { return "err"; }
+  if (item.path in edits) { return "dirty"; }
+  if (item.modified) { return "mod"; }
+  return "";
+}
+
+/* ---------- 左側分頁 ---------- */
+function pages() {
+  const list = state.sections.map((section) => ({ id: section.id, title: section.title, items: section.items }));
+  if (state.setup) { list.unshift({ id: "start", title: T("開始"), items: [] }); }
+  return list;
+}
+function renderSteps() {
+  fill($("steps"), ...pages().map((section) => el("li", {}, [
+    el("button", { class: "step", type: "button", "data-sec": section.id, onclick: () => goPage(section.id) }, [
+      el("span", { class: "dot", "aria-hidden": "true" }),
+      el("span", { class: "t" }, [el("span", { text: section.title }), el("span", { class: "count" })]),
+      el("span", { class: "ticks", "aria-hidden": "true" }, section.items.map((item) => el("i", { class: "tick", "data-tick": item.path }))),
+    ]),
+  ])));
+}
+function goPage(id) {
+  page = id;
+  history.replaceState(null, "", location.search + "#" + id);
+  for (const button of document.querySelectorAll(".step")) { button.setAttribute("aria-current", button.dataset.sec === id ? "page" : "false"); }
+  const section = pages().find((s) => s.id === id);
+  $("page-title").textContent = section.title;
+  $("list").parentElement.classList.toggle("is-flowpage", id === "roles" || id === "review");
+  $("list").parentElement.classList.toggle("is-review", id === "review");
+  if (id === "start") { renderStart(); refreshStatus(); return; }
+  renderList(section);
+  const first = section.items[0];
+  if (id === "review") { sel = null; }
+  else if (first.kind === "role") { select({ type: "role", path: first.path }); }
+  else if (first.kind === "rule") { select({ type: "cell", path: first.path, mode: "default" }); }
+  else { select({ type: "item", path: first.path }); }
+  refreshStatus();
+}
+
+/* ---------- 中間清單 ---------- */
+function hoverSelect(target) {
+  clearTimeout(hoverTimer);
+  const active = document.activeElement;
+  if (active && $("detail").contains(active) && (active.tagName === "TEXTAREA" || (active.tagName === "INPUT" && active.type === "text"))) { return; }
+  hoverTimer = setTimeout(() => select(target), 90);
+}
+function rowFor(item) {
+  return el("button", {
+    class: "row", type: "button", "data-path": item.path,
+    onmouseenter: () => hoverSelect({ type: "item", path: item.path }),
+    onmouseleave: () => clearTimeout(hoverTimer),
+    onfocus: () => select({ type: "item", path: item.path }),
+    onclick: () => focusDetail(),
+  }, [
+    el("span", { class: "name" }, [document.createTextNode(item.label), recOf(item.path) ? recTag() : null]),
+    el("span", { class: "val" }),
+    el("span", { class: "mark", "aria-hidden": "true" }),
+  ]);
+}
+function advToggle(pageId, count) {
+  const open = Boolean(advOpen[pageId]);
+  return el("button", { class: "advtoggle", type: "button", "aria-expanded": String(open), "data-k": "adv=" + pageId,
+    onclick: () => {
+      advOpen[pageId] = !open;
+      if (pageId === "review") { renderReviewPage("adv=review"); return; }
+      renderList(state.sections.find((s) => s.id === pageId));
+      refreshStatus();
+      document.querySelector('[data-k="adv=' + pageId + '"]')?.focus();
+    } },
+  [el("span", { class: "chev", "aria-hidden": "true" }), document.createTextNode(T("進階（{n}）", { n: count }))]);
+}
+function rowsWithAdvanced(pageId, list) {
+  const common = list.filter((item) => !item.advanced);
+  const advanced = list.filter((item) => item.advanced);
+  return [
+    common.length ? el("div", { class: "rows" }, common.map(rowFor)) : null,
+    advanced.length ? advToggle(pageId, advanced.length) : null,
+    advanced.length && advOpen[pageId] ? el("div", { class: "rows adv" }, advanced.map(rowFor)) : null,
+  ];
+}
+function renderList(section) {
+  const list = $("list");
+  if (section.id === "roles") { renderFlow(); return; }
+  if (section.id === "review") { renderReviewPage(); return; }
+  if (section.id !== "safety") { fill(list, ...rowsWithAdvanced(section.id, section.items)); return; }
+  const rules = section.items.filter((item) => item.kind === "rule");
+  const others = section.items.filter((item) => item.kind !== "rule");
+  const byName = Object.fromEntries(rules.map((item) => [item.label, item]));
+  const head = el("tr", {}, [el("th", { scope: "col", text: T("規則") }), ...state.modes.map((mode) => el("th", { scope: "col" }, [
+    el("button", { class: "modeh", type: "button", "data-mode": mode.value, text: mode.value,
+      onmouseenter: () => hoverSelect({ type: "mode", mode: mode.value }), onmouseleave: () => clearTimeout(hoverTimer),
+      onfocus: () => select({ type: "mode", mode: mode.value }) }),
+  ]))]);
+  const body = [];
+  for (const group of state.rule_groups) {
+    body.push(el("tr", { class: "grp" }, [el("th", { colspan: "4", scope: "colgroup", text: group.title })]));
+    for (const name of group.rules) {
+      const item = byName[name];
+      body.push(el("tr", {}, [
+        el("th", { scope: "row" }, [el("code", { text: name }), recOf(item.path) ? recTag() : null]),
+        ...state.modes.map((mode) => el("td", {}, [el("button", {
+          class: "cell", type: "button", tabindex: "-1", "data-path": item.path, "data-mode": mode.value,
+          onmouseenter: () => hoverSelect({ type: "cell", path: item.path, mode: mode.value }), onmouseleave: () => clearTimeout(hoverTimer),
+          onfocus: () => select({ type: "cell", path: item.path, mode: mode.value }),
+          onclick: () => cycleCell(item, mode.value), onkeydown: (event) => cellKey(event, item, mode.value),
+        })])),
+      ]));
+    }
+  }
+  fill(list,
+    el("table", { class: "matrix", "aria-label": T("Safety Hook 規則（列是規則、欄是模式）") }, [el("thead", {}, [head]), el("tbody", {}, body)]),
+    el("p", { class: "matrix-note" }, [
+      el("span", {}, [el("i", { "aria-hidden": "true" }), document.createTextNode(T("和 preset 不同：格子下方寫 preset 值；沒寫的就和 preset 一樣"))]),
+      el("span", { text: T("點一下換值，或用方向鍵移動、B／A／O 直接設") }),
+    ]),
+    ...rowsWithAdvanced("safety", others),
+  );
+  const current = sel && sel.type === "cell" ? list.querySelector('.cell[data-path="' + sel.path + '"][data-mode="' + sel.mode + '"]') : null;
+  (current || list.querySelector(".cell")).tabIndex = 0;
+}
+function ruleValue(item, mode) { return valueOf(item)[mode]; }
+function setCell(item, mode, action) {
+  const next = Object.assign({}, valueOf(item));
+  next[mode] = action;
+  setEdit(item, next);
+  if (sel && sel.type === "cell" && sel.path === item.path && sel.mode === mode) { syncDetailChoice(action); }
+}
+function cycleCell(item, mode) { setCell(item, mode, ACTIONS[(ACTIONS.indexOf(ruleValue(item, mode)) + 1) % ACTIONS.length]); }
+function cellKey(event, item, mode) {
+  const key = event.key.toLowerCase();
+  const direct = { b: "block", a: "ask", o: "off" }[key];
+  if (direct) { event.preventDefault(); setCell(item, mode, direct); return; }
+  const moves = { arrowup: [-1, 0], arrowdown: [1, 0], arrowleft: [0, -1], arrowright: [0, 1] }[key];
+  if (!moves) { return; }
+  event.preventDefault();
+  const cells = [...document.querySelectorAll(".cell")];
+  const columns = state.modes.length;
+  const index = cells.indexOf(event.currentTarget);
+  const row = Math.floor(index / columns) + moves[0];
+  const col = (index % columns) + moves[1];
+  if (row < 0 || col < 0 || col >= columns || row * columns + col >= cells.length) { return; }
+  const target = cells[row * columns + col];
+  for (const cell of cells) { cell.tabIndex = -1; }
+  target.tabIndex = 0;
+  target.focus();
+}
+
+/* ---------- 推薦 ---------- */
+function recOf(path) { return state.recommendations[path] || null; }
+function recTag() { return el("span", { class: "tag rec", text: T("推薦") }); }
+function shortRecTag() {  // flow-chart cards are narrow: "Rec" in English
+  let text = "推薦";
+  if (LANG === "en") { text = "Rec"; }
+  return el("span", { class: "tag rec", text: text, title: T("推薦") });
+}
+function savedValue(path) {
+  const keys = path.split(".");
+  if (keys[0] === "review" && keys[1] === "levels" && keys.length === 4) { return (state.roles.levels[keys[2]] || {})[keys[3]] || 0; }
+  return items[path].current;
+}
+function editedValue(path) { return path in edits ? edits[path] : savedValue(path); }
+function revertRec(path) {
+  const keys = path.split(".");
+  if (keys[0] === "review" && keys[1] === "levels") { setLevelCount(keys[3], recBefore[path], keys[2]); }
+  else { setEdit(items[path], recBefore[path]); }
+  if (page === "roles") { renderFlow(); }
+  if (page === "review") { renderReviewPage(); return; }
+  const keep = sel;
+  sel = null;
+  select(keep);
+}
+function recBox(path, title) {
+  const rec = recOf(path);
+  if (!rec) { return null; }
+  const unchanged = same(editedValue(path), recBefore[path]);
+  const item = items[path];
+  return el("div", { class: "recbox" }, [
+    el("p", {}, [recTag(), document.createTextNode("　" + (title ? title + "：" : "") + show(rec.value, item))]),
+    el("p", { text: T("理由：") + rec.reason }),
+    el("button", { class: "btn btn-plain", type: "button", disabled: unchanged ? "" : null, onclick: () => revertRec(path),
+      text: unchanged ? T("目前就是推薦前的值（{v}）", { v: show(recBefore[path], item) }) : T("還原成推薦前的值（{v}）", { v: show(recBefore[path], item) }) }),
+  ]);
+}
+
+/* ---------- 右側詳細 ---------- */
+function select(target) {
+  clearTimeout(hoverTimer);
+  if (sel && same(sel, target)) { return; }
+  sel = target;
+  renderDetail();
+  markSelection();
+}
+function markSelection() {
+  for (const node of document.querySelectorAll(".is-sel")) { node.classList.remove("is-sel"); }
+  if (!sel) { return; }
+  if (sel.type === "item") { document.querySelector('.row[data-path="' + sel.path + '"]')?.classList.add("is-sel"); }
+  if (sel.type === "cell") { document.querySelector('.cell[data-path="' + sel.path + '"][data-mode="' + sel.mode + '"]')?.classList.add("is-sel"); }
+  if (sel.type === "mode") { document.querySelector('.modeh[data-mode="' + sel.mode + '"]')?.classList.add("is-sel"); }
+  if (sel.type === "preset") { $("presetbtn").classList.add("is-sel"); }
+  if (sel.type === "role") { document.querySelector('#list [data-path="' + sel.path + '"]')?.classList.add("is-sel"); }
+}
+function optionCard(name, option, checked, label, extra, onPick) {
+  const input = el("input", { type: "radio", class: "sr", name: name, value: String(option.value), "data-k": name + "=" + String(option.value) });
+  input.checked = checked;
+  input.addEventListener("change", () => { if (input.checked) { onPick(option.value); } });
+  const check = el("span", { class: "check", "aria-hidden": "true" });
+  check.innerHTML = CHECK_SVG;
+  return el("label", { class: "opt" }, [
+    input, check,
+    el("span", { class: "ov" }, [extra, label, option.isRec ? el("span", { class: "pz rec", text: T("推薦") }) : null,
+      option.isPreset ? el("span", { class: "pz", text: "preset" }) : null]),
+    option.help ? el("span", { class: "oh", text: option.help }) : null,
+  ]);
+}
+function optionLabel(item, value) {
+  if (item.kind === "bool") { return el("b", { text: value ? T("開") : T("關"), "data-on": value ? "1" : "0" }); }
+  return el("code", { text: String(value) });
+}
+function detailHead(title, path, help, extra) {
+  return [el("h3", { text: title }), path ? el("code", { class: "path", text: path }) : null, help ? el("p", { class: "help", text: help }) : null, extra];
+}
+function resetButton(item) {
+  if (item.kind === "role" || isReset(edits[item.path])) { return null; }
+  if (!item.modified && same(valueOf(item), item.preset)) { return null; }  // 結果驗收使用者定: shown whenever it differs from the preset, saved or not
+  return el("button", { class: "btn btn-plain btn-small", type: "button", "data-k": "reset=" + item.path, title: T("改回 preset 的值，存檔後這個設定跟著 preset 走。"),
+    onclick: () => resetItem(item), text: T("恢復預設") });
+}
+function itemMeta(item, presetText) {
+  const tags = [];
+  const status = statusOf(item);
+  if (item.modified && !isReset(edits[item.path])) { tags.push(el("span", { class: "tag mod", text: T("專案改過") })); }
+  if (item.path in edits) { tags.push(el("span", { class: "tag dirty", text: T("還沒存") })); }
+  return el("div", { class: "meta", id: "d-meta", "data-status": status }, [...tags, el("span", { text: T("preset：") + presetText }), resetButton(item)]);
+}
+
+/* 每種設定的編輯元件；清單頁右側和審查頁右欄共用 */
+function editor(item, locked, compact) {
+  const name = (compact ? "b-" : "d-") + item.path;
+  if (item.kind === "checks") {
+    const picked = valueOf(item) || [];
+    if (!item.checks.length) { return el("p", { class: "note", text: T("verification.checks 還沒有檢查指令。") }); }
+    return el("fieldset", { class: "opts" }, [el("legend", { class: "sr", text: item.label }), ...item.checks.map((command) => {
+      const box = el("input", { type: "checkbox", value: command, "data-k": name + "=" + command });
+      box.checked = picked.includes(command);
+      box.addEventListener("change", () => {
+        const chosen = [...box.closest("fieldset").querySelectorAll("input:checked")].map((input) => input.value);
+        setEdit(item, item.checks.filter((c) => chosen.includes(c)));
+        rerender(name + "=" + command);
+      });
+      return el("label", { class: "chk" }, [box, el("code", { text: command }), box.checked ? el("span", { class: "pz", text: T("慢") }) : null]);
+    })]);
+  }
+  if (item.options.length) {
+    const recValue = recOf(item.path) ? recOf(item.path).value : undefined;
+    const cards = optionsOf(item).map((option) => optionCard(name, {
+      value: option.value, help: option.help, isPreset: same(option.value, item.preset), isRec: recValue !== undefined && same(recValue, option.value),
+    }, same(valueOf(item), option.value), optionLabel(item, option.value), null, (value) => { setEdit(item, value); rerender(name + "=" + String(value)); }));
+    const box = el("fieldset", { class: "opts" + (compact ? " compact" : ""), disabled: locked ? "" : null }, [el("legend", { class: "sr", text: item.label }), ...cards]);
+    return box;
+  }
+  if (item.kind === "list") {
+    const area = el("textarea", { id: name, rows: "4", spellcheck: "false", "data-k": name, "aria-label": item.label + "（" + T("一行一個") + "）",
+      "aria-invalid": item.path in errors ? "true" : null, disabled: locked ? "" : null });
+    area.value = (valueOf(item) || []).join("\n");
+    area.addEventListener("input", () => setEdit(item, area.value.split("\n").map((line) => line.trim()).filter(Boolean)));
+    return el("div", { class: "field" }, [el("label", { for: name, text: T("一行一個") }), area]);
+  }
+  if (item.kind === "records") {
+    const rows = (valueOf(item) || []).map((row) => Object.assign({}, row));
+    const commit = (next, focusKey) => { setEdit(item, next); rerender(focusKey); };
+    const table = el("table", { class: "records" }, [
+      el("thead", {}, [el("tr", {}, [...item.fields.map((f) => el("th", { scope: "col", text: f.label })), el("th", {}, [el("span", { class: "sr", text: T("刪除這一列") })])])]),
+      el("tbody", {}, rows.map((row, i) => el("tr", {}, [
+        ...item.fields.map((f) => {
+          const input = el("input", { type: "text", spellcheck: "false", "data-k": name + "@" + i + "." + f.key, "aria-label": f.label + " " + (i + 1),
+            inputmode: f.number ? "decimal" : null });
+          input.value = row[f.key] === undefined || row[f.key] === null ? "" : String(row[f.key]);
+          input.addEventListener("input", () => {
+            const next = rows.map((r) => Object.assign({}, r));
+            const raw = input.value;
+            next[i][f.key] = f.number && raw.trim() !== "" && !Number.isNaN(Number(raw)) ? Number(raw) : raw;
+            setEdit(item, next);
+          });
+          return el("td", {}, [input]);
+        }),
+        (() => { const b = el("button", { class: "icon-btn", type: "button", "aria-label": T("刪除這一列") + " " + (i + 1), "data-k": name + "-del" + i,
+          onclick: () => commit(rows.filter((_, j) => j !== i), name + "-add") }); b.innerHTML = ICON.trash; return el("td", {}, [b]); })(),
+      ]))),
+    ]);
+    const add = el("button", { class: "btn btn-plain btn-small", type: "button", "data-k": name + "-add", text: T("新增一列"),
+      onclick: () => commit([...rows, Object.fromEntries(item.fields.map((f) => [f.key, ""]))], name + "@" + rows.length + "." + item.fields[0].key) });
+    return el("div", { class: "field" }, [rows.length ? table : null, add]);
+  }
+  const input = el("input", { type: "text", id: name, spellcheck: "false", "data-k": name, "aria-describedby": "d-err",
+    inputmode: item.kind === "number" ? "decimal" : null, disabled: locked ? "" : null, "aria-invalid": item.path in errors ? "true" : null,
+    "aria-label": item.label, placeholder: item.path === "review.deep_over_lines" ? T("關") : null });
+  const value = valueOf(item);
+  input.value = value === null || value === undefined ? "" : String(value);
+  input.addEventListener("input", () => setEdit(item, input.value));
+  return el("div", { class: "field" }, [compact ? null : el("label", { for: name, text: T("值") }), input]);
+}
+function rerender(focusKey) {  // redraw the right side, then put focus back on the same control
+  if (page === "review") { renderReviewPage(focusKey); return; }
+  renderDetail();
+  if (focusKey) { document.querySelector('[data-k="' + CSS.escape(focusKey) + '"]')?.focus(); }
+}
+
+function renderDetail() {
+  const detail = $("detail");
+  detail.setAttribute("aria-label", T("設定詳細"));
+  if (!sel) { if (page !== "review") { fill(detail); } return; }
+  if (sel.type === "mode") {
+    const mode = state.modes.find((m) => m.value === sel.mode);
+    fill(detail, ...detailHead(mode.value, T("模式（.yunstack/state.json 的 mode）"), mode.help),
+      el("p", { class: "note", text: T("這一欄的每一格，是在這個模式下各條規則怎麼處理。切模式用 set-mode。") }));
+    return;
+  }
+  if (sel.type === "preset") { renderPresetDetail(detail); return; }
+  if (sel.type === "role") { renderRoleDetail(detail); return; }
+  if (page === "review") { fill(detail, ...reviewSettings()); return; }
+  const item = items[sel.path];
+  if (sel.type === "cell") {
+    const mode = sel.mode;
+    const presetAction = item.preset[mode];
+    const rec = recOf(item.path);
+    const cards = item.options.map((option) => {
+      let help = option.help;
+      if (mode === "sleep" && option.value === "ask") { help += T("（sleep 沒人能按確認框，ask 會當成 block。）"); }
+      return optionCard("cell", { value: option.value, help: help, isPreset: option.value === presetAction, isRec: rec !== null && rec.value[mode] === option.value },
+        ruleValue(item, mode) === option.value, optionLabel(item, option.value),
+        el("span", { class: "swatch act-" + option.value, "aria-hidden": "true" }), (value) => setCell(item, mode, value));
+    });
+    fill(detail,
+      ...detailHead(item.label, item.path + "." + mode, T("擋什麼：") + item.help, itemMeta(item, presetAction)),
+      recBox(item.path),
+      el("fieldset", { class: "opts" }, [el("legend", { class: "sr", text: T("{rule} 在 {mode} 模式", { rule: item.label, mode: mode }) }), ...cards]),
+      el("p", { class: "field-err", id: "d-err", role: "alert" }),
+      keysHint(true),
+    );
+    refreshDetailStatus();
+    return;
+  }
+  fill(detail,
+    ...detailHead(item.label, item.path, item.help, itemMeta(item, show(item.preset, item))),
+    recBox(item.path),
+    editor(item, false, false),
+    item.module ? moduleCopy(item) : null,
+    el("p", { class: "field-err", id: "d-err", role: "alert" }),
+    keysHint(false),
+  );
+  refreshDetailStatus();
+}
+function moduleCopy(item) {
+  const copied = state.modules_copied.includes(item.module);
+  return el("div", { class: "modcopy" }, [
+    el("p", { class: "note", text: copied ? T("這個零件已有專案版：.yunstack/modules/{n}.md", { n: item.module }) : T("把預設版複製到 .yunstack/modules/，之後專案讀自己的那份。") }),
+    copied ? null : el("button", { class: "btn btn-plain btn-small", type: "button", text: T("複製成專案版"), onclick: async () => {
+      const result = await api("/api/module-copy", { name: item.module });
+      if (!result.ok) { errors[item.path] = result.data.error; refreshStatus(); return; }
+      state.modules_copied.push(item.module);
+      $("save-info").textContent = T("已複製到 {p}，之後改那份檔。", { p: result.data.path });
+      renderDetail();
+    } }),
+  ]);
+}
+function keysHint(isCell) {
+  if (isCell) { return el("p", { class: "keys" }, [el("kbd", { text: "Tab" }), document.createTextNode(" " + T("進選項卡片") + "　"), el("kbd", { text: "Esc" }), document.createTextNode(" " + T("回矩陣"))]); }
+  return el("p", { class: "keys" }, [el("kbd", { text: "↑" }), el("kbd", { text: "↓" }), document.createTextNode(" " + T("換設定") + "　"),
+    el("kbd", { text: "Enter" }), document.createTextNode(" " + T("進右側改值") + "　"), el("kbd", { text: "Esc" }), document.createTextNode(" " + T("回清單"))]);
+}
+function syncDetailChoice(value) { for (const input of $("detail").querySelectorAll("input[type=radio]")) { input.checked = input.value === String(value); } }
+function refreshDetailStatus() {
+  const err = $("d-err");
+  if (sel && sel.type === "role") { if (err) { err.textContent = roleErrors(sel.path.slice(6)).join("；"); } return; }
+  if (!sel || (sel.type !== "item" && sel.type !== "cell")) { return; }
+  const item = items[sel.path];
+  if (err) { err.textContent = errors[item.path] || ""; }
+  const meta = $("d-meta");
+  if (meta && meta.dataset.status !== statusOf(item)) {
+    meta.replaceWith(itemMeta(item, sel.type === "cell" ? item.preset[sel.mode] : show(item.preset, item)));
+  }
+}
+function focusDetail() { $("detail").querySelector("input:checked, input[type=text], textarea, input[type=radio], input[type=checkbox], button")?.focus(); }
+function backToList() {
+  if (!sel) { return; }
+  let target = null;
+  if (sel.type === "item") { target = document.querySelector('.row[data-path="' + sel.path + '"]'); }
+  if (sel.type === "cell") { target = document.querySelector('.cell[data-path="' + sel.path + '"][data-mode="' + sel.mode + '"]'); }
+  if (sel.type === "mode") { target = document.querySelector('.modeh[data-mode="' + sel.mode + '"]'); }
+  if (sel.type === "preset") { target = $("presetbtn"); }
+  if (sel.type === "role") { target = document.querySelector('#list [data-path="' + sel.path + '"]'); }
+  target?.focus();
+}
+
+/* ---------- 深淺切換：第一次照作業系統，切過記在瀏覽器，不寫進專案設定 ---------- */
+const MODE_KEY = "yunstack-panel-mode";
+function savedMode() { try { return localStorage.getItem(MODE_KEY); } catch (error) { return null; } }
+function applyMode(mode) {
+  document.body.classList.toggle("rack-light", mode === "light");
+  $("modebtn").setAttribute("aria-checked", String(mode === "dark"));
+  $("modebtn").setAttribute("aria-label", T("深色模式"));
+  $("modebtn").querySelector(".mode-text").textContent = mode === "dark" ? T("深色") : T("淺色");
+}
+const URL_MODE = QUERY.get("mode");  // ?mode=dark|light: only this time, not remembered (screenshots of both)
+let colorMode = ["dark", "light"].includes(URL_MODE) ? URL_MODE : savedMode() || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+$("modebtn").addEventListener("click", () => {
+  colorMode = colorMode === "dark" ? "light" : "dark";
+  try { localStorage.setItem(MODE_KEY, colorMode); } catch (error) { /* the browser refuses: only this time */ }
+  applyMode(colorMode);
+});
+
+/* ---------- 流程圖元件（審查、崗位與模型兩頁共用；U 字兩欄，箭頭都是直線） ---------- */
+const SVGNS = "http://www.w3.org/2000/svg";
+function flowChart(id, spec, nodes) {
+  // spec.place: node -> [column, row, column span, row span]; spec.edges: [from, to]
+  const svg = document.createElementNS(SVGNS, "svg");
+  svg.setAttribute("class", "edges");
+  svg.setAttribute("aria-hidden", "true");
+  for (const [name, node] of Object.entries(nodes)) {
+    const [col, row, colSpan, rowSpan] = spec.place[name];
+    node.style.gridColumn = col + " / span " + (colSpan || 1);
+    node.style.gridRow = row + " / span " + (rowSpan || 1);
+    node.dataset.node = name;
+  }
+  const flow = el("div", { class: "flow flow-s", id: id, style: "grid-template-columns:" + spec.cols + (spec.rows ? ";grid-template-rows:" + spec.rows : "") }, [svg, ...Object.values(nodes)]);
+  flow.edgeSpec = spec.edges;
+  return flow;
+}
+function drawFlow(flow) {
+  if (!flow || !flow.isConnected) { return; }
+  const base = flow.getBoundingClientRect();
+  const z = base.width / flow.offsetWidth || 1;  // CSS zoom: screen coordinates back to the SVG's own
+  const box = (name) => {
+    const r = flow.querySelector('[data-node="' + name + '"]').getBoundingClientRect();
+    return { l: (r.left - base.left) / z, r: (r.right - base.left) / z, t: (r.top - base.top) / z, b: (r.bottom - base.top) / z,
+      cx: ((r.left + r.right) / 2 - base.left) / z, cy: ((r.top + r.bottom) / 2 - base.top) / z };
+  };
+  const off = (name) => flow.querySelector('[data-node="' + name + '"]').classList.contains("is-off");
+  const defs = document.createElementNS(SVGNS, "defs");
+  defs.innerHTML = '<marker id="arr-' + flow.id + '" viewBox="0 0 8 8" refX="7" refY="4" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" orient="auto"><path d="M0 0L8 4L0 8z" style="fill: var(--edge)" stroke="none"/></marker>';
+  const parts = [defs];
+  for (const [from, to] of flow.edgeSpec) {
+    const a = box(from);
+    const b = box(to);
+    const yLo = Math.max(a.t, b.t);
+    const yHi = Math.min(a.b, b.b);
+    let d;
+    if (yHi - yLo > 4 && (b.l >= a.r - 1 || b.r <= a.l + 1)) {  // rows overlap: one straight horizontal line
+      const y = (yLo + yHi) / 2;
+      d = b.l >= a.r - 1 ? "M" + a.r + " " + y + "H" + b.l : "M" + a.l + " " + y + "H" + b.r;
+    } else {  // columns overlap: one straight vertical line
+      const x = (Math.max(a.l, b.l) + Math.min(a.r, b.r)) / 2;
+      d = b.t >= a.b - 1 ? "M" + x + " " + a.b + "V" + b.t : "M" + x + " " + a.t + "V" + b.b;
+    }
+    const path = document.createElementNS(SVGNS, "path");
+    path.setAttribute("d", d);
+    path.setAttribute("marker-end", "url(#arr-" + flow.id + ")");
+    if (off(from) || off(to)) { path.classList.add("faint"); }
+    parts.push(path);
+  }
+  fill(flow.querySelector(".edges"), ...parts);
+}
+function drawEdges() { drawFlow($("flow")); }
+new ResizeObserver(() => { flowWidth(); drawEdges(); fitDetail(); }).observe($("list"));
+function fitDetail() {  // review page: shorten the lines under closed settings until every setting fits
+  const detail = $("detail");
+  detail.classList.remove("tight", "tighter");
+  if (page !== "review") { return; }
+  for (const cls of ["tight", "tighter"]) {
+    if (detail.scrollHeight <= detail.clientHeight + 1) { return; }
+    detail.classList.add(cls);
+  }
+}
+function flowNode(tag, attrs, name, cap, extras, body) {
+  const head = el("span", { class: "nodehead" }, [el("span", { class: "nodename", text: name }), cap ? el("span", { class: "nodecap", text: cap }) : null, ...(extras || [])]);
+  return el(tag, Object.assign({ class: "node" }, attrs), [head, ...(body || [])]);
+}
+function groupNode(title, cap, members) {
+  return el("div", { class: "node group" }, [el("span", { class: "nodehead" }, [el("span", { class: "nodename", text: title }), el("span", { class: "nodecap", text: cap })]),
+    el("div", { class: "members" }, members)]);
+}
+function flowZoom() {  // shortcut: zoom steps tried at 1600×900 and 1920×1080; measure the chart instead if more sizes matter
+  if (matchMedia("(min-width: 1800px) and (min-height: 1000px)").matches) { return 1.3; }
+  if (matchMedia("(min-width: 1500px) and (min-height: 860px)").matches) { return 1.1; }
+  return 1;
+}
+function flowWidth() { document.body.style.setProperty("--flowzoom", flowZoom()); return $("list").clientWidth / flowZoom(); }
+function reviewFrame(children) {
+  return el("section", { class: "rvframe", "aria-label": T("審查・合併前唯一一次驗收") }, [el("div", { class: "charthead" }, [el("h3", { text: T("審查・合併前唯一一次驗收") })]), ...children]);
+}
+function pillGroup(name, label, options, current, onPick, extra) {
+  return el("fieldset", { class: "pills" }, [el("legend", { class: "sr", text: label }), ...options.map((option) => {
+    const input = el("input", { type: "radio", class: "sr", name: name, value: String(option.value), "data-k": name + "=" + String(option.value), disabled: option.disabled ? "" : null });
+    input.checked = same(option.value, current);
+    input.addEventListener("change", () => { if (input.checked) { onPick(option.value); } });
+    return el("label", { class: "pill" }, [input, document.createTextNode(String(option.value)), extra ? extra(option) : null]);
+  })]);
+}
+
+/* ---------- 審查頁 ---------- */
+function entryText(entry) { return entry.engine + " / " + entry.model + " / " + entry.effort; }
+function isReviewer(name) { return state.roles.reviewers.includes(name); }
+function levelNames() {
+  const known = ["lite", "standard", "deep"];
+  const names = Object.keys(state.roles.levels);
+  return [...known.filter((n) => names.includes(n)), ...names.filter((n) => !known.includes(n)).sort()];
+}
+function levelKey(name, level) { return "review.levels." + level + "." + name; }
+function levelCount(name, level) {
+  const key = levelKey(name, level);
+  if (key in edits) { return edits[key]; }
+  return (state.roles.levels[level] || {})[name] || 0;
+}
+function setLevelCount(name, count, level) {
+  const key = levelKey(name, level);
+  const saved = (state.roles.levels[level] || {})[name] || 0;
+  if (count === saved) { delete edits[key]; } else { edits[key] = count; }
+  delete errors[key];
+  refreshStatus();
+}
+function roleErrors(name) {
+  return Object.entries(errors).filter(([key]) => key === "roles." + name || (key.startsWith("review.levels.") && key.endsWith("." + name))).map(([, message]) => message);
+}
+function stepper(name, level) {  // one cell of the role × level table
+  const count = levelCount(name, level);
+  const said = T("{name} 在 {level}", { name: name, level: level });
+  const presetCount = (state.roles.level_presets[level] || {})[name] || 0;
+  const minus = el("button", { type: "button", "data-k": name + "@" + level + "-", "aria-label": T("{name} 少派一個", { name: said }), disabled: count <= 0 || isLocked() ? "" : null,
+    onclick: () => { setLevelCount(name, Math.max(0, levelCount(name, level) - 1), level); renderReviewPage(name + "@" + level + "-"); } });
+  minus.innerHTML = ICON.minus;
+  const plus = el("button", { type: "button", "data-k": name + "@" + level + "+", "aria-label": T("{name} 多派一個", { name: said }), disabled: isLocked() ? "" : null,
+    onclick: () => { setLevelCount(name, levelCount(name, level) + 1, level); renderReviewPage(name + "@" + level + "+"); } });
+  plus.innerHTML = ICON.plus;
+  const cls = "stepper cell" + (count === 0 ? " zero" : "") + (levelKey(name, level) in edits ? " is-dirty" : "") + (levelKey(name, level) in errors ? " is-err" : "");
+  return el("div", { class: cls }, [levelRecButton(name, level), minus, el("b", { "aria-label": said + " " + T("派 {n} 個", { n: count }) }, [
+    document.createTextNode(String(count)), presetCount !== count ? el("small", { class: "cell-preset", text: "(" + presetCount + ")" }) : null]), plus]);
+}
+function allZero(name) { return levelNames().every((level) => levelCount(name, level) === 0); }
+function roleOff(name) {  // not sent with the current settings; the review and roles charts both dash these
+  const acceptance = valueOf(items["review.acceptance"]);
+  if (name === "blackbox_tester") { return acceptance === "code"; }
+  if (name === "notifier_summary") { return valueOf(items["review.completion_report"]) === false; }
+  if (name === "retro_writer") { return valueOf(items["retro.auto_run"]) === false; }
+  if (MAIN_REVIEWERS.includes(name) || name === "reviewer_verifier") { return acceptance === "result" || allZero(name); }
+  return false;
+}
+function anyDirty(name) { return levelNames().some((level) => levelKey(name, level) in edits); }
+function matrixHead() {
+  return el("div", { class: "mrow mhead", "aria-hidden": "true" }, [el("span"), ...levelNames().map((level) => el("span", {}, [el("b", { text: level }), levelCaption(level) ? el("small", { text: levelCaption(level) }) : null]))]);
+}
+const LOCKED_PATHS = ["review.depth", "review.deep_over_lines"];
+function isLocked(path) {
+  const acceptance = items["review.acceptance"];
+  const locked = acceptance !== undefined && valueOf(acceptance) === "result";
+  if (path === undefined) { return locked; }
+  return locked && LOCKED_PATHS.includes(path);
+}
+function deepLines() {
+  const lines = valueOf(items["review.deep_over_lines"]);
+  return lines === null || lines === undefined || String(lines).trim() === "" ? null : String(lines).trim();
+}
+function levelCaption(name) {
+  const depth = valueOf(items["review.depth"]);
+  if (depth === "by-risk") {
+    if (name === "lite") { return T("一般改動"); }
+    if (name === "deep") { return deepLines() === null ? T("改到敏感檔") : T("敏感檔或超過 {n} 行", { n: deepLines() }); }
+    return T("手動才用");
+  }
+  return name === depth ? T("目前用這級") : "";
+}
+function maxCount(name) {
+  if (!isReviewer(name)) { return 1; }
+  return Math.max(0, ...levelNames().map((level) => levelCount(name, level)));
+}
+function dispatchList(level) {
+  const rows = [...MAIN_REVIEWERS, "reviewer_verifier"].filter((name) => levelCount(name, level) > 0)
+    .map((name) => el("li", { "aria-label": name + " " + T("派 {n} 個", { n: levelCount(name, level) }) }, [el("code", { text: name }), el("span", { text: "×" + levelCount(name, level) })]));
+  if (valueOf(items["review.acceptance"]) === "both") { rows.push(el("li", {}, [el("code", { text: "blackbox_tester" }), el("span", { text: T("審完再實跑") })])); }
+  return rows.length ? el("ul", {}, rows) : el("p", { class: "note", text: T("這一級沒有派任何審查崗位。") });
+}
+function dispatchPreview() {
+  const head = el("h3", { text: T("這次會派誰") });
+  if (isLocked()) { return el("section", { class: "preview" }, [head, el("div", { class: "pcols" }, [el("div", { class: "pcol" }, [el("p", { text: T("只照規格實跑，不派審查崗位。") })])])]); }
+  const depth = valueOf(items["review.depth"]);
+  const cols = depth === "by-risk"
+    ? [[T("一般改動"), "lite"], [deepLines() === null ? T("改到敏感檔") : T("改到敏感檔或超過 {n} 行", { n: deepLines() }), "deep"]]
+    : [[T("所有改動都一樣（{d}）", { d: depth }), depth]];
+  return el("section", { class: "preview" }, [head, el("div", { class: "pcols" }, cols.map(([title, level]) =>
+    el("div", { class: "pcol" }, [el("h4", {}, [document.createTextNode(title), el("small", { text: level })]), dispatchList(level)])))]);
+}
+const REVIEW_SPEC = { cols: "minmax(0, 0.6fr) minmax(0, 2fr)", rows: "auto 1fr auto auto", place: {
+  sensitive: [1, 1], reviewframe: [2, 1, 1, 3], notifier_summary: [1, 3], merge: [1, 4] } };
+function reviewChart() {
+  const locked = isLocked();
+  const nodes = { sensitive: flowNode("div", {}, T("敏感檔檢查"), T("一定跑")) };
+  const group = groupNode(T("審查崗位"), T("同時跑；每格是這一級派幾個"), [matrixHead(), ...MAIN_REVIEWERS.map((name) => {
+    const classes = ["member", "mrow", roleOff(name) ? "is-off" : "", anyDirty(name) ? "is-dirty" : ""];
+    return el("div", { class: classes.filter(Boolean).join(" "), "data-node": name, role: "group", "aria-label": name },
+      [el("span", { class: "nodename", text: name }), ...levelNames().map((level) => stepper(name, level))]);
+  })]);
+  group.dataset.node = "reviewers";
+  const v = "reviewer_verifier";
+  const verifier = el("div", { class: "node vnode" + (roleOff(v) ? " is-off" : "") + (anyDirty(v) ? " is-dirty" : ""), role: "group", "aria-label": v, "data-node": v },
+    [el("div", { class: "mrow" }, [el("span", { class: "nodename", text: v }), ...levelNames().map((level) => stepper(v, level))])]);
+  const blackbox = flowNode("div", { class: "node" + (roleOff("blackbox_tester") ? " is-off" : ""), "data-node": "blackbox_tester" }, "blackbox_tester", roleOff("blackbox_tester") ? T("不跑") : T("照規格實跑"));
+  nodes.reviewframe = reviewFrame([group, verifier, blackbox]);
+  nodes.notifier_summary = flowNode("div", { class: "node" + (roleOff("notifier_summary") ? " is-off" : "") }, "notifier_summary", roleOff("notifier_summary") ? T("不寫") : T("寫完成告知"));
+  nodes.merge = flowNode("div", {}, T("合併"));
+  const edges = [["sensitive", "reviewframe"], ["reviewers", "reviewer_verifier"], ["reviewer_verifier", "blackbox_tester"], ["blackbox_tester", "notifier_summary"], ["notifier_summary", "merge"]];
+  const flow = flowChart("flow", Object.assign({ edges: edges }, REVIEW_SPEC), nodes);
+  const levelErrs = Object.entries(errors).filter(([key]) => key.startsWith("review.levels.")).map(([key, message]) => key.slice(14) + "：" + message);
+  return el("section", { class: "chart rvchart" + (locked ? " is-locked" : ""), "aria-label": T("審查流程") }, [
+    el("div", { class: "charthead" }, [el("h3", { text: T("審查流程") }), el("p", { text: T("ship 時跑一次，過了才合併；虛線＝不跑、紫框＝還沒存、(n)＝preset 值") })]),
+    flow,
+    levelErrs.length ? el("p", { class: "field-err", role: "alert", text: levelErrs.join("；") }) : null,
+  ]);
+}
+function levelRecButton(name, level) {
+  const key = levelKey(name, level);
+  if (!recOf(key)) { return null; }
+  let short = "推薦";
+  if (LANG === "en") { short = "Rec"; }
+  return el("button", { class: "tag rec cellrec", type: "button", "data-k": "rec=" + key, text: short, "aria-label": T("推薦") + "：" + name + " " + level,
+    onclick: () => { openSetting = "rec:" + key; renderReviewPage("rec=" + key); } });
+}
+function optionsOf(item) {  // review depth in lite, standard, deep, by-risk order
+  if (item.path !== "review.depth") { return item.options; }
+  const raw = item.options;
+  return [...levelNames(), ...raw.map((o) => o.value).filter((v) => !levelNames().includes(v))].map((v) => raw.find((o) => o.value === v)).filter(Boolean);
+}
+function settingBlock(item, locked) {  // the open setting shows every option with its line; the others show value + its line
+  const open = openSetting === item.path;
+  const current = valueOf(item);
+  const currentOption = item.options.find((o) => same(o.value, current));
+  const off = item.path === "review.deep_over_lines" && deepLines() === null;  // empty means off (its help says so)
+  const now = currentOption ? optionLabel(item, currentOption.value) : el("code", { text: off ? T("關") : show(current, item) });
+  const openIt = () => { if (!open) { openSetting = item.path; renderReviewPage("open=" + item.path); } };
+  const head = el("button", { type: "button", class: "sc-toggle", "aria-expanded": String(open), "data-k": "open=" + item.path,
+    onclick: openIt, onfocus: openIt }, [  // 結果驗收: Tab onto it opens it like a click
+    el("span", { class: "sc-name", text: item.label }),
+    item.path in edits ? el("span", { class: "tag dirty", text: T("還沒存") }) : item.modified ? el("span", { class: "tag mod", text: T("專案改過") }) : null,
+    recOf(item.path) ? recTag() : null, open ? null : el("span", { class: "sc-now" }, [now])]);
+  const err = item.path in errors ? el("p", { class: "field-err", role: "alert", text: errors[item.path] }) : null;
+  const classes = ["sc", open ? "is-open" : "", item.path in edits ? "is-dirty" : ""].filter(Boolean).join(" ");
+  if (!open) {
+    const help = locked ? null : el("p", { class: "sc-help", text: currentOption && currentOption.help ? currentOption.help : item.help });
+    return el("div", { class: classes, "data-path": item.path }, [head, help, err]);
+  }
+  return el("div", { class: classes, "data-path": item.path }, [head,
+    el("p", { class: "sc-preset" }, [document.createTextNode(T("preset：") + show(item.preset, item)), resetButton(item)]),
+    item.options.length ? null : el("p", { class: "sc-help", text: item.help }),
+    recBox(item.path), editor(item, locked, true), err]);
+}
+function reviewSettings() {
+  const locked = isLocked();
+  const section = sectionOf("review.acceptance");
+  const common = section.items.filter((item) => !item.advanced && !LOCKED_PATHS.includes(item.path) && item.path !== "review.acceptance");
+  const advanced = section.items.filter((item) => item.advanced);
+  const levelRec = openSetting.startsWith("rec:") ? openSetting.slice(4) : null;
+  return [
+    el("h3", { class: "sets-title", text: T("審查設定") }),
+    levelRec ? recBox(levelRec, levelRec.split(".").slice(2).reverse().join(" @ ")) : null,
+    el("div", { class: "sets" }, [
+      settingBlock(items["review.acceptance"], false),
+      el("div", { class: "depthblock" }, [
+        locked ? el("p", { class: "locknote", role: "status", text: T("驗收方式是 result：只照規格實際跑、不審程式碼，所以審查深度和各級人數鎖住。改動含程式碼時，ship 會自動補審。") }) : null,
+        ...LOCKED_PATHS.map((path) => settingBlock(items[path], locked)),
+      ]),
+      ...common.map((item) => settingBlock(item, false)),
+      advToggle("review", advanced.length),
+      ...(advOpen.review ? advanced.map((item) => settingBlock(item, false)) : []),
+    ]),
+  ];
+}
+function renderReviewPage(focusKey) {
+  const active = document.activeElement;
+  const key = focusKey || (active && active.dataset ? active.dataset.k : null);
+  const caret = active && (active.type === "text" || active.tagName === "TEXTAREA") ? active.selectionStart : null;
+  fill($("list"), reviewChart(), dispatchPreview());
+  fill($("detail"), ...reviewSettings());
+  $("detail").setAttribute("aria-label", T("審查設定"));
+  fitDetail();
+  drawEdges();
+  if (key) {
+    const target = document.querySelector('[data-k="' + CSS.escape(key) + '"]');
+    if (target) { target.focus(); if (caret !== null && target.setSelectionRange) { target.setSelectionRange(caret, caret); } }
+  }
+}
+
+/* ---------- 崗位與模型：使用者草稿的 U 字 ---------- */
+const BRANCHES = { experimenter: "coordinator 派：run-experiment 時", retro_writer: "coordinator 派：retro 寫報告", retro_scanner: "coordinator 派：retro 時", advisor: "implementer 卡住時問" };
+const ROLE_ORDER = ["coordinator", "spec_writer", "implementer", ...MAIN_REVIEWERS, "reviewer_verifier", "blackbox_tester", "notifier_summary", "experimenter", "retro_writer", "retro_scanner", "advisor"];
+const ROLE_SPEC = { cols: "minmax(0, 1fr) minmax(0, 1.2fr)", rows: "auto auto auto 1fr", place: {
+  coordinator: [1, 1], spec_writer: [1, 2], implementer: [1, 3], notifier_summary: [1, 4], reviewframe: [2, 1, 1, 4] } };
+const ROLE_EDGES = [["coordinator", "spec_writer"], ["spec_writer", "implementer"], ["implementer", "reviewframe"], ["reviewers", "reviewer_verifier"],
+  ["reviewer_verifier", "blackbox_tester"], ["blackbox_tester", "notifier_summary"]];
+function roleNode(name, cls, cap) {
+  const item = items["roles." + name];
+  return flowNode("button", { class: cls, type: "button", "data-path": item.path, "data-node": name,
+    onfocus: () => select({ type: "role", path: item.path }), onclick: () => { select({ type: "role", path: item.path }); focusDetail(); } },
+  name, cap, [recOf(item.path) ? shortRecTag() : null, item.default_from ? el("span", { class: "tag mod", text: T("預設") }) : null],
+  [el("span", { class: "chips" })]);
+}
+function renderFlow() {
+  const nodes = {};
+  for (const name of ["coordinator", "spec_writer", "implementer"]) { nodes[name] = roleNode(name, "node", null); }
+  const group = groupNode(T("審查崗位"), T("同時跑"), MAIN_REVIEWERS.map((name) => roleNode(name, "member", null)));
+  group.dataset.node = "reviewers";
+  nodes.reviewframe = reviewFrame([group, roleNode("reviewer_verifier", "node", null), roleNode("blackbox_tester", "node", null)]);
+  nodes.notifier_summary = roleNode("notifier_summary", "node", null);
+  const flow = flowChart("flow", Object.assign({ edges: ROLE_EDGES }, ROLE_SPEC), nodes);
+  fill($("list"), el("section", { class: "chart" }, [
+    el("div", { class: "charthead" }, [el("h3", { text: T("主流程") }), el("p", { text: T("點節點改它用的引擎、模型、effort；虛線的模型用不到") })]),
+    flow,
+    el("div", { class: "branchlane", "aria-label": T("支線") }, [
+      el("p", { class: "lanehead" }, [el("b", { text: T("支線") }), document.createTextNode(T("不在主流程上，需要時才派"))]),
+      el("div", { class: "branches" }, Object.entries(BRANCHES).map(([name, cap]) => roleNode(name, "node branch", T(cap)))),
+    ]),
+  ]));
+  for (const name of ROLE_ORDER) { refreshNode(items["roles." + name]); }
+  drawEdges();
+}
+function refreshNode(item) {
+  const node = document.querySelector('#list [data-node="' + item.label + '"]');
+  if (!node || page !== "roles") { return; }
+  let most = maxCount(item.label);
+  if (roleOff(item.label)) { most = 0; }
+  fill(node.querySelector(".chips"), ...valueOf(item).map((entry, i) => el("span", {
+    class: "chip" + (i >= most ? " is-unused" : ""), text: entryText(entry), title: i >= most ? T("審查頁設定的人數用不到這個模型") : null })));
+  node.classList.toggle("is-dirty", item.path in edits);
+  node.classList.toggle("is-err", roleErrors(item.label).length > 0);
+  const off = roleOff(item.label);  // same rule as the review page
+  node.classList.toggle("is-off", off);
+  const head = node.querySelector(".nodehead");
+  let cap = head.querySelector(".nodecap.offcap");
+  if (off && !cap) { cap = el("span", { class: "nodecap offcap", text: T("不跑") }); head.querySelector(".nodename").after(cap); }
+  if (!off && cap) { cap.remove(); }
+  head.querySelector(".countcap")?.remove();  // reviewers: how many each level sends, changed on the review page
+  if (isReviewer(item.label) && !off) {
+    const counts = levelNames().map((level) => levelCount(item.label, level));
+    head.querySelector(".nodename").after(el("span", { class: "nodecap countcap", text: T("派 {n}", { n: counts.join("・") }),
+      title: T("各級派幾個（{levels}）；在審查頁改", { levels: levelNames().join("・") }) }));
+  }
+  let label = item.label + "，" + valueOf(item).map(entryText).join("、");
+  if (off) { label += "，" + T("不跑"); }
+  if (valueOf(item).length > most) { label += T("，第 {n} 個以後用不到", { n: most + 1 }); }
+  node.setAttribute("aria-label", label);
+}
+function updateEntries(item, entries, focusSelector) {
+  setEdit(item, entries);
+  renderDetail();
+  if (focusSelector) { $("detail").querySelector(focusSelector)?.focus(); }
+}
+function renderRoleDetail(detail) {
+  const item = items[sel.path];
+  const name = item.label;
+  const entries = valueOf(item).map((entry) => Object.assign({}, entry));
+  const index = Math.min(roleEntry[item.path] || 0, entries.length - 1);
+  roleEntry[item.path] = index;
+  const entry = entries[index];
+  const engines = state.roles.engines;
+  const engine = engines.find((e) => e.value === entry.engine) || { models: [], efforts: [], value: entry.engine };
+  const most = maxCount(name);
+  const swap = (from, to) => {
+    const next = entries.slice();
+    [next[from], next[to]] = [next[to], next[from]];
+    roleEntry[item.path] = to;
+    updateEntries(item, next, '[data-entry="' + to + '"]');
+  };
+  // the move and delete buttons act on the chosen entry and sit under the list, so a long model name is never cut
+  const i0 = index;
+  const up = el("button", { class: "icon-btn", type: "button", "aria-label": T("第 {n} 個往前", { n: i0 + 1 }), disabled: i0 === 0 ? "" : null, onclick: () => swap(i0, i0 - 1) });
+  up.innerHTML = ICON.up;
+  const down = el("button", { class: "icon-btn", type: "button", "aria-label": T("第 {n} 個往後", { n: i0 + 1 }), disabled: i0 === entries.length - 1 ? "" : null, onclick: () => swap(i0, i0 + 1) });
+  down.innerHTML = ICON.down;
+  const remove = el("button", { class: "icon-btn", type: "button", "aria-label": T("刪除第 {n} 個", { n: i0 + 1 }), disabled: entries.length === 1 ? "" : null,
+    onclick: () => { roleEntry[item.path] = Math.max(0, i0 - 1); updateEntries(item, entries.filter((_, j) => j !== i0), ".add"); } });
+  remove.innerHTML = ICON.trash;
+  const list = el("ol", { class: "entries", "aria-label": T("模型設定（照順序）") }, entries.map((e, i) => {
+    return el("li", {}, [
+      el("button", { class: "entry" + (i >= most ? " is-unused" : ""), type: "button", "data-entry": String(i), "aria-pressed": String(i === index),
+        title: i >= most ? T("審查頁設定的人數用不到這個模型") : null,
+        onclick: () => { roleEntry[item.path] = i; renderDetail(); $("detail").querySelector('[data-entry="' + i + '"]').focus(); } },
+      [el("i", { text: String(i + 1) }), document.createTextNode(entryText(e)), i >= most ? el("span", { class: "pz", text: T("用不到") }) : null]),
+    ]);
+  }));
+  const add = el("button", { class: "btn btn-plain add", type: "button", text: T("新增一個模型"),
+    onclick: () => { const next = [...entries, Object.assign({}, entries[entries.length - 1])]; roleEntry[item.path] = next.length - 1; updateEntries(item, next, '[data-entry="' + (next.length - 1) + '"]'); } });
+  const pick = (key, value) => {
+    const next = entries.slice();
+    next[index] = Object.assign({}, entry, { [key]: value });
+    const target = engines.find((e) => e.value === next[index].engine);
+    if (key === "engine" && target && !target.models.some((m) => m.value === next[index].model)) { next[index].model = target.models[0].value; }
+    const model = target ? target.models.find((m) => m.value === next[index].model) : null;
+    if (key !== "effort" && model && !model.efforts.includes(next[index].effort)) { next[index].effort = model.efforts.includes("high") ? "high" : model.efforts[0]; }
+    updateEntries(item, next, 'input[name="' + key + '"][value="' + value + '"]');
+  };
+  const rec = recOf(item.path);
+  const recEntry = rec && Array.isArray(rec.value) ? rec.value[index] : null;
+  const recMark = (key) => (option) => recEntry && recEntry[key] === option.value ? el("span", { class: "pz rec", text: T("推薦") }) : null;
+  const modelOptions = engine.models.map((m) => ({ value: m.value }));
+  const current = engine.models.find((m) => m.value === entry.model);
+  if (!current) { modelOptions.push({ value: entry.model }); }  // an old value engines/ does not list still shows as chosen
+  const efforts = current ? engine.efforts.filter((f) => current.efforts.includes(f.value)) : engine.efforts;
+  let note = null;
+  if (item.default_from) { note = T("roles.yaml 還沒有這個崗位，先用 {from} 的設定；存檔時一起寫進去。", { from: item.default_from }); }
+  else if (!isReviewer(name) && entries.length > 1) { note = T("這個崗位一次只派一個，只用第 1 個設定。"); }
+  else if (isReviewer(name)) { note = T("派多個時照這個順序取設定，不夠就重複用最後一個。"); }
+  const left = el("div", { class: "ed" }, [
+    el("div", {}, [el("h3", { text: name }), el("code", { class: "path", text: item.path + "（.yunstack/roles.yaml）" }), el("p", { class: "help", text: item.help }),
+      item.path in edits ? el("span", { class: "tag dirty", text: T("還沒存") }) : null]),
+    recBox(item.path, T("模型設定（照順序）")),
+    el("div", {}, [el("h4", { text: T("模型設定（照順序）") }), list]), el("div", { class: "entry-tools" }, [add, up, down, remove]),
+    note ? el("p", { class: "note", text: note }) : null,
+  ]);
+  const lacksHooks = entries.some((e) => {
+    const info = engines.find((x) => x.value === e.engine);
+    return info && info.hooks === false;
+  });
+  const hookWarn = lacksHooks ? ((state.roles.hook_warnings || {})[name] || (state.roles.hook_warnings || {})._default || "") : "";
+  const right = el("div", { class: "ed" }, [
+    el("div", {}, [el("h4", { text: T("第 {n} 個：引擎", { n: index + 1 }) }), pillGroup("engine", T("引擎"), engines.map((e) => ({ value: e.value })), entry.engine, (v) => pick("engine", v), recMark("engine"))]),
+    hookWarn ? el("p", { class: "locknote", role: "status", text: hookWarn }) : null,
+    el("div", {}, [el("h4", { text: T("模型") }), pillGroup("model", T("模型"), modelOptions, entry.model, (v) => pick("model", v), recMark("model"))]),
+    el("div", {}, [el("h4", { text: "effort" }), pillGroup("effort", "effort", efforts.map((f) => ({ value: f.value })), entry.effort, (v) => pick("effort", v), recMark("effort"))]),
+    el("p", { class: "field-err", id: "d-err", role: "alert" }),
+  ]);
+  fill(detail, el("div", { class: "roleed" }, [left, right]));
+  refreshDetailStatus();
+}
+
+/* ---------- Preset：切換與管理 ---------- */
+function visiblePresets() { return state.presets.filter((p) => !p.hidden && !p.broken); }  // 審查第 4 輪: a broken file cannot be picked
+function presetLabel(p) { return p.value + (p.hidden ? T("（已隱藏）") : "") + (p.overridden ? T("（你改過）") : "") + (p.broken ? T("（檔案壞了）") : ""); }
+function renderPresetDetail(detail) {
+  const dirty = Object.keys(edits).length > 0;
+  const cards = visiblePresets().map((preset) => optionCard("preset", { value: preset.value, help: preset.help },
+    preset.value === (pendingPreset || state.preset), el("code", { text: preset.value }), el("span", { class: "pz", text: preset.builtin ? T("內建") : T("自己的") }), (value) => previewPreset(value)));
+  const manage = el("select", { id: "pm-name", "aria-label": T("要管理的 preset") }, state.presets.map((p) => el("option", { value: p.value, text: presetLabel(p) })));
+  manage.value = state.preset;
+  const pm = () => state.presets.find((p) => p.value === manage.value);
+  const rename = el("input", { type: "text", id: "pm-new", spellcheck: "false", "aria-label": T("新名字"), placeholder: T("新名字") });
+  const actions = el("div", { class: "pm-actions" });
+  const refreshActions = () => {
+    const p = pm();
+    fill(actions,
+      el("button", { class: "btn btn-plain btn-small", type: "button", "data-k": "pm-edit", text: T("修改"), onclick: () => { location.href = "?t=" + encodeURIComponent(TOKEN) + "&preset=" + encodeURIComponent(p.value); } }),
+      el("span", { class: "pm-rename" }, [rename, el("button", { class: "btn btn-plain btn-small", type: "button", "data-k": "pm-rename", text: T("改名"), onclick: () => presetAction("/api/preset-rename", { old: p.value, new: rename.value }) })]),
+      p.hidden ? el("button", { class: "btn btn-plain btn-small", type: "button", "data-k": "pm-unhide", text: T("叫回來"), onclick: () => presetAction("/api/preset-unhide", { name: p.value }) })
+        : el("button", { class: "btn btn-plain btn-small", type: "button", "data-k": "pm-delete", text: p.builtin ? T("隱藏") : T("刪除"),
+          disabled: p.in_use.length ? "" : null, "aria-describedby": p.in_use.length ? "pm-in-use" : null, onclick: () => {
+          if (p.builtin) { presetAction("/api/preset-delete", { name: p.value }); return; }  // hiding can be undone
+          askConfirm(T("刪除 preset {p}？", { p: p.value }), T("其他專案用這個 preset 的，下次讀設定會報錯，要重選 preset。"), T("刪除"),
+            () => presetAction("/api/preset-delete", { name: p.value }));
+        } }),
+      p.in_use.length ? el("p", { class: "field-err pm-in-use", id: "pm-in-use", text: T("還在被用，不能刪：") + p.in_use.join("；") }) : null,  // 審查第 2 輪使用者定
+      p.broken ? el("p", { class: "field-err pm-in-use", text: p.broken }) : null,  // 審查第 3 輪: which file to fix or delete
+      p.overridden ? el("button", { class: "btn btn-plain btn-small", type: "button", "data-k": "pm-reset", text: T("恢復原廠"), onclick: () => presetAction("/api/preset-reset", { name: p.value }) }) : null,
+    );
+  };
+  manage.addEventListener("change", refreshActions);
+  refreshActions();
+  const newName = el("input", { type: "text", id: "pn-name", spellcheck: "false" });
+  const newBase = el("select", { id: "pn-base" }, visiblePresets().map((p) => el("option", { value: p.value, text: p.value })));
+  newBase.value = state.preset;
+  const newHelp = el("input", { type: "text", id: "pn-help" });
+  for (const card of cards) {
+    card.querySelector("input").addEventListener("keydown", (event) => {
+      if (event.key === "Enter" && !$("preset-panel").hidden) { event.preventDefault(); $("pp-apply").focus(); }
+    });
+  }
+  fill(detail,
+    ...detailHead("Preset", "preset", T("整套預設值。換 preset 會先列出哪些值會變，確認才切；你在專案裡改過的值保留。")),
+    dirty ? el("p", { class: "note", text: T("有還沒存的改動，先存檔或放棄改動才能換 preset。") }) : null,
+    el("fieldset", { class: "opts compact", disabled: dirty ? "" : null }, [el("legend", { class: "sr", text: "Preset" }), ...cards]),
+    el("section", { class: "pm" }, [
+      el("h4", { text: T("管理 preset") }), manage, actions,
+      el("p", { class: "note", text: T("修改內建 preset 會存成你資料夾裡的同名覆寫檔，「恢復原廠」把它拿掉。") + " " + T("改名後還寫舊名字的專案照常能用，會提示已改名；目前專案自動改成新名字。") + " " + T("內建的 preset 只會從清單隱藏，用它的專案照常能用，可以再叫回來。") }),
+    ]),
+    el("section", { class: "pm" }, [
+      el("h4", { text: T("新增 preset") }),
+      el("div", { class: "pm-grid" }, [
+        el("label", { for: "pn-name", text: T("名稱") }), newName,
+        el("label", { for: "pn-base", text: T("當底的 preset") }), newBase,
+        el("label", { for: "pn-help", text: T("一句說明") }), newHelp,
+      ]),
+      el("button", { class: "btn btn-plain btn-small", type: "button", "data-k": "pn-create", text: T("建立並開始改"), onclick: async () => {
+        const ok = await presetAction("/api/preset-new", { name: newName.value.trim(), base: newBase.value, help: newHelp.value }, true);
+        if (ok) { location.href = "?t=" + encodeURIComponent(TOKEN) + "&preset=" + encodeURIComponent(newName.value.trim()); }
+      } }),
+    ]),
+    el("p", { class: "field-err", id: "pm-err", role: "alert" }),
+  );
+}
+async function presetAction(path, body, noReload) {
+  const result = await api(path, body);
+  if (!result.ok) { $("pm-err").textContent = result.data.error || JSON.stringify(result.data); return false; }
+  if (!noReload) { await load(); select({ type: "preset" }); $("pm-name")?.focus(); }  // keyboard users keep their place
+  return true;
+}
+let confirmAction = null;
+function askConfirm(title, note, okText, action) {
+  $("confirm-title").textContent = title;
+  $("confirm-note").textContent = note;
+  $("confirm-ok").textContent = okText;
+  $("confirm-cancel").textContent = T("取消");
+  confirmAction = action;
+  $("confirm").showModal();
+}
+$("confirm-ok").addEventListener("click", () => { $("confirm").close(); const action = confirmAction; confirmAction = null; if (action) { action(); } });
+$("confirm-cancel").addEventListener("click", () => { $("confirm").close(); confirmAction = null; $("pm-name")?.focus(); });
+async function previewPreset(target) {
+  if (target === state.preset) { cancelPreset(); return; }
+  pendingPreset = target;
+  const result = await api("/api/preset-preview", { preset: target });
+  const data = result.data;
+  $("pp-title").textContent = T("從 {from} 切到 {to}：這些值會變", { from: data.from, to: data.to });
+  const kept = data.rows.filter((row) => row.kept).length;
+  $("pp-note").textContent = data.rows.length === 0 ? T("兩個 preset 在這個面板列的設定上沒有差別。")
+    : T("列出 {n} 個設定：兩邊 preset 不同的，和你在專案改過的；改過的 {k} 個預設保留你的值，勾選就改用新 preset 的值。", { n: data.rows.length, k: kept });
+  fill($("pp-body"), data.rows.length === 0 ? null : el("table", { class: "diff" }, [
+    el("thead", {}, [el("tr", {}, [T("設定"), T("目前 → 切換後"), T("備註")].map((text) => el("th", { scope: "col", text: text })))]),
+    el("tbody", {}, data.rows.map((row) => el("tr", {}, [
+      el("td", {}, [el("div", { text: row.label[LANG] }), el("code", { text: row.path })]),
+      el("td", {}, [document.createTextNode(show(row.old, items[row.path])), el("span", { class: "arrow", text: "→" }), document.createTextNode(show(row.new, items[row.path]))]),
+      el("td", {}, row.kept ? [el("span", { class: "tag kept", text: T("你改過，保留") }), el("div", { text: T("新 preset 是 {v}", { v: show(row.new_preset, items[row.path]) }) }),
+        el("label", { class: "adopt" }, [el("input", { type: "checkbox", value: row.path, class: "adopt-box" }), document.createTextNode(T("改用新 preset 的值"))])] : []),
+    ]))),
+  ]));
+  $("preset-panel").hidden = false;  // focus stays on the card: arrows keep browsing, Enter goes to 確認切換
+}
+async function applyPreset(confirmLoosen) {
+  const target = pendingPreset;
+  const adopt = [...document.querySelectorAll(".adopt-box:checked")].map((box) => box.value);
+  const body = { preset: target, adopt: adopt, version: state.version, confirm_loosen: Boolean(confirmLoosen) };
+  const result = await api("/api/preset-apply", body);
+  if (handleSaveProblems(result, () => applyPreset(true))) { return; }
+  $("preset-panel").hidden = true;
+  pendingPreset = null;
+  await load();
+  showRestart(result.data.restart);
+  $("save-info").textContent = T("已切到 {p}，花 {s} 秒", { p: target, s: result.data.seconds.toFixed(3) });
+  $("presetbtn").focus();
+}
+function cancelPreset() {
+  $("preset-panel").hidden = true;
+  pendingPreset = null;
+  if (sel && sel.type === "preset") { renderDetail(); }
+}
+
+/* ---------- setup 第一頁 ---------- */
+function renderStart() {
+  sel = { type: "start" };
+  const cards = visiblePresets().filter((p) => p.builtin).map((p) => optionCard("start", { value: p.value, help: p.help },
+    p.value === state.preset, el("code", { text: p.value }), null, (value) => choosePreset(value)));
+  fill($("list"), el("section", { class: "start" }, [
+    el("h3", { text: T("選一個 preset 當起點") }),
+    el("p", { class: "note", text: T("每個 preset 是一整套預設值，之後每一頁都還能改。選好後看看其他頁，按「完成」才寫檔。") }),
+    el("fieldset", { class: "opts" }, [el("legend", { class: "sr", text: T("選一個 preset 當起點") }), ...cards]),
+  ]));
+  const custom = el("select", { id: "custom-base", "aria-label": T("當底") }, visiblePresets().map((p) => el("option", { value: p.value, text: p.value })));
+  custom.value = state.preset;
+  custom.addEventListener("change", () => choosePreset(custom.value, "custom-base"));
+  fill($("detail"), ...detailHead(T("自訂"), null, T("選一個 preset 當底，再到各頁改成你要的值。")),
+    el("div", { class: "field" }, [el("label", { for: "custom-base", text: T("當底") }), custom]));
+}
+async function choosePreset(name, focusId) {
+  const result = await api("/api/save", { changes: { preset: name }, version: state.version });
+  if (handleSaveProblems(result, null)) { return; }
+  await load();
+  (focusId ? $(focusId) : document.querySelector('input[name="start"][value="' + name + '"]'))?.focus();
+}
+async function finishSetup() {
+  if (Object.keys(edits).length && !(await save())) { return; }
+  const result = await api("/api/finish", {});
+  if (!result.ok) { errors = { _general: result.data.error }; refreshStatus(); return; }
+  finished = true;
+  edits = {};
+  document.body.classList.add("is-finished");
+  fill($("list"), el("section", { class: "start" }, [el("h3", { text: T("已完成") }), el("p", { text: T("設定已寫入，面板已關閉，可以關掉這個分頁回到對話。") }),
+    el("ul", {}, result.data.filled.map((line) => el("li", {}, [el("code", { text: line })])))]));
+  fill($("detail"));
+  $("save").disabled = true;
+  $("discard").disabled = true;
+}
+
+/* ---------- 搜尋 ---------- */
+function searchText(item) { return (item.search || [item.path, item.label, item.help].join(" ")).toLowerCase(); }
+function runSearch(next) {
+  const query = $("search").value.trim().toLowerCase();
+  if (!query) { searchHits = []; $("search-info").textContent = ""; return; }
+  if (!next || !searchHits.length) {
+    const all = state.sections.flatMap((section) => section.items).filter((item) => searchText(item).includes(query));
+    const named = (item) => (item.path + " " + item.label).toLowerCase().includes(query);
+    searchHits = [...all.filter(named), ...all.filter((item) => !named(item))];  // path or name first, help text after
+    searchAt = -1;
+  }
+  if (!searchHits.length) { $("search-info").textContent = T("沒有符合「{q}」的設定", { q: $("search").value.trim() }); return; }
+  searchAt = (searchAt + 1) % searchHits.length;
+  $("search-info").textContent = T("{n} 個符合，Enter 看下一個", { n: searchHits.length });
+  jumpTo(searchHits[searchAt]);
+}
+function jumpTo(item) {
+  const section = sectionOf(item.path);
+  if (item.advanced) { advOpen[section.id] = true; }
+  if (page !== section.id) { goPage(section.id); }
+  else if (section.id !== "review") { renderList(section); refreshStatus(); }
+  if (section.id === "review") { openSetting = item.path; renderReviewPage(); document.querySelector('[data-k="open=' + CSS.escape(item.path) + '"]')?.scrollIntoView({ block: "nearest" }); }
+  else if (item.kind === "role") { select({ type: "role", path: item.path }); }
+  else if (item.kind === "rule") { select({ type: "cell", path: item.path, mode: "default" }); }
+  else { select({ type: "item", path: item.path }); }
+  document.querySelector('#list [data-path="' + item.path + '"]')?.scrollIntoView({ block: "nearest" });
+  markSelection();
+}
+
+/* ---------- 狀態、存檔 ---------- */
+function refreshStatus() {
+  if (!state || finished) { return; }
+  let dirtyTotal = 0;
+  for (const section of state.sections) {
+    let dirty = 0;
+    let bad = false;
+    for (const item of section.items) {
+      const status = statusOf(item);
+      if (status === "dirty") { dirty += 1; }
+      if (status === "err") { bad = true; if (item.path in edits) { dirty += 1; } }
+      const tick = $("steps").querySelector('[data-tick="' + item.path + '"]');
+      if (tick) { tick.className = "tick" + (status ? " " + status : ""); }
+      const row = document.querySelector('.row[data-path="' + item.path + '"]');
+      if (row) {
+        row.classList.toggle("is-dirty", item.path in edits);
+        row.querySelector(".val").textContent = show(valueOf(item), item);
+        row.querySelector(".mark").className = "mark" + (status ? " " + status : "");
+        const words = { err: T("有錯"), dirty: T("還沒存"), mod: T("專案改過") };
+        row.setAttribute("aria-label", item.label + "，" + show(valueOf(item), item) + (status ? "，" + words[status] : ""));
+      }
+      if (item.kind === "role") { refreshNode(item); }
+      for (const cell of document.querySelectorAll('.cell[data-path="' + item.path + '"]')) {
+        const mode = cell.dataset.mode;
+        const action = ruleValue(item, mode);
+        const differs = action !== item.preset[mode];
+        cell.replaceChildren(document.createTextNode(action), differs ? el("small", { class: "cell-preset", text: "preset " + item.preset[mode] }) : "");
+        cell.className = "cell act-" + action + (differs ? " differs" : "") + (item.path in edits && action !== item.current[mode] ? " is-dirty" : "") + (item.path in errors ? " is-err" : "")
+          + (cell.classList.contains("is-sel") ? " is-sel" : "");
+        cell.setAttribute("aria-label", item.label + " " + mode + "：" + action + (differs ? "（preset " + item.preset[mode] + "）" : ""));
+      }
+    }
+    if (section.id === "review") {
+      dirty += Object.keys(edits).filter((key) => key.startsWith("review.levels.")).length;
+      if (Object.keys(errors).some((key) => key.startsWith("review.levels."))) { bad = true; }
+    }
+    if (section.id === "roles" && page === "roles") { drawEdges(); }
+    dirtyTotal += dirty;
+    const count = document.querySelector('.step[data-sec="' + section.id + '"] .count');
+    if (count) {
+      count.className = "count" + (bad ? " bad" : dirty ? " pending" : "");
+      count.textContent = bad ? T("有錯") : dirty ? T("{n} 項未存", { n: dirty }) : "";
+    }
+  }
+  if (page === "review") { renderReviewPage(); }
+  markSelection();
+  refreshDetailStatus();
+  const setupMode = state.setup;
+  $("dirty-count").textContent = dirtyTotal ? T("{n} 項還沒存（Ctrl+S 存檔）", { n: dirtyTotal }) : setupMode ? "" : T("沒有未存的改動");
+  $("save").disabled = !setupMode && dirtyTotal === 0;
+  $("discard").disabled = dirtyTotal === 0;
+  $("save").textContent = setupMode ? T("完成") : dirtyTotal ? T("存檔（{n} 項）", { n: dirtyTotal }) : T("存檔");
+  const general = errors._general;
+  $("general-error").hidden = !general;
+  $("general-error").textContent = general ? T("存檔被擋下：") + general : "";
+}
+
+async function api(path, body) {
+  let url = path;
+  if (body === undefined && PRESET_TARGET) { url += "?preset=" + encodeURIComponent(PRESET_TARGET); }
+  const response = await fetch(url, body === undefined ? { headers: { "X-Panel-Token": TOKEN } }
+    : { method: "POST", headers: { "Content-Type": "application/json", "X-Panel-Token": TOKEN }, body: JSON.stringify(body) });
+  let data = {};
+  try { data = await response.json(); } catch (error) { data = { error: String(response.status) }; }
+  return { ok: response.ok, status: response.status, data: data };
+}
+function wireStatic() {
+  document.documentElement.lang = LANG === "en" ? "en" : "zh-Hant";
+  $("rail").setAttribute("aria-label", T("設定分頁"));
+  $("brand-title").textContent = T("yunstack 設定面板");
+  $("search").placeholder = T("搜尋設定（中文或英文）");
+  $("search-label").textContent = T("搜尋設定");
+  $("lg-mod").textContent = T("專案改過");
+  $("lg-dirty").textContent = T("還沒存");
+  $("lg-err").textContent = T("有錯");
+  $("discard").textContent = T("放棄改動");
+  $("pp-apply").textContent = T("確認切換");
+  $("pp-cancel").textContent = T("取消");
+  $("conflict-text").textContent = T("設定檔在面板開著時被別人改過，沒有存。你的改動還在畫面上。");
+  $("conflict-reload").textContent = T("重新載入（保留我的改動）");
+  $("loosen-title").textContent = T("這些 Safety Hook 規則會變鬆");
+  $("loosen-note").textContent = T("調鬆後 Claude 可能不用問你就做這些事。確定要存嗎？");
+  $("loosen-ok").textContent = T("確認，照樣存");
+  $("loosen-cancel").textContent = T("取消");
+  applyMode(colorMode);
+}
+async function load() {
+  const result = await api("/api/state");
+  if (!result.ok) { fill($("list"), el("p", { class: "general", text: result.data.error || String(result.status) })); return; }
+  state = result.data;
+  LANG = state.lang;
+  wireStatic();
+  items = {};
+  for (const section of state.sections) { for (const item of section.items) { items[item.path] = item; } }
+  if (!recApplied) {
+    recApplied = true;
+    for (const [path, rec] of Object.entries(state.recommendations)) {
+      if (!(path in items) && !path.startsWith("review.levels.")) { continue; }
+      recBefore[path] = savedValue(path);
+      if (!same(rec.value, recBefore[path])) { edits[path] = rec.value; }
+    }
+  }
+  for (const path of Object.keys(edits)) { if (!(path in items) && !path.startsWith("review.levels.")) { delete edits[path]; } }
+  document.title = T("yunstack 設定面板") + " · " + (PRESET_TARGET ? "preset " + PRESET_TARGET : state.name);
+  $("proj").textContent = PRESET_TARGET ? "preset：" + PRESET_TARGET : state.name;
+  $("proj").title = PRESET_TARGET ? "" : state.project;
+  $("preset-name").textContent = PRESET_TARGET ? (state.target.base || "") : state.preset;
+  $("presetbtn").hidden = Boolean(PRESET_TARGET);
+  if (PRESET_TARGET) {
+    fill($("edit-banner"), document.createTextNode(T("正在修改 preset {p}：存檔寫進 ~/.yunstack/presets/，不動專案。", { p: PRESET_TARGET }) + " "),
+      el("a", { href: "?t=" + encodeURIComponent(TOKEN), text: T("回到專案") }));
+    $("edit-banner").hidden = false;
+  }
+  renderSteps();
+  const keep = sel;
+  sel = null;
+  const fromHash = location.hash.slice(1);
+  const ids = pages().map((p) => p.id);
+  goPage(page && ids.includes(page) ? page : ids.includes(fromHash) ? fromHash : ids[0]);
+  if (keep && keep.type !== "start" && page !== "review" && (keep.type === "preset" || keep.type === "mode" || (items[keep.path] && sectionOf(keep.path).id === page))) { select(keep); }
+  if (!readySent) {
+    readySent = true;
+    requestAnimationFrame(() => api("/api/ready", {}));
+  }
+}
+function showRestart(codes) {
+  const text = { sessions: T("已在跑的子 session 要重開才會用新設定（崗位模型、派工、零件）。"),
+    claude_settings: T("受保護的檔改了：跑 python <yunstack>/tools/protect_sync.py 更新 Claude Code 的專案設定（.claude/settings.json），再重開 Claude Code。") };
+  const lines = (codes || []).map((code) => text[code]).filter(Boolean);
+  fill($("restart"), ...lines.map((line) => el("p", { text: line })));
+  $("restart").hidden = lines.length === 0;
+}
+function handleSaveProblems(result, retryLoosen) {  // true when the save did not happen
+  if (result.ok) { $("conflict").hidden = true; return false; }
+  if (result.status === 409 && result.data.conflict) { $("conflict").hidden = false; $("conflict-reload").focus(); return true; }
+  if (result.status === 409 && result.data.loosen) {
+    pendingLoosen = retryLoosen;
+    fill($("loosen-list"), ...result.data.loosen.map((r) => el("li", {}, [el("code", { text: T("{rule}：{mode} 從 {from} 變 {to}", r) })])));
+    $("loosen").showModal();
+    return true;
+  }
+  errors = result.data.errors || { _general: result.data.error || "?" };
+  $("save-info").textContent = T("沒有存：{n} 個問題", { n: Object.keys(errors).length });
+  const first = Object.keys(errors).find((path) => path !== "_general");
+  if (first && first.startsWith("review.levels.")) { if (page !== "review") { goPage("review"); } }
+  else if (first && items[first]) {
+    const section = sectionOf(first);
+    if (items[first].advanced) { advOpen[section.id] = true; }
+    if (section.id !== page) { goPage(section.id); } else if (page !== "review") { renderList(section); }
+    if (page === "review") { openSetting = first; renderReviewPage(); }
+    else if (items[first].kind === "rule") { select({ type: "cell", path: first, mode: "default" }); }
+    else if (items[first].kind === "role") { select({ type: "role", path: first }); }
+    else { select({ type: "item", path: first }); }
+  }
+  refreshStatus();
+  return true;
+}
+async function save(confirmLoosen) {
+  if (finished) { return false; }
+  if (Object.keys(edits).length === 0) { if (state.setup) { await finishSetup(); } return true; }
+  $("save").disabled = true;
+  $("save-info").textContent = T("存檔中…");
+  const body = { changes: edits, version: state.version, confirm_loosen: Boolean(confirmLoosen) };
+  if (PRESET_TARGET) { body.preset_target = PRESET_TARGET; }
+  const result = await api("/api/save", body);
+  if (handleSaveProblems(result, () => save(true))) { refreshStatus(); return false; }
+  edits = {};
+  errors = {};
+  await load();
+  showRestart(result.data.restart);
+  $("save-info").textContent = T("已存檔，花 {s} 秒", { s: result.data.seconds.toFixed(3) });
+  return true;
+}
+
+/* ---------- 鍵盤與按鈕 ---------- */
+$("list").addEventListener("keydown", (event) => {
+  const row = event.target.closest(".row");
+  if (!row) { return; }
+  const rows = [...document.querySelectorAll(".row")];
+  const index = rows.indexOf(row);
+  if (event.key === "ArrowDown" && index < rows.length - 1) { event.preventDefault(); rows[index + 1].focus(); }
+  if (event.key === "ArrowUp" && index > 0) { event.preventDefault(); rows[index - 1].focus(); }
+});
+$("list").addEventListener("focusin", () => {  // review page: leaving the preset button brings the review settings back
+  if (page === "review" && sel && sel.type === "preset") { sel = null; renderReviewPage(); markSelection(); }
+});
+$("detail").addEventListener("keydown", (event) => { if (event.key === "Escape" && page !== "review") { event.preventDefault(); backToList(); } });
+$("presetbtn").addEventListener("mouseenter", () => hoverSelect({ type: "preset" }));
+$("presetbtn").addEventListener("mouseleave", () => clearTimeout(hoverTimer));
+$("presetbtn").addEventListener("focus", () => select({ type: "preset" }));
+$("presetbtn").addEventListener("click", () => { select({ type: "preset" }); focusDetail(); });
+$("save").addEventListener("click", async () => { if (state.setup) { await finishSetup(); } else { await save(); } });
+$("discard").addEventListener("click", () => {
+  edits = {};
+  errors = {};
+  const keep = sel;
+  sel = null;
+  if (page === "review") { renderReviewPage(); } else if (keep && keep.type !== "start") { select(keep); }
+  refreshStatus();
+  $("save-info").textContent = T("已放棄未存的改動");
+});
+$("pp-apply").addEventListener("click", () => applyPreset(false));
+$("pp-cancel").addEventListener("click", () => { cancelPreset(); $("presetbtn").focus(); });
+$("conflict-reload").addEventListener("click", async () => { $("conflict").hidden = true; await load(); });
+$("loosen-ok").addEventListener("click", () => { $("loosen").close(); const retry = pendingLoosen; pendingLoosen = null; if (retry) { retry(); } });
+$("loosen-cancel").addEventListener("click", () => { $("loosen").close(); pendingLoosen = null; });
+$("search").addEventListener("input", () => runSearch(false));
+$("search").addEventListener("keydown", (event) => {
+  if (event.key === "Enter") { event.preventDefault(); runSearch(true); }
+  if (event.key === "Escape") { $("search").value = ""; runSearch(false); }
+});
+document.addEventListener("keydown", (event) => {
+  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") { event.preventDefault(); if (!state.setup) { save(); } }
+  if (event.key === "Escape" && !$("preset-panel").hidden) { cancelPreset(); }
+});
+window.addEventListener("hashchange", () => {
+  const id = location.hash.slice(1);
+  if (state && id !== page && pages().some((p) => p.id === id)) { goPage(id); }
+});
+window.addEventListener("beforeunload", (event) => { if (Object.keys(edits).length && !finished) { event.preventDefault(); } });
+load();
+</script>
+</body>
+</html>

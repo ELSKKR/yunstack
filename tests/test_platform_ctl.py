@@ -1,0 +1,948 @@
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from tests.test_workflow_config import VALID_ROLES, roles_yaml, write_typo_workflow
+from tests.git_repo import make_repo
+from tools.platform_ctl import (
+    main,
+    main_repo,
+    PlatformError,
+    engine_argv,
+    execute,
+    load_engine,
+    plan_archive,
+    plan_broadcast,
+    plan_exec,
+    plan_read,
+    plan_rotate,
+    plan_send,
+    plan_spawn,
+    plan_wait_any,
+    takeover_confirmed,
+    validate_engine,
+)
+
+REPO = Path(__file__).resolve().parent.parent
+CLAUDE = load_engine("claude")
+AGY = load_engine("antigravity")
+IMPL = {"engine": "claude", "model": "opus", "effort": "medium"}
+GEMINI = {"engine": "antigravity", "model": "gemini-4-carbon-high", "effort": "high"}
+
+
+def runs(steps):
+    return [argv for kind, argv in steps if kind == "run"]
+
+
+def notes(steps):
+    return "\n".join(text for kind, text in steps if kind == "note")
+
+
+def spawn(platform="herdr", role=IMPL, engine=CLAUDE, **kw):
+    kw.setdefault("task", "specs/001-login/task.md")
+    kw.setdefault("worktree", "../wt-001")
+    return plan_spawn(platform, "implementer", role, engine, **kw)
+
+
+class TestEngines(unittest.TestCase):
+    def test_shipped_engine_files_are_valid(self):
+        for path in sorted((REPO / "engines").glob("*.yaml")):
+            from tools.workflow_config import parse_yaml_text
+            data = parse_yaml_text(path.read_text(encoding="utf-8"))
+            self.assertEqual(validate_engine(data, path.stem), [], path.name)
+
+    def test_engine_argv_uses_model_effort_and_prompt_flags(self):
+        self.assertEqual(engine_argv(CLAUDE, "opus", "high", "go"), ["claude", "--model", "opus", "--effort", "high", "go"])
+        self.assertEqual(
+            engine_argv(AGY, "gemini-4-carbon-high", "high", "go"),
+            ["agy", "--model", "gemini-4-carbon-high", "--effort", "high", "-i", "go"],
+        )
+
+    def test_agy_short_model_name_carries_the_effort(self):
+        self.assertEqual(engine_argv(AGY, "carbon", "high", "go"), ["agy", "--model", "gemini-4-carbon-high", "-i", "go"])
+
+    def test_engines_list_their_models_and_efforts(self):
+        self.assertEqual(sorted(CLAUDE["models"]), ["fable", "haiku", "opus", "sonnet"])
+        self.assertEqual(sorted(AGY["models"]), ["carbon", "hydrogen", "neon"])
+        self.assertNotIn("xhigh", AGY["models"]["carbon"])  # agy models has no gemini-4-carbon-xhigh
+
+    def test_models_must_map_names_to_effort_lists(self):
+        bad = {**AGY, "models": {"carbon": "high"}}
+        self.assertTrue(any("models" in e for e in validate_engine(bad, "antigravity")))
+
+    def test_validate_engine_reports_bad_fields(self):
+        errors = validate_engine({"name": "x", "command": [], "hooks": "maybe"}, "claude")
+        for field in ("name", "command", "model_flag", "hooks", "context_usage"):
+            self.assertTrue(any(field in e for e in errors), f"missing {field} in {errors}")
+
+
+class TestHerdrSpawn(unittest.TestCase):
+    def test_spawn_runs_in_background_outliving_parent_with_role_model(self):
+        (argv,) = runs(spawn())
+        self.assertEqual(argv[:4], ["hc", "run", "--bg", "--outlive-parent"])
+        self.assertIn("--cwd", argv)
+        self.assertEqual(argv[argv.index("--cwd") + 1], "../wt-001")
+        engine_part = argv[argv.index("--") + 1:]
+        self.assertEqual(engine_part[:5], ["claude", "--model", "opus", "--effort", "medium"])
+        self.assertIn("specs/001-login/task.md", engine_part[-1])
+
+    def test_default_name_is_role_and_spec_folder_valid_for_hc(self):
+        (argv,) = runs(spawn(task="specs/007-登入頁/task.md"))
+        name = argv[argv.index("--name") + 1]
+        self.assertRegex(name, r"^[a-z0-9_-]{1,32}$")
+        self.assertTrue(name.startswith("implementer-007"))
+
+    def test_prompt_says_report_on_screen_not_by_built_in_messaging(self):
+        """A child on another account cannot reach the main session by Claude's built-in messaging (issue 7)."""
+        prompt = runs(spawn())[0][-1]
+        self.assertIn("印在畫面最後", prompt)
+        self.assertIn("hc", prompt)
+        self.assertIn("不要用 Claude 內建傳訊", prompt)
+        self.assertNotIn("內建傳訊", notes(spawn(platform="subagent")))
+
+    def test_antigravity_role_uses_agy(self):
+        (argv,) = runs(spawn(role=GEMINI, engine=AGY))
+        self.assertIn("agy", argv)
+        self.assertIn("gemini-4-carbon-high", argv)
+
+    def test_needed_capability_the_engine_lacks_is_refused(self):
+        with self.assertRaises(PlatformError) as ctx:
+            spawn(role=GEMINI, engine=AGY, needs=["hooks"])
+        self.assertIn("未驗證", str(ctx.exception))
+        with self.assertRaises(PlatformError):
+            spawn(needs=["teleport"])
+        self.assertEqual(len(runs(spawn(needs=["hooks", "context_usage"]))), 1)
+
+    def test_display_goes_to_named_machine_or_warns(self):
+        (argv,) = runs(spawn(needs=["display"], on="desk"))
+        self.assertEqual(argv[argv.index("--on") + 1], "desk")
+        self.assertIn("畫面", notes(spawn(needs=["display"])))
+
+
+class TestAgyTrust(unittest.TestCase):
+    """agy asks to trust every new folder, --dangerously-skip-permissions included; pre-trust it on spawn."""
+
+    def _engine(self, trust_file):
+        return {**AGY, "trust_file": str(trust_file)}
+
+    def _run(self, steps, dry_run=False):
+        out = io.StringIO()
+        code = execute(steps, runner=lambda argv, env: (0, "", ""), dry_run=dry_run, out=out)
+        return code, out.getvalue()
+
+    def test_shipped_engines_name_the_trust_file_only_for_agy(self):
+        self.assertIn("antigravity-cli", AGY["trust_file"])
+        self.assertNotIn("trust_file", CLAUDE)
+
+    def test_spawn_trusts_the_worktree_before_running_agy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            steps = spawn(role=GEMINI, engine=self._engine(Path(tmp) / "settings.json"))
+            self.assertEqual([kind for kind, _ in steps], ["trust", "run", "note"])
+            self.assertEqual(steps[0][1][1], str(Path("../wt-001").resolve()))
+            self.assertIn("[WARN]", steps[2][1])
+        self.assertNotIn("trust", [kind for kind, _ in spawn()])
+
+    def test_remote_machine_is_not_touched_only_noted(self):
+        steps = spawn(role=GEMINI, engine=AGY, on="desk")
+        self.assertNotIn("trust", [kind for kind, _ in steps])
+        self.assertIn("信任", notes(steps))
+
+    def test_adds_folder_once_and_keeps_other_settings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = Path(tmp) / "settings.json"
+            settings.write_text(json.dumps({"model": "x", "trustedWorkspaces": ["C:\\old"]}), encoding="utf-8")
+            folder = Path(tmp) / "wt"
+            code, out = self._run(spawn(role=GEMINI, engine=self._engine(settings), worktree=str(folder)))
+            self.assertEqual(code, 0, out)
+            data = json.loads(settings.read_text(encoding="utf-8"))
+            self.assertEqual(data["model"], "x")
+            self.assertEqual(data["trustedWorkspaces"], ["C:\\old", str(folder.resolve())])
+            self._run(spawn(role=GEMINI, engine=self._engine(settings), worktree=str(folder).upper()))
+            self.assertEqual(len(json.loads(settings.read_text(encoding="utf-8"))["trustedWorkspaces"]), 2)
+
+    def test_missing_settings_file_is_not_created(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = Path(tmp) / "settings.json"
+            code, out = self._run(spawn(role=GEMINI, engine=self._engine(settings)))
+            self.assertEqual(code, 0)
+            self.assertFalse(settings.exists())
+            self.assertIn("手動按同意", out)
+
+    def test_broken_settings_are_left_alone_and_spawn_goes_on(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = Path(tmp) / "settings.json"
+            for broken in ("{not json", '{"trustedWorkspaces": "C:\\\\x"}', "[]"):
+                settings.write_text(broken, encoding="utf-8")
+                ran = []
+                out = io.StringIO()
+                code = execute(spawn(role=GEMINI, engine=self._engine(settings)),
+                               runner=lambda argv, env: ran.append(argv) or (0, "", ""), out=out)
+                self.assertEqual((code, len(ran)), (0, 1), out.getvalue())
+                self.assertEqual(settings.read_text(encoding="utf-8"), broken)
+                self.assertIn("[WARN]", out.getvalue())
+
+    def test_dry_run_does_not_write(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = Path(tmp) / "settings.json"
+            settings.write_text('{"trustedWorkspaces": []}', encoding="utf-8")
+            code, out = self._run(spawn(role=GEMINI, engine=self._engine(settings)), dry_run=True)
+            self.assertEqual(json.loads(settings.read_text(encoding="utf-8"))["trustedWorkspaces"], [])
+            self.assertIn("信任清單", out)
+
+
+class TestHerdrPitfalls(unittest.TestCase):
+    def test_wait_any_refuses_foreground(self):
+        with self.assertRaises(PlatformError) as ctx:
+            plan_wait_any("herdr", background=False)
+        self.assertIn("背景", str(ctx.exception))
+        self.assertEqual(runs(plan_wait_any("herdr", background=True)), [["hc", "wait", "--children", "any"]])
+
+    def test_short_exec_uses_hc_exec_long_one_uses_run_bg(self):
+        (short,) = runs(plan_exec(["python", "-m", "unittest"], timeout=600))
+        self.assertEqual(short[:4], ["hc", "exec", "--timeout", "600"])
+        (long,) = runs(plan_exec(["python", "-m", "unittest"], timeout=601))
+        self.assertEqual(long[:4], ["hc", "run", "--bg", "--outlive-parent"])
+        self.assertNotIn("exec", long)
+
+    def test_arg_rewritten_by_git_bash_is_caught(self):
+        with self.assertRaises(PlatformError) as ctx:
+            plan_exec(["cmd", "C:/", "echo", "hi"], timeout=30)
+        self.assertIn("MSYS_NO_PATHCONV=1", str(ctx.exception))
+
+    def test_runner_gets_msys_no_pathconv(self):
+        seen = []
+
+        def runner(argv, env):
+            seen.append(env.get("MSYS_NO_PATHCONV"))
+            return 0, "", ""
+
+        code = execute(plan_send("herdr", "t7", "hi"), runner=runner, dry_run=False, out=io.StringIO())
+        self.assertEqual((code, seen), (0, ["1"]))
+
+    def test_archive_stops_and_keeps(self):
+        argvs = runs(plan_archive("herdr", "t7"))
+        self.assertIn(["hc", "kill", "t7"], argvs)
+        self.assertFalse(any("rm" in argv for argv in argvs))
+
+    def test_rotate_starts_new_coordinator_outliving_old(self):
+        coordinator = {"engine": "claude", "model": "fable", "effort": "high"}
+        (argv,) = runs(plan_rotate("herdr", coordinator, CLAUDE, "HANDOFF.md"))
+        self.assertEqual(argv[:4], ["hc", "run", "--bg", "--outlive-parent"])
+        self.assertIn("fable", argv)
+        self.assertIn("HANDOFF.md", argv[-1])
+        self.assertIn("已接管", argv[-1])
+
+    def test_takeover_confirmed(self):
+        self.assertTrue(takeover_confirmed("...巡檢完畢\n已接管\n"))
+        self.assertFalse(takeover_confirmed("正在讀 HANDOFF.md"))
+
+    def test_takeover_confirmed_after_reply_bullet(self):
+        """Claude Code puts a reply bullet before the line."""
+        for bullet in ("● 已接管", "  ⏺ 已接管", "●已接管"):
+            with self.subTest(bullet=bullet):
+                self.assertTrue(takeover_confirmed("巡檢完畢\n" + bullet + "\n"))
+        self.assertFalse(takeover_confirmed("● 請回覆「已接管」"))
+
+
+class TestHerdrMessaging(unittest.TestCase):
+    def test_read_send_broadcast(self):
+        self.assertEqual(runs(plan_read("herdr", "t7", lines=50)), [["hc", "read", "t7", "--lines", "50"]])
+        self.assertEqual(runs(plan_send("herdr", "t7", "繼續")), [["hc", "send", "t7", "繼續"]])
+        self.assertEqual(
+            runs(plan_broadcast("herdr", ["t7", "t8"], "切到 sleep")),
+            [["hc", "send", "t7", "切到 sleep"], ["hc", "send", "t8", "切到 sleep"]],
+        )
+
+
+class TestSubagent(unittest.TestCase):
+    def test_every_action_only_prints_instructions(self):
+        steps = (
+            spawn("subagent") + plan_wait_any("subagent", background=False) + plan_read("subagent", "x")
+            + plan_send("subagent", "x", "hi") + plan_broadcast("subagent", ["x"], "sleep")
+            + plan_archive("subagent", "x") + plan_rotate("subagent", IMPL, CLAUDE, "HANDOFF.md")
+        )
+        self.assertEqual(runs(steps), [])
+        self.assertEqual(len([s for s in steps if s[0] == "note"]), 7)
+
+    def test_spawn_note_names_agent_tool_model_and_task(self):
+        text = notes(spawn("subagent"))
+        for piece in ("Agent", "opus", "medium", "specs/001-login/task.md", "../wt-001"):
+            self.assertIn(piece, text)
+
+    def test_subagent_cannot_run_non_claude_engine(self):
+        with self.assertRaises(PlatformError):
+            spawn("subagent", role=GEMINI, engine=AGY)
+
+
+class TestAutocompact(unittest.TestCase):
+    """ (2026-12-10): a Claude worker never hands off; it compacts itself at runtime.autocompact_tokens."""
+
+    def test_claude_gets_autocompact_before_the_prompt(self):
+        argv = runs(spawn(autocompact_tokens=400000))[0]
+        i = argv.index("--autocompact")
+        self.assertEqual(argv[i + 1], "400000")
+        self.assertIn("任務單", argv[-1])  # the prompt stays the last argument
+
+    def test_engine_without_the_flag_gets_nothing(self):
+        argv = runs(spawn(role=GEMINI, engine=AGY, autocompact_tokens=400000))[0]
+        self.assertNotIn("--autocompact", argv)
+
+    def test_no_tokens_means_no_flag(self):
+        self.assertNotIn("--autocompact", runs(spawn())[0])
+
+
+def _git(root, *args):
+    return subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True, text=True).stdout
+
+
+class TestSpawnRegisters(unittest.TestCase):
+    """a herdr spawn records name, account, role and start time in .yunstack/state.json."""
+
+    def setUp(self):
+        from tests.test_state_ctl import VALID
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = make_repo(self._tmp.name, feature="feat/002-export")
+        (self.root / ".yunstack").mkdir()
+        (self.root / ".yunstack" / "workflow.yaml").write_text("preset: personal-app\n", encoding="utf-8")
+        (self.root / ".yunstack" / "roles.yaml").write_text(roles_yaml(VALID_ROLES), encoding="utf-8")
+        self.state = self.root / ".yunstack" / "state.json"
+        self.state.write_text(json.dumps(VALID, ensure_ascii=False), encoding="utf-8")
+        (self.root / ".tmp").mkdir()
+        (self.root / ".tmp" / "task.md").write_text("做事\n", encoding="utf-8")
+        self.ran = []
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def spawn(self, *extra, code=0):
+        out = io.StringIO()
+        runner = lambda argv, env: self.ran.append(argv) or (code, "", "")
+        from contextlib import redirect_stdout
+        with redirect_stdout(out):
+            result = main(["--project", str(self.root), "--platform", "herdr", "spawn", "--role", "implementer",
+                           "--task", ".tmp/task.md", "--worktree", str(self.root), *extra], runner=runner)
+        return result, out.getvalue()
+
+    def sessions(self):
+        return json.loads(self.state.read_text(encoding="utf-8"))["sessions"]
+
+    def test_spawn_adds_the_session_and_keeps_the_rest(self):
+        code, out = self.spawn("--name", "impl-002")
+        self.assertEqual(code, 0, out)
+        added = self.sessions()[-1]
+        self.assertEqual((added["address"], added["role"], added["account"]), ("impl-002", "implementer", "預設"))
+        self.assertEqual((added["spec"], added["branch"]), ("002-export", "feat/002-export"))
+        import datetime as dt
+        started = dt.datetime.fromisoformat(added["started_at"])
+        self.assertLess(abs((dt.datetime.now(dt.timezone.utc) - started).total_seconds()), 300)
+        self.assertEqual(self.sessions()[0]["address"], "implementer-001-login")
+        from tools.state_ctl import validate_state
+        self.assertEqual(validate_state(json.loads(self.state.read_text(encoding="utf-8"))), [])
+        self.assertIn("state.json", out)
+
+    def test_spawning_the_same_name_again_replaces_its_entry(self):
+        self.spawn("--name", "impl-002")
+        self.spawn("--name", "impl-002")
+        self.assertEqual([s["address"] for s in self.sessions()].count("impl-002"), 1)
+
+    def test_spec_flag_and_session_without_a_spec(self):
+        self.spawn("--name", "impl-003", "--spec", "003-report")
+        self.assertEqual(self.sessions()[-1]["spec"], "003-report")
+        _git(self.root, "checkout", "-q", "-b", "chore/retro")
+        self.spawn("--name", "scanner")
+        self.assertIsNone(self.sessions()[-1]["spec"])
+        from tools.state_ctl import validate_state
+        self.assertEqual(validate_state(json.loads(self.state.read_text(encoding="utf-8"))), [])
+
+    def test_failed_spawn_and_dry_run_register_nothing(self):
+        self.spawn("--name", "impl-002", code=1)
+        self.assertEqual(len(self.sessions()), 1)
+        out = io.StringIO()
+        from contextlib import redirect_stdout
+        with redirect_stdout(out):
+            main(["--project", str(self.root), "--platform", "herdr", "--dry-run", "spawn", "--role", "implementer",
+                  "--task", "t.md", "--worktree", str(self.root)])
+        self.assertEqual(len(self.sessions()), 1)
+
+    def test_missing_or_broken_state_does_not_stop_the_spawn(self):
+        for content in (None, "{not json"):
+            with self.subTest(content=content):
+                if content is None:
+                    self.state.unlink(missing_ok=True)
+                else:
+                    self.state.write_text(content, encoding="utf-8")
+                self.ran.clear()
+                code, out = self.spawn("--name", "impl-002")
+                self.assertEqual((code, len(self.ran)), (0, 1), out)
+                self.assertIn("沒登記", out)
+                if content is not None:
+                    self.assertEqual(self.state.read_text(encoding="utf-8"), content)
+
+    def assert_not_registered(self, *extra):
+        """The spawn ran and is reported as done (exit 0); state.json is untouched; no temp file is left."""
+        before = self.state.read_bytes()
+        self.ran.clear()
+        code, out = self.spawn("--name", "impl-002", *extra)
+        self.assertEqual((code, len(self.ran)), (0, 1), out)
+        self.assertIn("沒登記", out)
+        self.assertNotIn("Traceback", out)
+        self.assertEqual(self.state.read_bytes(), before)
+        self.assertEqual(list(self.state.parent.glob("*.yunstack-tmp")), [])
+
+    def test_state_with_bad_entries_does_not_crash_after_the_spawn(self):
+        """Review round 1 #3: a null session or a spec id that is not text used to raise after the spawn."""
+        from tests.test_state_ctl import VALID
+        for name, change in (("null session", lambda d: d["sessions"].append(None)),
+                             ("number spec id", lambda d: d["specs"].insert(0, {"id": 5, "status": "todo", "depends_on": []})),
+                             ("sessions not a list", lambda d: d.update(sessions={"a": 1})),
+                             # review round 2 #1: unhashable references raised TypeError after the spawn
+                             ("list spec id", lambda d: d["specs"].insert(0, {"id": ["001"], "status": "todo", "depends_on": []})),
+                             ("list in depends_on", lambda d: d["specs"][1].update(depends_on=[[]])),
+                             ("list made_in", lambda d: d["assumptions"][0].update(made_in=[])),
+                             ("list session spec", lambda d: d["sessions"][0].update(spec=["001-login"]))):
+            with self.subTest(name):
+                data = json.loads(json.dumps(VALID))
+                change(data)
+                self.state.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+                self.assert_not_registered()
+
+    def test_spec_flag_must_name_a_spec_in_state(self):
+        """Review round 2 #3 (REVIEW.md Standards 6): a wrong --spec fails before the session starts."""
+        before = self.state.read_bytes()
+        for value in ("specs/001-login", "999-none", "", "001-LOGIN"):
+            with self.subTest(value=value):
+                self.ran.clear()
+                code, out = self.spawn("--name", "impl-002", "--spec", value)
+                self.assertNotEqual(code, 0, out)
+                self.assertEqual(self.ran, [], out)
+                self.assertIn("[FAIL]", out)
+                self.assertIn("001-login", out)  # names the specs it knows
+                self.assertEqual(self.state.read_bytes(), before)
+
+    def test_spec_flag_without_a_readable_state_still_spawns(self):
+        """decisions.md: with no state.json to check against, --spec cannot be checked; the spawn goes on unregistered
+ as says. An empty --spec is never a spec, so it fails either way."""
+        for content in (None, "{not json", "[]"):
+            with self.subTest(content=content):
+                if content is None:
+                    self.state.unlink(missing_ok=True)
+                else:
+                    self.state.write_text(content, encoding="utf-8")
+                self.ran.clear()
+                code, out = self.spawn("--name", "impl-002", "--spec", "003-report")
+                self.assertEqual((code, len(self.ran)), (0, 1), out)
+                self.assertIn("沒登記", out)
+                self.ran.clear()
+                code, out = self.spawn("--name", "impl-002", "--spec", " ")
+                self.assertNotEqual(code, 0, out)
+                self.assertEqual(self.ran, [], out)
+                self.assertIn("[FAIL]", out)
+
+    def test_read_only_state_is_not_reported_as_a_failed_spawn(self):
+        import stat
+        os.chmod(self.state, stat.S_IREAD)
+        try:
+            self.assert_not_registered()
+        finally:
+            os.chmod(self.state, stat.S_IREAD | stat.S_IWRITE)  # before tearDown removes the folder
+
+    def test_stale_read_only_temp_file_is_not_reported_as_a_failed_spawn(self):
+        """Review round 2 #5: removing the leftover temp file can fail too; the spawn is still reported as done."""
+        import stat
+        temp = self.state.with_name(self.state.name + ".yunstack-tmp")
+        temp.write_text("stale", encoding="utf-8")
+        os.chmod(temp, stat.S_IREAD)
+        folder = self.state.parent
+        if os.name != "nt":  # POSIX deletes a read-only file; only a read-only folder keeps it (CI fix)
+            os.chmod(folder, stat.S_IREAD | stat.S_IEXEC)
+        before = self.state.read_bytes()
+        try:
+            code, out = self.spawn("--name", "impl-002")
+        finally:
+            os.chmod(folder, stat.S_IRWXU)
+            os.chmod(temp, stat.S_IREAD | stat.S_IWRITE)
+        self.assertEqual((code, len(self.ran)), (0, 1), out)
+        self.assertIn("沒登記", out)
+        self.assertIn(temp.name, out)  # says which leftover to delete by hand
+        self.assertEqual(self.state.read_bytes(), before)
+
+
+class TestTrustMainRepo(unittest.TestCase):
+    """an agy spawned in a git worktree also gets the main repo on its trusted list,
+ so it reads the main repo's .git (the diff) without a permission prompt."""
+
+    def test_plan_trusts_worktree_then_main_repo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            engine = {**AGY, "trust_file": str(Path(tmp) / "settings.json")}
+            steps = spawn(role=GEMINI, engine=engine, main_repo=str(Path(tmp) / "repo"))
+            trusted = [payload[1] for kind, payload in steps if kind == "trust"]
+            self.assertEqual(trusted, [str(Path("../wt-001").resolve()), str((Path(tmp) / "repo").resolve())])
+            plain = spawn(role=GEMINI, engine=engine, main_repo=None)
+            self.assertEqual(len([k for k, _ in plain if k == "trust"]), 1)
+
+    def test_main_repo_of_a_linked_worktree_and_of_a_plain_repo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = make_repo(Path(tmp) / "repo")
+            wt = Path(tmp) / "repo-003"
+            _git(repo, "worktree", "add", "-q", "-b", "feat/x", str(wt))
+            self.assertEqual(Path(main_repo(str(wt))).resolve(), repo.resolve())
+            self.assertIsNone(main_repo(str(repo)))
+            self.assertIsNone(main_repo(tmp))  # not a repository
+
+    def test_main_repo_without_git_is_none(self):
+        from unittest import mock
+        with mock.patch("tools.git_cmd.subprocess.run", side_effect=FileNotFoundError("git")):
+            self.assertIsNone(main_repo("."))
+
+    def test_writes_only_the_fake_settings_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = Path(tmp) / "settings.json"
+            settings.write_text(json.dumps({"trustedWorkspaces": []}), encoding="utf-8")
+            engine = {**AGY, "trust_file": str(settings)}
+            out = io.StringIO()
+            execute(spawn(role=GEMINI, engine=engine, worktree=str(Path(tmp) / "wt"), main_repo=str(Path(tmp) / "repo")),
+                    runner=lambda argv, env: (0, "", ""), out=out)
+            self.assertEqual(json.loads(settings.read_text(encoding="utf-8"))["trustedWorkspaces"],
+                             [str((Path(tmp) / "wt").resolve()), str((Path(tmp) / "repo").resolve())])
+
+
+class TestCli(unittest.TestCase):
+    def test_herdr_dry_run_spawn_passes_autocompact_from_the_preset(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".yunstack").mkdir()
+            (root / ".yunstack" / "workflow.yaml").write_text("preset: personal-app\n", encoding="utf-8")
+            (root / ".yunstack" / "roles.yaml").write_text(roles_yaml(VALID_ROLES), encoding="utf-8")
+            (root / "task.md").write_text("做事\n", encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, str(REPO / "tools" / "platform_ctl.py"), "--project", tmp, "--dry-run",
+                 "spawn", "--role", "implementer", "--task", "task.md", "--worktree", tmp],
+                capture_output=True, text=True, encoding="utf-8",
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("--autocompact 400000", result.stdout)
+
+    def test_herdr_dry_run_spawn_prints_command_with_outlive_parent_and_model(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".yunstack").mkdir()
+            (root / ".yunstack" / "workflow.yaml").write_text("preset: personal-app\n", encoding="utf-8")
+            (root / ".yunstack" / "roles.yaml").write_text(roles_yaml(VALID_ROLES), encoding="utf-8")
+            (root / "task.md").write_text("做事\n", encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, str(REPO / "tools" / "platform_ctl.py"), "--project", tmp, "--dry-run",
+                 "spawn", "--role", "reviewer_standards", "--task", "task.md", "--worktree", tmp],
+                capture_output=True, text=True, encoding="utf-8",
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("--outlive-parent", result.stdout)
+            self.assertIn("gemini-pro", result.stdout)  # VALID_ROLES reviewer_standards model
+
+    def test_role_list_spawns_the_model_at_index_first_by_default(self):
+        """a role may list several models; --index picks one (past the end: the last)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".yunstack").mkdir()
+            (root / ".yunstack" / "workflow.yaml").write_text("preset: personal-app\n", encoding="utf-8")
+            roles = dict(VALID_ROLES)
+            roles["reviewer_bugs"] = [{"engine": "claude", "model": "opus", "effort": "high"},
+                                      {"engine": "claude", "model": "sonnet", "effort": "medium"}]
+            (root / ".yunstack" / "roles.yaml").write_text(roles_yaml(roles), encoding="utf-8")
+            (root / "task.md").write_text("做事\n", encoding="utf-8")
+
+            def dry(*extra):
+                return subprocess.run(
+                    [sys.executable, str(REPO / "tools" / "platform_ctl.py"), "--project", tmp, "--dry-run",
+                     "spawn", "--role", "reviewer_bugs", "--task", "task.md", "--worktree", tmp, *extra],
+                    capture_output=True, text=True, encoding="utf-8",
+                )
+            first, third = dry(), dry("--index", "3")
+            self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+            self.assertIn("--model opus", first.stdout)
+            self.assertIn("--model sonnet", third.stdout)
+            self.assertNotEqual(dry("--index", "0").returncode, 0)
+
+    def test_broadcast_reads_addresses_from_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".yunstack").mkdir()
+            from tests.test_state_ctl import VALID
+            (root / ".yunstack" / "state.json").write_text(json.dumps(VALID, ensure_ascii=False), encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, str(REPO / "tools" / "platform_ctl.py"), "--project", tmp, "--platform", "herdr",
+                 "--dry-run", "broadcast", "切到 sleep"],
+                capture_output=True, text=True, encoding="utf-8",
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("hc send implementer-001-login", result.stdout)
+
+
+class TestBroadcastState(unittest.TestCase):
+    """Review round 2 #1: broadcast reads the sessions from state.json; a broken file fails with [FAIL], no Traceback."""
+
+    def test_broken_state_fails_cleanly(self):
+        from tests.test_state_ctl import VALID
+        bad_states = ["{not json", "[]", json.dumps({**VALID, "sessions": [None]}),
+                      json.dumps({**VALID, "sessions": [{**VALID["sessions"][0], "address": ["x"]}]})]
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / ".yunstack").mkdir()
+            state = Path(tmp) / ".yunstack" / "state.json"
+            for text in bad_states:
+                with self.subTest(text=text[:40]):
+                    state.write_text(text, encoding="utf-8")
+                    out = io.StringIO()
+                    from contextlib import redirect_stdout
+                    with redirect_stdout(out):
+                        code = main(["--project", tmp, "--platform", "herdr", "--dry-run", "broadcast", "hi"])
+                    self.assertEqual(code, 2, out.getvalue())
+                    self.assertIn("[FAIL]", out.getvalue())
+                    self.assertIn("state.json", out.getvalue())
+
+
+class TestTaskFile(unittest.TestCase):
+    """a task file that is missing or empty opens no session."""
+
+    def spawn(self, root, task):
+        ran = []
+        out = io.StringIO()
+        from contextlib import redirect_stdout
+        with redirect_stdout(out):
+            code = main(["--project", str(root), "--platform", "herdr", "spawn", "--role", "implementer",
+                         "--task", task, "--worktree", str(root)], runner=lambda argv, env: ran.append(argv) or (0, "", ""))
+        return code, out.getvalue(), ran
+
+    def test_missing_or_empty_task_file_starts_nothing_and_names_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".yunstack").mkdir()
+            (root / ".yunstack" / "workflow.yaml").write_text("preset: personal-app\n", encoding="utf-8")
+            (root / ".yunstack" / "roles.yaml").write_text(roles_yaml(VALID_ROLES), encoding="utf-8")
+            (root / "empty.md").write_text(" \n", encoding="utf-8")
+            for task, word in (("nope/task.md", "不存在"), ("empty.md", "空的")):
+                with self.subTest(task=task):
+                    code, out, ran = self.spawn(root, task)
+                    self.assertNotEqual(code, 0, out)
+                    self.assertIn(task, out)
+                    self.assertIn(word, out)
+                    self.assertEqual(ran, [])
+            (root / "task.md").write_text("做事\n", encoding="utf-8")
+            code, out, ran = self.spawn(root, "task.md")
+            self.assertEqual(code, 0, out)
+            self.assertTrue(ran)
+
+
+class TestCliFailures(unittest.TestCase):
+    def run_cli(self, tmp, *args):
+        return subprocess.run(
+            [sys.executable, str(REPO / "tools" / "platform_ctl.py"), "--project", tmp, "--dry-run", *args],
+            capture_output=True, text=True, encoding="utf-8",
+        )
+
+    def test_typo_platform_fails_instead_of_using_herdr(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            write_typo_workflow(Path(tmp), "preset: personal-app\nruntime:\n  platform: subagnet\n")
+            result = self.run_cli(tmp, "send", "x", "hi")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("[FAIL]", result.stdout)
+        self.assertIn("runtime.platform", result.stdout)
+        self.assertNotIn("hc send", result.stdout)
+
+    def test_unknown_role_fails_with_the_roles_it_knows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / ".yunstack").mkdir()
+            (Path(tmp) / ".yunstack" / "roles.yaml").write_text(roles_yaml(VALID_ROLES), encoding="utf-8")
+            result = self.run_cli(tmp, "spawn", "--role", "designer", "--task", "a/b.md", "--worktree", "w")
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("[FAIL]", result.stdout)
+        self.assertIn("designer", result.stdout)
+        self.assertIn("reviewer_standards", result.stdout)
+        self.assertNotIn("Traceback", result.stderr)
+
+
+class TestWorktreeState(unittest.TestCase):
+    """platform_ctl spawn and broadcast in a linked git worktree use main repo's state.json."""
+
+    def test_spawn_and_broadcast_in_worktree_use_main_state_json(self):
+        from contextlib import redirect_stdout
+        from tests.test_state_ctl import VALID
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            main_dir = make_repo(root / "main", files={
+                ".yunstack/workflow.yaml": "preset: personal-app\n",
+                ".yunstack/roles.yaml": roles_yaml(VALID_ROLES),
+            })
+            state_file = main_dir / ".yunstack" / "state.json"
+            state_data = {**VALID, "specs": [{"id": "005-wt", "status": "active", "depends_on": []}],
+                          "assumptions": [], "sessions": []}
+            state_file.write_text(json.dumps(state_data, ensure_ascii=False), encoding="utf-8")
+            wt = root / "wt-005"
+            subprocess.run(["git", "-C", str(main_dir), "worktree", "add", "-q", "-b", "feat/005-wt", str(wt)], check=True)
+            (wt / "task.md").write_text("實作任務\n", encoding="utf-8")
+
+            ran = []
+            out = io.StringIO()
+            with redirect_stdout(out):
+                code = main(["--project", str(wt), "--platform", "herdr", "spawn", "--role", "implementer",
+                             "--task", "task.md", "--worktree", str(wt), "--name", "impl-005"],
+                            runner=lambda argv, env: ran.append(argv) or (0, "", ""))
+            self.assertEqual(code, 0, out.getvalue())
+            self.assertFalse((wt / ".yunstack" / "state.json").exists())
+            saved = json.loads(state_file.read_text(encoding="utf-8"))
+            self.assertEqual([s["address"] for s in saved["sessions"]], ["impl-005"])
+
+            b_out = io.StringIO()
+            with redirect_stdout(b_out):
+                code = main(["--project", str(wt), "--platform", "herdr", "--dry-run", "broadcast", "切模式"])
+            self.assertEqual(code, 0, b_out.getvalue())
+            self.assertIn("hc send impl-005", b_out.getvalue())
+
+
+class TestAgyAllRoles(unittest.TestCase):
+    """agy coordinator rotate/takeover, linked worktree host-commit workflow, and non-hook warnings."""
+
+    def test_rotate_uses_project_cwd_and_trusts_project_when_auto_trust_on(self):
+        from contextlib import redirect_stdout
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "proj"
+            (root / ".yunstack").mkdir(parents=True)
+            (root / ".yunstack" / "workflow.yaml").write_text("preset: personal-app\n", encoding="utf-8")
+            agy_roles = {**VALID_ROLES, "coordinator": {"engine": "antigravity", "model": "neon", "effort": "high"}}
+            (root / ".yunstack" / "roles.yaml").write_text(roles_yaml(agy_roles), encoding="utf-8")
+            settings = Path(tmp) / "agy-settings.json"
+            settings.write_text(json.dumps({"trustedWorkspaces": []}), encoding="utf-8")
+
+            steps = plan_rotate("herdr", agy_roles["coordinator"], {**AGY, "trust_file": str(settings)},
+                                "HANDOFF.md", cwd=str(root), auto_trust=True)
+            self.assertEqual([k for k, _ in steps if k == "trust"], ["trust"])
+            trusted = [p[1] for k, p in steps if k == "trust"]
+            self.assertEqual(trusted, [str(root.resolve())])
+            (argv,) = runs(steps)
+            self.assertIn("--cwd", argv)
+            self.assertEqual(Path(argv[argv.index("--cwd") + 1]).resolve(), root.resolve())
+            self.assertIn("agy", argv)
+
+            # auto_trust=False skips trust step and notes manual confirmation
+            steps_no_trust = plan_rotate("herdr", agy_roles["coordinator"], {**AGY, "trust_file": str(settings)},
+                                         "HANDOFF.md", cwd=str(root), auto_trust=False)
+            self.assertEqual([k for k, _ in steps_no_trust if k == "trust"], [])
+            self.assertIn("手動按同意", notes(steps_no_trust))
+
+            # CLI rotate passes project cwd
+            out = io.StringIO()
+            with redirect_stdout(out):
+                code = main(["--project", str(root), "--platform", "herdr", "--dry-run", "rotate"])
+            self.assertEqual(code, 0, out.getvalue())
+            self.assertIn("--cwd", out.getvalue())
+            self.assertIn(str(root.resolve()), out.getvalue())
+
+    def test_takeover_accepts_engine_ui_symbols_and_rejects_prompt_lines(self):
+        from contextlib import redirect_stdout
+        for line in ("✦ 已接管", "▸ 已接管", "│ 已接管 │", "> 「已接管」。", "\x1b[32m•\x1b[0m 已接管", "  ★ 已接管  "):
+            with self.subTest(line=line):
+                self.assertTrue(takeover_confirmed("巡檢完畢\n" + line + "\n"))
+        for bad in ("你是新的主 session。再回一行「已接管」。", "還沒接管", "已接管（等待中）"):
+            with self.subTest(bad=bad):
+                self.assertFalse(takeover_confirmed(bad))
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(out):
+            (Path(tmp) / ".yunstack").mkdir()
+            (Path(tmp) / ".yunstack" / "workflow.yaml").write_text("preset: personal-app\n", encoding="utf-8")
+            code = main(["--project", tmp, "--platform", "herdr", "takeover", "coord-1"],
+                        runner=lambda argv, env: (0, "巡檢完成\n✦ 已接管\n", ""))
+        self.assertEqual(code, 0, out.getvalue())
+
+    def test_agy_spawn_in_worktree_omits_add_dir_and_notes_host_commit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            main_dir = make_repo(root / "main", files={
+                ".yunstack/workflow.yaml": "preset: personal-app\n",
+                ".yunstack/roles.yaml": roles_yaml({
+                    **VALID_ROLES, "implementer": {"engine": "antigravity", "model": "neon", "effort": "high"},
+                }),
+            })
+            wt = root / "wt-demo"
+            _git(main_dir, "worktree", "add", "-q", "-b", "feat/demo", str(wt))
+            (wt / "task.md").write_text("做事\n", encoding="utf-8")
+
+            self.assertNotIn("add_dir_flag", AGY)
+            steps = spawn(role=GEMINI, engine=AGY, worktree=str(wt), main_repo=str(main_dir))
+            (argv,) = runs(steps)
+            self.assertNotIn("--add-dir", argv)
+            trusted = [payload[1] for kind, payload in steps if kind == "trust"]
+            self.assertEqual(trusted, [str(wt.resolve()), str(main_dir.resolve())])
+            self.assertIn("主 session", notes(steps))
+            self.assertIn("commit", notes(steps))
+
+            # Plain main repo checkout (not a linked worktree) does not emit the linked-worktree host-commit note
+            plain_notes = notes(spawn(role=GEMINI, engine=AGY, worktree=str(main_dir), main_repo=None))
+            self.assertNotIn("linked worktree", plain_notes)
+
+            # CLI dry-run spawn keeps linked worktree trust, omits --add-dir, and prints host-commit reminder
+            out = io.StringIO()
+            from contextlib import redirect_stdout
+            with redirect_stdout(out):
+                code = main(["--project", str(main_dir), "--platform", "herdr", "--dry-run",
+                             "spawn", "--role", "implementer", "--task", "task.md", "--worktree", str(wt)])
+            self.assertEqual(code, 0, out.getvalue())
+            self.assertNotIn("--add-dir", out.getvalue())
+            self.assertIn("主 session", out.getvalue())
+            self.assertIn("commit", out.getvalue())
+
+    def test_skills_and_herdr_doc_specify_agy_worktree_host_commit_flow(self):
+        for rel in (
+            "skills/implement/SKILL.md",
+            "skills/dispatch/SKILL.md",
+            "skills/ship/SKILL.md",
+            "platforms/herdr.md",
+        ):
+            text = (REPO / rel).read_text(encoding="utf-8")
+            self.assertIn("linked worktree", text, rel)
+            self.assertIn("主 session", text, rel)
+            self.assertIn("commit", text, rel)
+
+    def test_non_hook_engine_prints_warning_on_spawn_and_rotate_without_blocking(self):
+        steps_spawn = spawn(role=GEMINI, engine=AGY)
+        spawn_notes = notes(steps_spawn)
+        self.assertIn("[WARN]", spawn_notes)
+        self.assertIn("hook", spawn_notes.lower())
+        self.assertIn("check_spec", spawn_notes)
+        self.assertEqual(len(runs(steps_spawn)), 1)
+
+        steps_rotate = plan_rotate("herdr", GEMINI, AGY, "HANDOFF.md", cwd=".")
+        rotate_notes = notes(steps_rotate)
+        self.assertIn("[WARN]", rotate_notes)
+        self.assertIn("hook", rotate_notes.lower())
+        self.assertEqual(len(runs(steps_rotate)), 1)
+
+        # Claude has hooks: true -> no missing-hook warning
+        self.assertNotIn("缺少", notes(spawn(role=IMPL, engine=CLAUDE)))
+        self.assertNotIn("缺少", notes(plan_rotate("herdr", IMPL, CLAUDE, "HANDOFF.md", cwd=".")))
+
+
+class TestWaitAuthFalsePositiveFilter(unittest.TestCase):
+    """Filter false-positive herdr `blocked (auth)` wakes while never swallowing real auth blocks."""
+
+    def _run_wait(self, runner, *extra):
+        from contextlib import redirect_stdout
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / ".yunstack").mkdir()
+            (Path(tmp) / ".yunstack" / "workflow.yaml").write_text("preset: personal-app\n", encoding="utf-8")
+            with redirect_stdout(out):
+                code = main(["--project", tmp, "--platform", "herdr", "wait_any", "--bg", *extra], runner=runner)
+        return code, out.getvalue()
+
+    def test_false_positive_blocked_auth_while_working_continues_waiting(self):
+        calls = []
+        wait_responses = iter([
+            (0, "t16: blocked (auth)", ""),
+            (0, "t16: idle (done)", ""),
+        ])
+
+        def runner(argv, env):
+            calls.append(argv)
+            if argv[:2] == ["hc", "wait"]:
+                return next(wait_responses)
+            if argv[:3] == ["hc", "read", "t16"]:
+                # Prose mentions OAuth token from a spec, while child is actively running tests
+                return (0, "Reading spec: MUST NOT extract OAuth token\nRunning tests...\n⠋ Working (esc to interrupt)\n", "")
+            raise AssertionError(f"unexpected argv: {argv}")
+
+        code, out = self._run_wait(runner)
+        self.assertEqual(code, 0, out)
+        wait_calls = [c for c in calls if c[:2] == ["hc", "wait"]]
+        self.assertEqual(len(wait_calls), 2, calls)
+        self.assertIn("t16: idle (done)", out)
+
+    def test_real_auth_block_is_never_swallowed(self):
+        real_screens = [
+            "Error: Authentication required.\nPlease run `claude login` to authenticate.\n",
+            "Session expired. Please sign in to continue:\nhttps://example.com/auth\n",
+            "Enter your API key: ",
+            "Do you trust this folder? [y/N]\n",
+            "Error 401: Unauthorized - invalid api key\n",
+        ]
+        for screen in real_screens:
+            with self.subTest(screen=screen[:35]):
+                calls = []
+
+                def runner(argv, env, s=screen):
+                    calls.append(argv)
+                    if argv[:2] == ["hc", "wait"]:
+                        return (0, "t16: blocked (auth)", "")
+                    if argv[:3] == ["hc", "read", "t16"]:
+                        return (0, s, "")
+                    raise AssertionError(f"unexpected argv: {argv}")
+
+                code, out = self._run_wait(runner)
+                self.assertEqual(code, 0, out)
+                wait_calls = [c for c in calls if c[:2] == ["hc", "wait"]]
+                self.assertEqual(len(wait_calls), 1, f"real auth block must not be swallowed: {calls}")
+                self.assertIn("blocked (auth)", out)
+
+    def test_unreadable_or_static_ambiguous_screen_is_never_swallowed(self):
+        for read_res in ((1, "", "terminal not found"), (0, "waiting at unknown prompt >\n", "")):
+            with self.subTest(read_res=read_res):
+                calls = []
+
+                def runner(argv, env, res=read_res):
+                    calls.append(argv)
+                    if argv[:2] == ["hc", "wait"]:
+                        return (0, "t16: blocked (auth)", "")
+                    if argv[:3] == ["hc", "read", "t16"]:
+                        return res
+                    raise AssertionError(f"unexpected argv: {argv}")
+
+                code, out = self._run_wait(runner)
+                self.assertEqual(code, 0, out)
+                wait_calls = [c for c in calls if c[:2] == ["hc", "wait"]]
+                self.assertEqual(len(wait_calls), 1, calls)
+                self.assertIn("blocked (auth)", out)
+
+    def test_mixed_batch_with_done_child_does_not_swallow_other_terminal(self):
+        calls = []
+
+        def runner(argv, env):
+            calls.append(argv)
+            if argv[:2] == ["hc", "wait"]:
+                return (0, "t16: blocked (auth)\nt17: idle (done)\n", "")
+            if argv[:3] == ["hc", "read", "t16"]:
+                return (0, "Running tests...\n⠋ Working (esc to interrupt)\n", "")
+            raise AssertionError(f"unexpected argv: {argv}")
+
+        code, out = self._run_wait(runner)
+        self.assertEqual(code, 0, out)
+        wait_calls = [c for c in calls if c[:2] == ["hc", "wait"]]
+        self.assertEqual(len(wait_calls), 1, calls)
+        self.assertIn("t16: blocked (auth)", out)
+        self.assertIn("t17: idle (done)", out)
+
+    def test_multiple_false_positive_blocked_auth_lines_continue_waiting(self):
+        calls = []
+        wait_responses = iter([
+            (0, "t16: blocked (auth)\nt17: blocked (auth)\n", ""),
+            (0, "t17: idle (done)\n", ""),
+        ])
+
+        def runner(argv, env):
+            calls.append(argv)
+            if argv[:2] == ["hc", "wait"]:
+                return next(wait_responses)
+            if argv[:2] == ["hc", "read"] and argv[2] in ("t16", "t17"):
+                return (0, "⠋ Working (esc to interrupt)\n", "")
+            raise AssertionError(f"unexpected argv: {argv}")
+
+        code, out = self._run_wait(runner)
+        self.assertEqual(code, 0, out)
+        wait_calls = [c for c in calls if c[:2] == ["hc", "wait"]]
+        self.assertEqual(len(wait_calls), 2, calls)
+        self.assertIn("t17: idle (done)", out)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,18 @@
+# 引擎：Claude Code（CLI 名 claude）
+# platform_ctl.py 用這份組出啟動指令：command + model_flag 模型 + effort_flag 強度 + prompt_flag 任務。
+# 欄位值寫「未驗證」代表沒實測過；platform_ctl.py 把它當成「沒有」。
+name: claude
+command:
+  - claude
+model_flag: --model     # 可用別名或完整模型名；查自 claude --help
+# 面板與崗位可選的模型與強度（別名會跟著新版自動升級，不寫版本號）；haiku 支援哪些強度：未驗證
+models:
+  opus: [low, medium, high, xhigh, max]
+  sonnet: [low, medium, high, xhigh, max]
+  haiku: [low, medium, high, xhigh, max]
+  fable: [low, medium, high, xhigh, max]
+effort_flag: --effort   # low、medium、high、xhigh、max；查自 claude --help
+prompt_flag: null       # 任務放在最後一個位置參數，開成互動 session
+hooks: true             # Stop hook 已在本 repo 實際接上（templates/verification/）
+context_usage: true
+autocompact_flag: --autocompact  # 自動壓縮門檻（auto 或至少 100k tokens）；查自 claude --help；派工時填 runtime.autocompact_tokens     # 逐字稿每則回覆有 usage 欄位（input_tokens 等），已讀到

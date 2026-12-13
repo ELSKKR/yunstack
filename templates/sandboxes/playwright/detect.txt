@@ -1,0 +1,4 @@
+# 網頁專案的特徵檔（相對專案根目錄的 glob，一行一個）：符合任一行就猜是網頁，setup 會先問使用者確認
+package.json
+playwright.config.*
+*.html

@@ -1,0 +1,48 @@
+# 平台：herdr（`runtime.platform: herdr`）
+
+herdr 用 `hc` 指令開 terminal 跑 AI CLI，每個 agent 一個 terminal，可跨機器。`tools/platform_ctl.py` 把 7 個平台動作轉成 `hc` 指令；加 `--dry-run` 只印不跑。
+
+## 7 個動作
+
+| 動作 | 實際指令 |
+|---|---|
+| spawn | `hc run --bg --outlive-parent --name --cwd -- <引擎指令>` |
+| wait_any | `hc wait --children any`（背景） |
+| read | `hc read <位址> --lines N` |
+| send | `hc send <位址> <文字>` |
+| broadcast | 對 state.json 每個子 session `hc send` |
+| archive | `hc label archived=1`，再 `hc kill` |
+| rotate | 起新主（同 spawn），`takeover` 確認 |
+
+- **spawn**：崗位的引擎、模型、強度讀 `.yunstack/roles.yaml`，啟動指令樣板讀 `engines/<引擎>.yaml`。terminal 名稱預設是「崗位-規格資料夾」，例 `implementer-001-login`。spawn 成功後 platform_ctl.py 自己把名稱（位址）、帳號、角色、開始時間、分支、規格（`--spec`，沒給就照分支名對）登記進 state.json 的 `sessions`；state.json 讀不了時印「沒登記」，要手動寫。
+- **broadcast**：模式先由 set-mode 寫進 state.json，再呼叫 broadcast 通知。
+- **rotate**：新主跑起來後，舊主背景跑 wait_any；`takeover <新主位址>` 結束碼 0（畫面有一行「已接管」）才退出。
+- **exec**（輔助，不算 7 個動作）：在本機或別台跑一個指令，超過 600 秒自動改用 `hc run --bg`。
+
+## 坑（都已寫進程式並有測試）
+
+| 坑 | 程式怎麼處理 |
+|---|---|
+| 父 session 結束，子的被一起關 | 每個 `hc run` 都加 `--outlive-parent` |
+| 前景 wait 叫不醒主 session | `wait_any` 沒加 `--bg` 直接拒絕 |
+| `hc exec` 最多 600 秒 | `exec` 超過就改用 `hc run --bg` |
+| Git Bash 把 `/c` 改成 `C:/` | 偵測到就拒絕，提示設環境變數 |
+| 刪了就看不到子 session 對話 | archive 只停機加標籤，不 `hc rm` |
+| 無頭機器開不了視窗 | `--needs display` 沒給 `--on` 就提醒 |
+| agy 每個新資料夾都問要不要信任 | spawn 前把工作資料夾加進 agy 信任清單，是 worktree 時連主 repo 也加；`--on` 別台只提醒 |
+| agy 在 linked worktree 沙盒無法 `git commit` | 維持 linked worktree 模式；`spawn` 印出提醒，交件後由主 session 在主機該 worktree 檢視變更並代為 commit，再銜接審查與 ship |
+| `hc wait` 誤報執行中子 session 為 `blocked (auth)` | `wait_any` 讀畫面確認無真實認證提示且仍在執行時自動續等；若為真實登入／授權阻塞或畫面不明一律立即回傳、不吞掉 |
+
+- 實測紀錄：`hc exec --timeout 601` 回 `timeout must be more than 0 and at most 600 s`；Git Bash 不設 `MSYS_NO_PATHCONV=1` 時，`cmd /c echo hi` 的 `/c` 被改寫，cmd 開成互動模式而不是印 hi。
+- 子 session 換了帳號時，用 Claude 內建傳訊找不到主 session（推測：內建傳訊只看得到同帳號）；所以 spawn 的 prompt 要它把回報印在畫面最後、不要用內建傳訊，主 session 用 read 讀。
+- agy 在沒信任過的資料夾啟動會先問「是否信任這個資料夾」，加 `--dangerously-skip-permissions` 也一樣，信任上層資料夾也不算；spawn 先加進清單後 agy 就不再問。工作資料夾是 git worktree 時，agy 讀主 repo 的 `.git`（例如跑 diff）也會停在權限詢問，所以主 repo 一起加。清單位置寫在 `engines/antigravity.yaml` 的 `trust_file`；檔案不存在或壞掉時不動它，照樣開分頁，要人按同意。封存後不從清單移除。
+- 從 Git Bash 呼叫 `platform_ctl.py` 時，指令前面加 `MSYS_NO_PATHCONV=1`；程式自己呼叫 `hc` 時已經帶上。
+- 未驗證：主 session 換手後，舊主派的子 session 不是新主的子 terminal，新主的 `hc wait --children any` 可能等不到它們。新主要照 state.json 的 `sessions` 逐個巡檢。
+
+## 加新平台
+
+見 [README.md](README.md) 的「加新平台」。
+
+## 多帳號
+
+選帳號放 `extras/multi-account/`，之後包在 `plan_spawn` 組好引擎指令之後、送給 `hc run` 之前；程式裡有註解標出掛點。主核心不讀帳號資料。

@@ -1,0 +1,10 @@
+{
+  "name": "yunstack",
+  "version": "0.1.0",
+  "description": "YuN's cross-engine AI engineering workflow stack: spec-driven development, configurable workflow.yaml, Herdr async orchestration, safety hooks, and context hygiene.",
+  "author": {
+    "name": "YuN"
+  },
+  "license": "MIT",
+  "skills": "./skills"
+}

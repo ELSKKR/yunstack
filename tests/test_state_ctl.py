@@ -1,0 +1,918 @@
+import contextlib
+import copy
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from tools.state_ctl import dispatchable, render_handoff, validate_state
+from tools.state_ctl import main as state_main
+from tests.test_completion_report import ReadyCase, _git
+from tests.git_repo import make_repo
+
+REPO = Path(__file__).resolve().parent.parent
+
+VALID = {
+    "milestone": {"name": "v2", "base_commit": "8166edd", "usage_baseline": "週用量 13%"},
+    "mode": {
+        "name": "sleep", "wake_at": "2026-12-10T08:00:00+08:00",
+        "contract": {"done_when": "003-report 進到 ship", "allowed": "只做 003-report、本機 commit", "stuck_minutes": 45},
+    },
+    "specs": [
+        {"id": "001-login", "status": "active", "depends_on": []},
+        {"id": "002-export", "status": "todo", "depends_on": ["001-login"]},
+        {"id": "003-report", "status": "todo", "depends_on": []},
+    ],
+    "assumptions": [
+        {"id": "A1", "text": "登入 API 回傳 JSON", "made_in": "001-login", "confirmed": False},
+    ],
+    "sessions": [
+        {"spec": "001-login", "role": "implementer", "address": "implementer-001-login", "branch": "feat/001-login"},
+    ],
+    "questions": [
+        {"text": "匯出檔要 CSV 還是 Excel？選錯要重做匯出頁。", "from": "002-export", "row": 2,
+         "why": "兩種格式的匯出頁不同", "suggest": "CSV，Excel 也打得開"},
+    ],
+    "decisions": [
+        {"text": "報表先只做月報", "temporary": False},
+        {"text": "今晚先跳過截圖", "temporary": True},
+    ],
+    "next_step": "巡檢 implementer-001-login，再派 003-report",
+}
+
+
+def state(**changes):
+    data = copy.deepcopy(VALID)
+    data.update(changes)
+    return data
+
+
+class TestValidate(unittest.TestCase):
+    def test_valid_state_passes(self):
+        self.assertEqual(validate_state(VALID), [])
+
+    def test_missing_and_unknown_top_level_keys(self):
+        data = state(extra=1)
+        del data["next_step"]
+        errors = validate_state(data)
+        self.assertTrue(any("next_step" in e for e in errors), errors)
+        self.assertTrue(any("extra" in e for e in errors), errors)
+
+    def test_bad_values_are_reported_per_field(self):
+        data = state(
+            mode={"name": "night", "wake_at": "明天早上"},
+            specs=[
+                {"id": "001-login", "status": "wip", "depends_on": ["009-ghost"]},
+                {"id": "001-login", "status": "todo", "depends_on": []},
+            ],
+            assumptions=[{"id": "A1", "text": "x", "made_in": "009-ghost", "confirmed": "no"}],
+            sessions=[{"spec": "009-ghost", "role": "boss", "address": "", "branch": ""}],
+            questions=[{"text": "要不要？", "from": "001-login", "row": 3}],
+        )
+        errors = validate_state(data)
+        for field in (
+            "mode.name", "mode.wake_at", "specs[0].status", "009-ghost", "重複",
+            "assumptions[0].confirmed", "sessions[0].role", "sessions[0].address",
+            "sessions[0].branch", "questions[0].row",
+        ):
+            self.assertTrue(any(field in e for e in errors), f"missing {field} in {errors}")
+
+    def test_spec_id_must_be_text(self):
+        """: platform_ctl matches ids against the branch name, so a number broke it."""
+        for bad in (5, None, ""):
+            with self.subTest(bad=bad):
+                errors = validate_state(state(specs=[{"id": bad, "status": "todo", "depends_on": []}]))
+                self.assertTrue(any("specs[0].id" in e for e in errors), errors)
+
+    def test_any_field_of_the_wrong_type_is_an_error_never_a_crash(self):
+        """: a list id or reference raised TypeError (unhashable) before being reported.
+ Every field, set to each wrong type, is either reported or still renders a handoff."""
+        def fields(node, path=()):
+            if isinstance(node, dict):
+                for key, value in node.items():
+                    yield (*path, key)
+                    yield from fields(value, (*path, key))
+            elif isinstance(node, list):
+                for index, value in enumerate(node):
+                    yield (*path, index)
+                    yield from fields(value, (*path, index))
+
+        for path in list(fields(VALID)):
+            for bad in ([], ["x"], {}, {"a": 1}, 5, None, True):
+                with self.subTest(path=path, bad=bad):
+                    data = copy.deepcopy(VALID)
+                    node = data
+                    for key in path[:-1]:
+                        node = node[key]
+                    node[path[-1]] = bad
+                    if not validate_state(data):
+                        render_handoff(data)
+                        dispatchable(data)
+
+    def test_question_row_and_assumption_id_types(self):
+        errors = validate_state(state(questions=[{"text": "要不要？", "from": "x", "row": True,
+                                                  "why": "w", "suggest": "s"}]))
+        self.assertTrue(any("questions[0].row" in e for e in errors), errors)
+        errors = validate_state(state(assumptions=[{"id": ["A1"], "text": "t", "made_in": "001-login", "confirmed": True}]))
+        self.assertTrue(any("assumptions[0].id" in e for e in errors), errors)
+
+    def test_long_text_is_rejected_no_pasted_conversation(self):
+        data = state(next_step="很長的對話" * 100)
+        self.assertTrue(any("next_step" in e and "太長" in e for e in validate_state(data)))
+
+    def test_wake_at_may_be_null(self):
+        self.assertEqual(validate_state(state(mode={"name": "default", "wake_at": None})), [])
+
+    def test_sleep_without_contract_fails(self):
+        errors = validate_state(state(mode={"name": "sleep", "wake_at": None}))
+        self.assertTrue(any("mode.contract" in e for e in errors), errors)
+
+    def test_contract_fields_are_checked(self):
+        bad = {"name": "sleep", "wake_at": None, "contract": {"done_when": "", "allowed": "只做 003", "stuck_minutes": 0}}
+        errors = validate_state(state(mode=bad))
+        for field in ("mode.contract.done_when", "mode.contract.stuck_minutes"):
+            self.assertTrue(any(field in e for e in errors), f"missing {field} in {errors}")
+        self.assertFalse(any("mode.contract.allowed" in e for e in errors), errors)
+
+    def test_sleep_questions_need_why_and_suggestion(self):
+        errors = validate_state(state(questions=[{"text": "要不要？", "from": "002-export", "row": 2}]))
+        for field in ("questions[0].why", "questions[0].suggest"):
+            self.assertTrue(any(field in e for e in errors), f"missing {field} in {errors}")
+
+    def test_default_mode_questions_need_no_suggestion(self):
+        data = state(mode={"name": "default", "wake_at": None}, questions=[{"text": "要不要？", "from": "002-export", "row": 2}])
+        self.assertEqual(validate_state(data), [])
+
+
+class TestDispatchable(unittest.TestCase):
+    def test_downstream_of_unconfirmed_assumption_is_locked(self):
+        data = state(specs=[
+            {"id": "001-login", "status": "done", "depends_on": []},
+            {"id": "002-export", "status": "todo", "depends_on": ["001-login"]},
+            {"id": "003-report", "status": "todo", "depends_on": []},
+        ])
+        ready, reasons = dispatchable(data)
+        self.assertEqual(ready, ["003-report"])
+        self.assertIn("A1", reasons["002-export"])
+
+    def test_confirmed_assumption_unlocks(self):
+        data = state(specs=[
+            {"id": "001-login", "status": "done", "depends_on": []},
+            {"id": "002-export", "status": "todo", "depends_on": ["001-login"]},
+        ])
+        data["assumptions"][0]["confirmed"] = True
+        ready, _ = dispatchable(data)
+        self.assertEqual(ready, ["002-export"])
+
+    def test_lock_reaches_indirect_downstream(self):
+        data = state(specs=[
+            {"id": "001-login", "status": "done", "depends_on": []},
+            {"id": "002-export", "status": "done", "depends_on": ["001-login"]},
+            {"id": "004-share", "status": "todo", "depends_on": ["002-export"]},
+        ])
+        ready, reasons = dispatchable(data)
+        self.assertEqual(ready, [])
+        self.assertIn("A1", reasons["004-share"])
+
+    def test_spec_that_made_the_assumption_is_not_locked_by_it(self):
+        data = state(specs=[{"id": "001-login", "status": "todo", "depends_on": []}])
+        self.assertEqual(dispatchable(data)[0], ["001-login"])
+
+    def test_upstream_not_done_waits(self):
+        data = state(assumptions=[])
+        ready, reasons = dispatchable(data)
+        self.assertEqual(ready, ["003-report"])
+        self.assertIn("001-login", reasons["002-export"])
+
+    def test_old_handoff_count_no_longer_blocks(self):
+        # (2026-12-10): implementers rely on --autocompact instead of handing off, so there is nothing to split on
+        data = state(specs=[{"id": "003-report", "status": "todo", "depends_on": [], "handoffs": 2}])
+        ready, _ = dispatchable(data)
+        self.assertEqual(ready, ["003-report"])
+
+
+class TestHandoff(unittest.TestCase):
+    def test_handoff_has_every_section_and_next_step_first(self):
+        text = render_handoff(VALID)
+        for piece in (
+            "v2", "8166edd", "週用量 13%", "sleep", "2026-12-10T08:00:00+08:00",
+            "002-export", "A1", "implementer-001-login", "feat/001-login",
+            "匯出檔要 CSV 還是 Excel", "報表先只做月報",
+        ):
+            self.assertIn(piece, text)
+        self.assertLess(text.index("巡檢 implementer-001-login"), text.index("8166edd"))
+
+    def test_handoff_prints_sleep_contract_and_suggestions(self):
+        text = render_handoff(VALID)
+        for piece in ("003-report 進到 ship", "只做 003-report、本機 commit", "45", "兩種格式的匯出頁不同", "CSV，Excel 也打得開"):
+            self.assertIn(piece, text)
+
+    def test_temporary_decisions_are_left_out(self):
+        self.assertNotIn("今晚先跳過截圖", render_handoff(VALID))
+
+
+class TestCli(unittest.TestCase):
+    def run_cli(self, *args):
+        return subprocess.run(
+            [sys.executable, str(REPO / "tools" / "state_ctl.py"), *args],
+            capture_output=True, text=True, encoding="utf-8",
+        )
+
+    def test_init_then_handoff_writes_file_and_refuses_overwrite(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first = self.run_cli("init", "--project", tmp, "--milestone", "v1", "--usage", "5 小時 20%")
+            self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+            saved = json.loads((Path(tmp) / ".yunstack" / "state.json").read_text(encoding="utf-8"))
+            self.assertEqual(validate_state(saved), [])
+            again = self.run_cli("init", "--project", tmp, "--milestone", "v1", "--usage", "x")
+            self.assertNotEqual(again.returncode, 0)
+            done = self.run_cli("handoff", "--project", tmp)
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            self.assertIn("5 小時 20%", (Path(tmp) / "HANDOFF.md").read_text(encoding="utf-8"))
+
+    def test_invalid_state_fails_validate_and_handoff_writes_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / ".yunstack").mkdir()
+            (Path(tmp) / ".yunstack" / "state.json").write_text(json.dumps(state(mode={"name": "x", "wake_at": None})), encoding="utf-8")
+            self.assertNotEqual(self.run_cli("validate", "--project", tmp).returncode, 0)
+            self.assertNotEqual(self.run_cli("handoff", "--project", tmp).returncode, 0)
+            self.assertFalse((Path(tmp) / "HANDOFF.md").exists())
+
+    def test_dispatchable_cli_lists_ready_and_reasons(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / ".yunstack").mkdir()
+            data = state(specs=[
+                {"id": "001-login", "status": "done", "depends_on": []},
+                {"id": "002-export", "status": "todo", "depends_on": ["001-login"]},
+                {"id": "003-report", "status": "todo", "depends_on": []},
+            ])
+            (Path(tmp) / ".yunstack" / "state.json").write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            result = self.run_cli("dispatchable", "--project", tmp)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            ready_part, _, rest = result.stdout.partition("不可派")
+            self.assertIn("003-report", ready_part)
+            self.assertNotIn("002-export", ready_part)
+            self.assertIn("002-export", rest)
+
+
+    def test_sleep_then_back_to_default_hands_over_pending_questions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / ".yunstack" / "state.json"
+            self.assertEqual(self.run_cli("init", "--project", tmp, "--milestone", "v2", "--usage", "x").returncode, 0)
+            data = json.loads(path.read_text(encoding="utf-8"))
+            data["mode"]["name"] = "sleep"
+            path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            no_contract = self.run_cli("validate", "--project", tmp)
+            self.assertNotEqual(no_contract.returncode, 0)
+            self.assertIn("mode.contract", no_contract.stdout)
+
+            slept = self.run_cli("mode", "sleep", "--project", tmp, "--done-when", "003 進 ship",
+                                 "--allowed", "只做 003、本機 commit", "--stuck-minutes", "30")
+            self.assertEqual(slept.returncode, 0, slept.stdout + slept.stderr)
+            self.assertEqual(self.run_cli("validate", "--project", tmp).returncode, 0)
+
+            data = json.loads(path.read_text(encoding="utf-8"))
+            data["questions"] = [
+                {"text": "首頁標題要叫什麼？", "from": "003-report", "row": 2, "why": "名稱人看得到", "suggest": "月報"},
+                {"text": "要不要刪舊資料表？", "from": "003-report", "row": 1, "why": "刪除不可逆", "suggest": "先不刪，改名備份"},
+            ]
+            path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            woke = self.run_cli("mode", "default", "--project", tmp)
+            self.assertEqual(woke.returncode, 0, woke.stdout + woke.stderr)
+            for piece in ("首頁標題要叫什麼？", "月報", "要不要刪舊資料表？", "先不刪，改名備份"):
+                self.assertIn(piece, woke.stdout)
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["mode"]["name"], "default")
+            self.assertNotIn("contract", saved["mode"])
+            self.assertEqual(len(saved["questions"]), 2)
+
+    def test_mode_sleep_without_contract_writes_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.run_cli("init", "--project", tmp, "--milestone", "v2", "--usage", "x")
+            before = (Path(tmp) / ".yunstack" / "state.json").read_text(encoding="utf-8")
+            result = self.run_cli("mode", "sleep", "--project", tmp)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("mode.contract", result.stdout)
+            self.assertEqual((Path(tmp) / ".yunstack" / "state.json").read_text(encoding="utf-8"), before)
+
+
+class TestCliFailures(unittest.TestCase):
+    def test_init_into_missing_folder_fails_without_traceback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = subprocess.run(
+                [sys.executable, str(REPO / "tools" / "state_ctl.py"), "init", "--project", str(Path(tmp) / "nope"),
+                 "--milestone", "v2", "--usage", "x"],
+                capture_output=True, text=True, encoding="utf-8",
+            )
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("[FAIL]", result.stdout)
+        self.assertNotIn("Traceback", result.stderr)
+
+
+
+class TestApproval(unittest.TestCase):
+    """an OK only counts for the commit it was given on."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        git = lambda *a: subprocess.run(["git", "-C", str(self.root), *a], check=True, capture_output=True, text=True).stdout.strip()
+        make_repo(self.root, files={"a.txt": "1\n"})
+        self.first = git("rev-parse", "HEAD")
+        (self.root / "a.txt").write_text("2\n", encoding="utf-8")
+        git("commit", "-qam", "two")
+        self.second = git("rev-parse", "HEAD")
+        data = state(mode={"name": "default", "wake_at": None})
+        (self.root / ".yunstack").mkdir()
+        (self.root / ".yunstack" / "state.json").write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def run_cli(self, *args):
+        return subprocess.run(
+            [sys.executable, str(REPO / "tools" / "state_ctl.py"), *args, "--project", str(self.root)],
+            capture_output=True, text=True, encoding="utf-8",
+        )
+
+    def test_without_git_approve_says_so_without_traceback(self):
+        """."""
+        result = subprocess.run(
+            [sys.executable, str(REPO / "tools" / "state_ctl.py"), "approve", "003-report", self.first, "--project", str(self.root)],
+            capture_output=True, text=True, encoding="utf-8", env=no_git_env(),
+        )
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("找不到 git", result.stdout)
+        self.assertNotIn("Traceback", result.stderr)
+
+    def test_without_git_init_says_so_without_traceback(self):
+        (self.root / ".yunstack" / "state.json").unlink()
+        result = subprocess.run(
+            [sys.executable, str(REPO / "tools" / "state_ctl.py"), "init", "--project", str(self.root), "--milestone", "v1",
+             "--usage", "x"], capture_output=True, text=True, encoding="utf-8", env=no_git_env(),
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        saved = json.loads((self.root / ".yunstack" / "state.json").read_text(encoding="utf-8"))
+        self.assertIn("找不到 git", saved["milestone"]["base_commit"])
+
+    def saved(self):
+        return json.loads((self.root / ".yunstack" / "state.json").read_text(encoding="utf-8"))
+
+    def test_approve_records_the_full_commit(self):
+        result = self.run_cli("approve", "003-report", self.first[:7])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        spec = next(s for s in self.saved()["specs"] if s["id"] == "003-report")
+        self.assertEqual(spec["approved_commit"], self.first)
+        self.assertEqual(validate_state(self.saved()), [])
+
+    def test_approval_same_commit_passes_short_or_long(self):
+        self.run_cli("approve", "003-report", self.first)
+        for given in (self.first, self.first[:8]):
+            result = self.run_cli("approval", "003-report", given)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_approval_of_another_commit_fails_with_reason(self):
+        self.run_cli("approve", "003-report", self.first)
+        result = self.run_cli("approval", "003-report", self.second)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(self.first[:7], result.stdout)
+        self.assertIn(self.second[:7], result.stdout)
+
+    def test_approval_without_record_fails_with_reason(self):
+        result = self.run_cli("approval", "003-report", self.first)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("沒有核准紀錄", result.stdout)
+
+    def test_unknown_spec_or_commit_writes_nothing(self):
+        before = self.saved()
+        self.assertEqual(self.run_cli("approve", "999-nope", self.first).returncode, 1)
+        result = self.run_cli("approve", "003-report", "deadbeefdeadbeef")
+        self.assertEqual(result.returncode, 1)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertEqual(self.saved(), before)
+
+    def test_approved_commit_must_be_text(self):
+        data = state()
+        data["specs"][0]["approved_commit"] = ""
+        self.assertTrue(any("approved_commit" in e for e in validate_state(data)))
+
+
+def no_git_env():
+    """a PATH that holds only Python's folder, so the tool under test finds no git."""
+    return {**os.environ, "PATH": str(Path(sys.executable).parent), "PYTHONIOENCODING": "utf-8"}
+
+
+class TestReadyAssume(ReadyCase):
+    """ready names the assume rows of decisions.md, so the main session reads them before merging."""
+
+    DECISIONS = ("| 問題 | 選擇 | 類別 | 為什麼 |\n|---|---|---|---|\n"
+                 "| 檔名 | a | auto | x |\n| 編碼 | UTF-8 | assume | 規格沒寫 |\n"
+                 "| 圖示 | b | notify | y |\n| 逾時 | 30 秒 | assume | 沒人說 |\n")
+
+    def test_assume_rows_are_counted_and_numbered(self):
+        (self.spec / "decisions.md").write_text(self.DECISIONS, encoding="utf-8")
+        code, out = self.ready()
+        self.assertEqual(code, 0, out)
+        self.assertIn("2 條 assume", out)
+        self.assertIn("第 2、4 列", out)
+        self.assertIn("編碼", out)
+
+    def test_printed_even_with_the_report_switch_off(self):
+        (self.spec / "decisions.md").write_text(self.DECISIONS, encoding="utf-8")
+        self.write_workflow("  completion_report: false\n")
+        code, out = self.ready()
+        self.assertEqual(code, 0, out)
+        self.assertIn("2 條 assume", out)
+
+    def test_nothing_printed_without_decisions_or_assume(self):
+        code, out = self.ready()
+        self.assertNotIn("assume", out)
+        (self.spec / "decisions.md").write_text(self.DECISIONS.replace("assume", "auto"), encoding="utf-8")
+        code, out = self.ready()
+        self.assertNotIn("assume", out)
+
+
+class TestReadyHumanGate(ReadyCase):
+    """review.human_merge_gate decides whether the user's OK is needed before merging."""
+
+    def drop_approval(self):
+        data = json.loads((self.root / ".yunstack" / "state.json").read_text(encoding="utf-8"))
+        del data["specs"][0]["approved_commit"]
+        (self.root / ".yunstack" / "state.json").write_text(json.dumps(data), encoding="utf-8")
+
+    def test_nothing_for_the_user_to_test_needs_no_ok(self):
+        self.drop_approval()
+        code, out = self.ready()
+        self.assertEqual(code, 0, out)
+
+    def test_condition_left_to_the_user_needs_the_ok_and_names_it(self):
+        self.need_user_test()
+        code, out = self.ready()
+        self.assertEqual(code, 0, out)  # the OK is recorded on this very commit
+        self.drop_approval()
+        code, out = self.ready()
+        self.assertEqual(code, 1, out)
+        self.assertIn("不准合併", out)
+        self.assertIn("待人工驗收", out)
+        self.assertIn("FR-002", out)
+
+    def test_all_prs_always_waits(self):
+        self.drop_approval()
+        self.write_workflow("  human_merge_gate: all-prs\n")
+        code, out = self.ready()
+        self.assertEqual(code, 1, out)
+        self.assertIn("all-prs", out)
+
+    def test_sensitive_file_waits(self):
+        workflow = self.root / ".github" / "workflows" / "ci.yml"
+        workflow.parent.mkdir(parents=True)
+        workflow.write_text("name: ci\n", encoding="utf-8")
+        _git(self.root, "add", "-A")
+        _git(self.root, "commit", "-q", "-m", "ci")
+        head = _git(self.root, "rev-parse", "HEAD")
+        self.prs[0]["headRefOid"] = head
+        self.drop_approval()
+        code, out = self.ready(commit=head)
+        self.assertEqual(code, 1, out)
+        self.assertIn(".github/workflows/ci.yml", out)
+
+    def test_gate_holds_with_the_report_switch_off(self):
+        self.need_user_test()
+        self.drop_approval()
+        self.write_workflow("  completion_report: false\n")
+        code, out = self.ready()
+        self.assertEqual(code, 1, out)
+        self.assertIn("待人工驗收", out)
+
+
+class TestReadyRemoteMode(ReadyCase):
+    """pr-workflow needs a green PR; local-only asks no PR; upstream-fork never merges here."""
+
+    def test_green_pr_passes(self):
+        code, out = self.ready()
+        self.assertEqual(code, 0, out)
+        self.assertTrue(self.gh_calls.called)
+
+    def test_no_pr_for_the_commit_blocks(self):
+        self.prs = []
+        code, out = self.ready()
+        self.assertEqual(code, 1, out)
+        self.assertIn("找不到", out)
+        self.assertIn("PR", out)
+
+    def test_failing_or_pending_checks_block_and_are_named(self):
+        self.prs[0]["statusCheckRollup"] = [
+            {"__typename": "CheckRun", "name": "fast-gate", "status": "COMPLETED", "conclusion": "FAILURE"},
+            {"__typename": "CheckRun", "name": "quality-gate", "status": "IN_PROGRESS", "conclusion": ""},
+            {"__typename": "StatusContext", "context": "SonarCloud Code Analysis", "state": "SUCCESS"},
+        ]
+        code, out = self.ready()
+        self.assertEqual(code, 1, out)
+        self.assertIn("fast-gate", out)
+        self.assertIn("quality-gate", out)
+        self.assertNotIn("SonarCloud Code Analysis（", out)
+
+    def test_pr_without_any_check_blocks(self):
+        self.prs[0]["statusCheckRollup"] = []
+        code, out = self.ready()
+        self.assertEqual(code, 1, out)
+        self.assertIn("CI", out)
+
+    def test_quality_gate_provider_needs_its_check(self):
+        self.write_workflow("", extra="cicd:\n  quality_gate:\n    provider: sonarcloud\n")
+        code, out = self.ready()
+        self.assertEqual(code, 1, out)
+        self.assertIn("sonarcloud", out)
+        self.prs[0]["statusCheckRollup"].append(
+            {"__typename": "CheckRun", "name": "quality-gate", "status": "COMPLETED", "conclusion": "SUCCESS"})
+        code, out = self.ready()
+        self.assertEqual(code, 0, out)
+
+    def test_gh_missing_blocks_without_traceback(self):
+        self.gh_calls.side_effect = lambda root, *args: subprocess.CompletedProcess(["gh"], 127, "", "找不到 gh")
+        code, out = self.ready()
+        self.assertEqual(code, 1, out)
+        self.assertIn("gh", out)
+        self.assertNotIn("Traceback", out)
+
+    def test_local_only_asks_no_pr(self):
+        self.prs = []
+        self.write_workflow("", extra="git:\n  remote_mode: local-only\n")
+        code, out = self.ready()
+        self.assertEqual(code, 0, out)
+        self.assertFalse(self.gh_calls.called)
+
+    def test_upstream_fork_never_merges_here(self):
+        self.write_workflow("", extra="git:\n  remote_mode: upstream-fork\n")
+        code, out = self.ready()
+        self.assertEqual(code, 1, out)
+        self.assertIn("上游", out)
+        self.assertFalse(self.gh_calls.called)
+
+
+class TestPrOpenAsDraft(ReadyCase):
+    """ship opens the PR with a tool; git.open_as_draft true opens a draft and marks it ready
+ before merging, false opens a ready PR."""
+
+    def setUp(self):
+        super().setUp()
+        self.calls = []
+        self.existing = None  # number of a PR already open for the branch
+        self.push = mock.patch("tools.state_ctl._push", return_value=subprocess.CompletedProcess(["git"], 0, "", ""))
+        self.pushed = self.push.start()
+        self.addCleanup(self.push.stop)
+
+    def fake_gh(self, root, *args):
+        self.calls.append(list(args))
+        if args[:2] == ("pr", "view"):
+            if self.existing is None:
+                return subprocess.CompletedProcess(["gh"], 1, "", "no pull requests found")
+            return subprocess.CompletedProcess(["gh"], 0, json.dumps({"number": self.existing}), "")
+        if args[:2] == ("pr", "list"):
+            return subprocess.CompletedProcess(["gh"], 0, json.dumps(self.prs), "")
+        return subprocess.CompletedProcess(["gh"], 0, "https://example.invalid/pr/7\n", "")
+
+    def run_state(self, *args):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = state_main([*args, "--project", str(self.root)])
+        return code, out.getvalue()
+
+    def created(self):
+        return next(call for call in self.calls if call[:2] == ["pr", "create"])
+
+    def test_open_as_draft_true_opens_a_draft(self):
+        self.write_workflow("", extra="git:\n  open_as_draft: true\n")
+        code, out = self.run_state("open-pr", "003-report")
+        self.assertEqual(code, 0, out)
+        self.assertTrue(self.pushed.called)
+        self.assertIn("--draft", self.created())
+        self.assertIn("main", self.created())
+
+    def test_open_as_draft_false_opens_a_ready_pr(self):
+        code, out = self.run_state("open-pr", "003-report")
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("--draft", self.created())
+
+    def test_open_as_draft_existing_pr_is_not_opened_again(self):
+        self.existing = 7
+        code, out = self.run_state("open-pr", "003-report")
+        self.assertEqual(code, 0, out)
+        self.assertIn("#7", out)
+        self.assertFalse(any(call[:2] == ["pr", "create"] for call in self.calls))
+
+    def test_open_as_draft_pr_is_marked_ready_before_merging(self):
+        self.prs[0]["isDraft"] = True
+        code, out = self.run_state("merge", "003-report", self.head)
+        self.assertEqual(code, 0, out)
+        names = [call[:2] for call in self.calls]
+        self.assertLess(names.index(["pr", "ready"]), names.index(["pr", "merge"]))
+        merge = next(call for call in self.calls if call[:2] == ["pr", "merge"])
+        self.assertIn("--merge", merge)
+        self.assertIn(self.head, merge)
+
+    def test_open_as_draft_false_merges_without_marking_ready(self):
+        code, out = self.run_state("merge", "003-report", self.head)
+        self.assertEqual(code, 0, out)
+        self.assertNotIn(["pr", "ready"], [call[:2] for call in self.calls])
+
+    def test_open_as_draft_merge_refused_when_ready_fails(self):
+        self.prs = []
+        code, out = self.run_state("merge", "003-report", self.head)
+        self.assertEqual(code, 1, out)
+        self.assertNotIn(["pr", "merge"], [call[:2] for call in self.calls])
+
+
+
+class TestMergeAlreadyOnMain(ReadyCase):
+    """: merge on a spec already on the main branch has nothing to merge, whatever the commit."""
+
+    def test_merged_spec_with_a_bad_commit_merges_nothing(self):
+        """fix3: "on the main branch" is about the commit, so a bad commit is a failure, still merging nothing."""
+        old = self.root / "specs" / "001-old"
+        _git(self.root, "checkout", "-q", "main")
+        old.mkdir(parents=True)
+        (old / "spec.md").write_text("# 001\n", encoding="utf-8")
+        _git(self.root, "add", "-A")
+        _git(self.root, "commit", "-q", "-m", "001 merged long ago")
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = state_main(["merge", "001-old", "bad-ref", "--project", str(self.root)])
+        self.assertEqual(code, 1, out.getvalue() + err.getvalue())
+        self.assertNotIn("已在主幹", out.getvalue())
+        self.assertFalse(any(call.args[1:3] == ("pr", "merge") for call in self.gh_calls.call_args_list))
+
+
+class TestSpecWrittenOnMainFirst(ReadyCase):
+    """fix3: spec_writer commits spec.md on the main branch before the feature branch starts, so spec.md on main
+ does not mean merged: only the commit being merged decides (are not skipped)."""
+
+    def setUp(self):
+        super().setUp()
+        _git(self.root, "checkout", "-q", "main")
+        self.early = self.root / "specs" / "006-early"
+        self.early.mkdir(parents=True)
+        (self.early / "spec.md").write_text("# 006\n", encoding="utf-8")
+        _git(self.root, "add", "-A")
+        _git(self.root, "commit", "-q", "-m", "006-early written on main")
+        _git(self.root, "checkout", "-q", "-b", "feat/006")
+        (self.early / "overview.md").write_text("改前：A。改後：B。\n", encoding="utf-8")
+        (self.early / "report.html").write_text("<html></html>\n", encoding="utf-8")
+        (self.early / "proof.md").write_text("## FR-002 畫面\n- 待人工驗收：要真機\n", encoding="utf-8")
+        _git(self.root, "add", "-A")
+        _git(self.root, "commit", "-q", "-m", "006 work on its branch")
+        self.head = _git(self.root, "rev-parse", "HEAD")
+        self.prs[0]["headRefOid"] = self.head
+        data = json.loads((self.root / ".yunstack" / "state.json").read_text(encoding="utf-8"))
+        data["specs"].append({"id": "006-early", "status": "active", "depends_on": []})
+        (self.root / ".yunstack" / "state.json").write_text(json.dumps(data), encoding="utf-8")
+
+    def test_branch_commit_not_on_main_waits_for_the_users_ok(self):
+        code, out = self.ready(spec="006-early")
+        self.assertEqual(code, 1, out)
+        self.assertNotIn("已在主幹", out)
+        self.assertIn("待人工驗收", out)
+
+    def test_branch_commit_not_on_main_needs_the_pr(self):
+        (self.early / "proof.md").unlink()
+        _git(self.root, "commit", "-q", "-am", "nothing left to the user")
+        self.head = _git(self.root, "rev-parse", "HEAD")
+        self.prs = []
+        code, out = self.ready(spec="006-early")
+        self.assertEqual(code, 1, out)
+        self.assertNotIn("已在主幹", out)
+        self.assertIn("不准合併", out)
+
+    def test_merge_goes_on_to_the_pr(self):
+        data = json.loads((self.root / ".yunstack" / "state.json").read_text(encoding="utf-8"))
+        data["specs"][-1]["approved_commit"] = self.head
+        (self.root / ".yunstack" / "state.json").write_text(json.dumps(data), encoding="utf-8")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = state_main(["merge", "006-early", self.head, "--project", str(self.root)])
+        self.assertEqual(code, 0, out.getvalue())
+        self.assertTrue(any(call.args[1:3] == ("pr", "merge") for call in self.gh_calls.call_args_list))
+
+    def test_commit_already_on_main_has_nothing_to_merge(self):
+        _git(self.root, "checkout", "-q", "main")
+        _git(self.root, "merge", "-q", "--no-ff", "-m", "merge 006", "feat/006")
+        code, out = self.ready(spec="006-early", commit=self.head)
+        self.assertEqual(code, 0, out)
+        self.assertIn("已在主幹", out)
+
+
+class TestWorktreeState(unittest.TestCase):
+    """tools run in a linked git worktree read and write the main repo's .yunstack/state.json,
+ never creating or touching state.json inside the worktree, while ready/open-pr/merge still read the worktree."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        tmp = Path(self._tmp.name)
+        self.main = make_repo(tmp / "main", files={
+            ".yunstack/workflow.yaml": "preset: personal-app\ngit:\n  remote_mode: local-only\nreview:\n  completion_report: false\n",
+            "app.py": "v = 1\n",
+        })
+        self.state_file = self.main / ".yunstack" / "state.json"
+        self.state_file.write_text(json.dumps(state(
+            mode={"name": "default", "wake_at": None},
+            specs=[{"id": "005-wt", "status": "active", "depends_on": []}],
+            assumptions=[],
+            sessions=[{"spec": "005-wt", "role": "implementer", "address": "impl-005", "branch": "feat/005-wt"}],
+            questions=[],
+        ), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        self.wt = tmp / "wt-005"
+        _git(self.main, "worktree", "add", "-q", "-b", "feat/005-wt", str(self.wt))
+        spec = self.wt / "specs" / "005-wt"
+        spec.mkdir(parents=True)
+        (spec / "spec.md").write_text("# 005 wt\n", encoding="utf-8")
+        (spec / "proof.md").write_text("## FR-001\n- 待人工驗收：示範\n", encoding="utf-8")
+        _git(self.wt, "add", "-A")
+        _git(self.wt, "commit", "-q", "-m", "work on worktree")
+        self.wt_head = _git(self.wt, "rev-parse", "HEAD")
+
+    def run_wt(self, *args):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = state_main([*args, "--project", str(self.wt)])
+        return code, out.getvalue()
+
+    def test_state_ctl_commands_use_main_state_and_worktree_spec(self):
+        wt_state = self.wt / ".yunstack" / "state.json"
+        self.assertFalse(wt_state.exists())
+        self.assertEqual(self.run_wt("validate")[0], 0)
+        self.assertEqual(self.run_wt("dispatchable")[0], 0)
+        handoff_out = self.wt / "HANDOFF.md"
+        self.assertEqual(self.run_wt("handoff", "--out", str(handoff_out))[0], 0)
+        self.assertIn("005-wt", handoff_out.read_text(encoding="utf-8"))
+
+        code, out = self.run_wt("mode", "sleep", "--done-when", "done", "--allowed", "local", "--stuck-minutes", "30")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(json.loads(self.state_file.read_text(encoding="utf-8"))["mode"]["name"], "sleep")
+        self.assertFalse(wt_state.exists())
+
+        from hooks.safety_guard import load_mode
+        mode_name, notes = load_mode(self.wt)
+        self.assertEqual((mode_name, notes), ("sleep", []))
+
+        self.assertEqual(self.run_wt("mode", "default")[0], 0)
+        code, out = self.run_wt("ready", "005-wt", self.wt_head)
+        self.assertEqual(code, 1, out)  # proof.md in worktree has 待人工驗收
+        self.assertIn("待人工驗收", out)
+
+        code, out = self.run_wt("approve", "005-wt", self.wt_head)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(json.loads(self.state_file.read_text(encoding="utf-8"))["specs"][0]["approved_commit"], self.wt_head)
+        self.assertFalse(wt_state.exists())
+
+        self.assertEqual(self.run_wt("approval", "005-wt", self.wt_head)[0], 0)
+        code, out = self.run_wt("ready", "005-wt", self.wt_head)
+        self.assertEqual(code, 0, out)
+        code, out = self.run_wt("merge", "005-wt", self.wt_head)
+        self.assertEqual(code, 0, out)
+        self.assertFalse(wt_state.exists())
+
+    def test_cost_reads_baseline_from_main_repo_when_run_in_worktree(self):
+        from tools.cost import main as cost_main, make_baseline
+        import datetime as dt
+        data = json.loads(self.state_file.read_text(encoding="utf-8"))
+        since = dt.datetime(2026, 12, 1, 10, 0, tzinfo=dt.timezone(dt.timedelta(hours=8)))
+        data["milestone"]["usage_baseline"] = make_baseline(since)
+        self.state_file.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        from tests.test_cost import assistant, usage, write_jsonl
+        from tools.transcripts import project_key
+        cfg_dir = Path(self._tmp.name) / "claude-cfg"
+        write_jsonl(cfg_dir / "projects" / project_key(self.wt) / "aaa.jsonl", [
+            assistant("u1", "m1", "claude-opus-5-5", usage(10, 0, 0, 5)),
+        ], mtime=1000)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = cost_main(["report", "--project", str(self.wt), "--config-dir", str(cfg_dir),
+                              "--agy-dir", str(Path(self._tmp.name) / "no-agy")])
+        self.assertEqual(code, 0, out.getvalue())
+        self.assertIn("合計 15 tokens", out.getvalue())
+
+
+class TestRetroAutoRun(ReadyCase):
+    """state_ctl ready/merge prints auto-dispatch retro_writer reminder iff retro.auto_run is true."""
+
+    def test_retro_auto_run_true_prints_reminder_false_stays_quiet(self):
+        self.write_workflow(
+            "preset: personal-app\ngit:\n  remote_mode: local-only\n"
+            "review:\n  completion_report: false\nretro:\n  auto_run: false\n"
+        )
+        code, out = self.ready()
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("retro_writer", out)
+
+        self.write_workflow(
+            "preset: personal-app\ngit:\n  remote_mode: local-only\n"
+            "review:\n  completion_report: false\nretro:\n  auto_run: true\n"
+        )
+        code, out = self.ready()
+        self.assertEqual(code, 0, out)
+        self.assertIn("retro_writer", out)
+        self.assertIn("retro.auto_run", out)
+
+        out_buf = io.StringIO()
+        with contextlib.redirect_stdout(out_buf):
+            code = state_main(["merge", "003-report", self.head, "--project", str(self.root)])
+        self.assertEqual(code, 0, out_buf.getvalue())
+        self.assertIn("retro_writer", out_buf.getvalue())
+
+
+class TestPostMergeMarkerStateCtl(ReadyCase):
+    """「合併後驗證」 does not require user approval (state_ctl approve) and prints a
+ post-merge checklist for the main session."""
+
+    def test_post_merge_marker_allows_merge_without_approve_and_prints_checklist(self):
+        self.write_workflow(
+            "preset: personal-app\ngit:\n  remote_mode: local-only\nreview:\n  completion_report: false\n"
+        )
+        (self.spec / "proof.md").write_text(
+            "## FR-004 主幹架構圖\n- 合併後驗證：合併後在主幹補齊 roles.yaml 再執行 --roles\n",
+            encoding="utf-8",
+        )
+        _git(self.root, "add", "-A")
+        _git(self.root, "commit", "-q", "-m", "post-merge marker proof")
+        self.head = _git(self.root, "rev-parse", "HEAD")
+
+        code, out = self.ready()
+        self.assertEqual(code, 0, out)
+        self.assertIn("不用等使用者測", out)
+        self.assertIn("合併後驗證", out)
+        self.assertIn("FR-004", out)
+
+        out_buf = io.StringIO()
+        with contextlib.redirect_stdout(out_buf):
+            code = state_main(["merge", "003-report", self.head, "--project", str(self.root)])
+        self.assertEqual(code, 0, out_buf.getvalue())
+        self.assertIn("FR-004", out_buf.getvalue())
+
+        # Adding 待人工驗收 still requires approve
+        (self.spec / "proof.md").write_text(
+            "## FR-004 主幹架構圖\n- 合併後驗證：合併後在主幹驗\n\n## FR-005 真機\n- 待人工驗收：要使用者實測\n",
+            encoding="utf-8",
+        )
+        _git(self.root, "commit", "-q", "-am", "also human test")
+        self.head = _git(self.root, "rev-parse", "HEAD")
+        code, out = self.ready()
+        self.assertEqual(code, 1, out)
+        self.assertIn("待人工驗收", out)
+
+
+class TestDefaultModeAssumptionReminder(unittest.TestCase):
+    """In default mode, unconfirmed assumptions print a clear reminder to use questions instead."""
+
+    def _run(self, root, *args):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = state_main([*args, "--project", str(root)])
+        return code, out.getvalue()
+
+    def test_warns_on_unconfirmed_assumptions_in_default_mode_and_stays_quiet_in_sleep_or_confirmed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".yunstack").mkdir()
+            data = state(
+                mode={"name": "default", "wake_at": None},
+                assumptions=[{"id": "A1", "text": "引擎選項", "made_in": "001-login", "confirmed": False}],
+            )
+            (root / ".yunstack" / "state.json").write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+            for cmd in (("validate",), ("dispatchable",), ("handoff", "--out", str(root / "H.md"))):
+                with self.subTest(cmd=cmd):
+                    code, out = self._run(root, *cmd)
+                    self.assertEqual(code, 0, out)
+                    self.assertIn("[WARN]", out)
+                    self.assertIn("questions", out)
+                    self.assertIn("A1", out)
+
+            # Confirmed assumptions do not warn
+            data["assumptions"][0]["confirmed"] = True
+            (root / ".yunstack" / "state.json").write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            code, out = self._run(root, "validate")
+            self.assertEqual(code, 0, out)
+            self.assertNotIn("questions", out)
+
+            # Sleep mode unconfirmed assumptions do not warn
+            data["mode"] = {
+                "name": "sleep", "wake_at": None,
+                "contract": {"done_when": "done", "allowed": "local", "stuck_minutes": 30},
+            }
+            data["assumptions"][0]["confirmed"] = False
+            data["questions"] = []
+            (root / ".yunstack" / "state.json").write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            code, out = self._run(root, "validate")
+            self.assertEqual(code, 0, out)
+            self.assertNotIn("questions", out)
+
+
+if __name__ == "__main__":
+    unittest.main()

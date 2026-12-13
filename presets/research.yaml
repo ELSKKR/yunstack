@@ -1,0 +1,134 @@
+# yunstack preset: research (量化／機器學習／資料科學實驗專案)
+preset: research
+maturity: stable
+
+workspace:
+  decisions_doc: docs/需求決定.md  # 需求決定文件的路徑：start-project 寫、amend 改
+
+git:
+  remote_mode: pr-workflow
+  open_as_draft: false  # ship 開 PR 時開成草稿（gh pr create --draft）
+  main_branch: main  # 主幹分支名：safety_guard、CI、check_spec 都讀它
+  workflow_docs:     # 功能分支不准帶的工作流文件；結尾 / 表示整個資料夾
+    - AGENTS.md
+    - CLAUDE.md
+    - REVIEW.md
+    - HANDOFF.md
+    - .yunstack/
+    - .claude/
+
+runtime:
+  platform: herdr
+  auto_handoff: true
+  auto_trust_worktree: true  # 派工時把工作資料夾自動加進引擎的信任清單（例 agy）；false 就讓人自己按同意
+  autocompact_tokens: 400000  # 做事的 Claude session 到這個 token 數自動壓縮，不換手
+
+engines:
+  primary: claude
+  workers:
+    - claude
+    - antigravity
+
+environment:
+  pinned_runtime: none
+
+review:
+  human_merge_gate: ui-and-risk
+  acceptance: code         # 唯一總開關：code 審 diff、result 不看程式碼照規格實跑（blackbox-test）、both 兩種都跑；改動含可讀程式碼或設定檔時 result 自動補審 diff
+  blackbox:               # 結果驗收（blackbox-test）的讀檔範圍，hooks/blackbox_guard.py 讀
+    hidden_files:         # 規格資料夾裡不准讀的檔名（implementer 自己的證據）
+      - proof.md
+    read_allow:           # 規格資料夾外可讀的檔，相對專案根目錄的 glob（* 不跨資料夾）
+      - README*
+      - .yunstack/workflow.yaml
+  depth: by-risk           # lite | standard | deep | by-risk（敏感檔或高風險走 deep，其他走 lite）
+  max_rounds: 3            # 第 3 輪還不過就停下、請主 session 重想做法
+  static_analysis: []      # 規則掃描工具，每個名稱要有 analyzers/<名稱>.yaml
+  levels:                  # 各等級派哪些審查崗位、各幾個；可改數量、設 0、加新等級
+    lite:
+      reviewer_bugs: 1
+      reviewer_spec: 1
+    standard:
+      reviewer_standards: 1
+      reviewer_spec: 1
+      reviewer_bugs: 1
+      reviewer_security: 1
+      reviewer_verifier: 1
+    deep:
+      reviewer_standards: 2
+      reviewer_bugs: 2
+      reviewer_verifier: 1
+      reviewer_security: 1
+      reviewer_spec: 1
+  sensitive_paths:         # 敏感檔：CI 設定檔、安裝程式；一律列進「等你測」（glob 用 fnmatch，* 會跨資料夾）
+    - ".github/workflows/**"
+    - "bootstrap.*"
+    - "install*"
+  deep_over_lines: null    # by-risk：改動超過幾行升 deep，不算自動產生的檔；null＝關閉，等實驗定值
+  completion_report: true  # 完成報告（總覽 overview.md、report.html、OK 時記下的 commit）：true 時 ship 合併前由 state_ctl.py ready 檢查三樣；false 三樣都不做
+
+testing:
+  quickstart_required: false
+  sandbox_level: L1
+  spec_check_in_ci: true
+
+modules:  # 零件開關，與 modules/<零件名>.md 一對一
+  decision-rules: true
+  proof: true
+  test-integrity: true
+  tdd: true
+  advisor: true
+  experiment-rules: true
+  git-pr: true
+  ci-gate: true
+  rule-maintenance: true
+
+cicd:
+  tier: fast
+  trigger: pr-and-main
+  quality_gate:
+    provider: none
+    fail_on_missing_token: true
+    allow_small_fix_without_spec: true
+  coverage_min_pct: 0
+
+retro:
+  auto_run: false
+  max_human_items: 5
+
+experiment:
+  stop_factor: 2  # 實驗實際用量超過估計幾倍就停（run-experiment）；cost.py 也用它標出估算差距
+
+context_hygiene:
+  l0_max_lines: 60
+  l0_hard_limit: 80
+  stale_days: 30
+  promote_min_repeats: 2
+
+safety_hooks:
+  # 每條規則 block 擋／ask 跳確認框問人／off 關；寫成 {default: …, sleep: …, limit: …} 就分模式，
+  # 沒寫 limit 跟 default 一樣，sleep 的 ask 當 block（沒人能按確認框）
+  rules:
+    push_main: {default: ask, sleep: block}
+    push_blocked_branch: block
+    push_blocked_remote: block
+    push_other: {default: off, sleep: block}
+    force_push_protected: block
+    delete_branch: {default: off, sleep: block}
+    destructive_rm: block
+    protected_paths: block
+    publish: {default: ask, sleep: block}
+    outbound_write: {default: off, sleep: block}
+  custom: []  # 專案自訂，每條：match（指令裡有這段字）、reason（白話理由）、action（同上）
+  blocked_remotes: []
+  blocked_branches: []
+  protected_paths:
+    - ".env"
+    - "docs/假設樹.md"
+    - "data/holdout"
+
+verification:
+  stop_hook: true
+  checks: []  # 各專案測試指令不同，由 setup Skill 填入
+  check_timeout_seconds: 300  # 每條 check 最多跑幾秒，超過就停掉算失敗；Stop hook 的 timeout 要 ≥ 這個 × checks 條數
+  max_failures: 3

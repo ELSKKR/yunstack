@@ -1,0 +1,59 @@
+# yunstack 崗位模型範本：雙引擎（主 session 用 Claude，其餘崗位用 Antigravity）
+# 每個崗位可寫一個設定或清單；印出架構圖：python tools/workflow_config.py --roles
+roles:
+  coordinator:
+    engine: claude
+    model: opus
+    effort: high
+  spec_writer:
+    engine: antigravity
+    model: neon
+    effort: high
+  implementer:
+    engine: antigravity
+    model: neon
+    effort: high
+  reviewer_standards:
+    engine: antigravity
+    model: hydrogen
+    effort: high
+  reviewer_spec:
+    engine: antigravity
+    model: hydrogen
+    effort: high
+  reviewer_bugs:
+    engine: antigravity
+    model: neon
+    effort: high
+  reviewer_security:
+    engine: antigravity
+    model: neon
+    effort: high
+  reviewer_verifier:
+    engine: antigravity
+    model: hydrogen
+    effort: high
+  advisor:
+    engine: antigravity
+    model: carbon
+    effort: high
+  experimenter:
+    engine: antigravity
+    model: neon
+    effort: high
+  notifier_summary:
+    engine: antigravity
+    model: neon
+    effort: high
+  retro_scanner:
+    engine: antigravity
+    model: neon
+    effort: high
+  retro_writer:
+    engine: antigravity
+    model: neon
+    effort: high
+  blackbox_tester:
+    engine: antigravity
+    model: neon
+    effort: high

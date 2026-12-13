@@ -1,0 +1,719 @@
+"""The 7 platform actions the core uses (spawn, wait_any, read, send, broadcast, archive, rotate).
+
+Platforms (`runtime.platform` in workflow.yaml):
+- herdr: builds `hc` commands and runs them (or prints them with --dry-run).
+- subagent: only the AI in the conversation can call the Agent tool, so every action prints
+ what the main session should do instead.
+- none: no helpers at all; the main session does the work itself. Every helper action fails
+ saying so; rotate asks the user for a new conversation, exec runs locally.
+- Optional: with .yunstack/accounts.local.yaml, herdr spawn of a claude engine first lets
+ extras/multi-account pick the account (or stop, 停派); without it nothing changes.
+
+Each action is first turned into a plan: a list of ("run", argv) and ("note", text) steps.
+`execute` runs or prints the plan; tests inspect plans and inject a fake runner, never `hc`.
+
+Usage:
+ python tools/platform_ctl.py [--project DIR] [--platform herdr|subagent|none] [--dry-run] <action>...
+ spawn --role <崗位> --task <任務單> --worktree <資料夾> [--needs hooks|context_usage|display] [--on <機器>] [--name <名稱>] [--index N]
+ wait_any --bg [--timeout <秒>] # herdr 一律背景執行
+ read <位址> [--lines N]
+ send <位址> <文字>
+ broadcast <文字> # 送給 state.json 裡全部進行中子 session
+ archive <位址> # 停機保留，不刪
+ rotate [--handoff HANDOFF.md] # 起新主 session
+ takeover <位址> # 新主回「已接管」了沒；結束碼 0 才可退出舊主
+ exec [--timeout 秒] [--on 機器] -- <指令...> # herdr 輔助：超過 600 秒改用 hc run --bg
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import importlib.util
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any, Callable, TextIO
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from tools.git_cmd import main_repo as _main_repo, run_git, state_path
+from tools.state_ctl import validate_state
+from tools.workflow_config import (
+    ALLOWED_RUNTIME_PLATFORMS,
+    ENGINES_DIR,
+    ROLE_NAMES,
+    load_valid_config,
+    parse_yaml_text,
+    role_choices,
+    role_setting,
+    validate_roles,
+)
+
+HC_EXEC_MAX_SECONDS = 600  # hc exec ends anything longer (measured 2026-12-09)
+CAPABILITIES = ("hooks", "context_usage", "display")
+ENGINE_KEYS = ("name", "command", "model_flag", "effort_flag", "prompt_flag", "hooks", "context_usage")
+OPTIONAL_ENGINE_KEYS = ("trust_file", "autocompact_flag", "models", "model_name")  # trust_file: worktree trust list
+TRUST_LIST_KEY = "trustedWorkspaces"  # agy's key in its settings.json (exact paths, no parent match)
+UNVERIFIED = "未驗證"
+TAKEOVER_WORD = "已接管"
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+NO_PLATFORM = "none"  # runtime.platform: none
+NO_PLATFORM_OK = ("rotate", "takeover", "exec")  # actions that need no helper
+GIT_BASH_DRIVE_RE = re.compile(r"[A-Za-z]:/")  # what Git Bash turns `/c` into
+ACCOUNTS_CONFIG = Path(".yunstack") / "accounts.local.yaml"
+MULTI_ACCOUNT = Path(__file__).resolve().parent.parent / "extras" / "multi-account" / "multi_account.py"
+
+
+def _is_word_char(char: str) -> bool:
+    return (char.isascii() and char.isalnum()) or "\u4e00" <= char <= "\u9fff"
+
+
+def _strip_edge_symbols(text: str) -> str:
+    """Drop engine UI symbols around a reply line (e.g. `● 已接管`); a loop, not a regex, to avoid backtracking."""
+    start = 0
+    end = len(text)
+    while start < end and not _is_word_char(text[start]):
+        start += 1
+    while end > start and not _is_word_char(text[end - 1]):
+        end -= 1
+    return text[start:end]
+
+Step = tuple[str, Any]
+Runner = Callable[[list[str], dict[str, str]], tuple[int, str, str]]
+
+
+class PlatformError(Exception):
+    pass
+
+
+def validate_engine(data: Any, name: str) -> list[str]:
+    if not isinstance(data, dict):
+        return [f"engines/{name}.yaml 必須是設定段"]
+    errors = [f"{key} 缺少" for key in ENGINE_KEYS if key not in data]
+    known = ENGINE_KEYS + OPTIONAL_ENGINE_KEYS
+    errors += [f"{key} 不是已知欄位（允許：{', '.join(known)}）" for key in data if key not in known]
+    if "trust_file" in data and not (isinstance(data["trust_file"], str) and data["trust_file"]):
+        errors.append(f"trust_file 必須是非空字串，收到：{data['trust_file']!r}")
+    models = data.get("models", {})
+    if not (isinstance(models, dict) and all(
+            isinstance(v, list) and v and all(isinstance(e, str) and e for e in v) for v in models.values())):
+        errors.append(f"models 必須是「模型短名: 強度清單」，收到：{models!r}")
+    if "model_name" in data and not (isinstance(data["model_name"], str) and "{model}" in data["model_name"]):
+        errors.append(f"model_name 必須是含 {{model}} 的字串，收到：{data['model_name']!r}")
+    if data.get("name") != name:
+        errors.append(f"name 必須和檔名一樣（{name}），收到：{data.get('name')!r}")
+    command = data.get("command")
+    if not isinstance(command, list) or not command or not all(isinstance(c, str) and c for c in command):
+        errors.append(f"command 必須是非空的字串清單，收到：{command!r}")
+    for key in ("model_flag", "effort_flag"):
+        if key in data and not (isinstance(data[key], str) and data[key]):
+            errors.append(f"{key} 必須是非空字串，收到：{data[key]!r}")
+    if data.get("prompt_flag") is not None and not isinstance(data.get("prompt_flag"), str):
+        errors.append(f"prompt_flag 必須是字串或 null，收到：{data.get('prompt_flag')!r}")
+    for key in ("hooks", "context_usage"):
+        if key in data and data[key] not in (True, False, UNVERIFIED):
+            errors.append(f"{key} 必須是 true、false 或「{UNVERIFIED}」，收到：{data[key]!r}")
+    return errors
+
+
+def load_engine(name: str, engines_dir: Path = ENGINES_DIR) -> dict[str, Any]:
+    path = engines_dir / f"{name}.yaml"
+    if not path.is_file():
+        raise PlatformError(f"找不到引擎設定 engines/{name}.yaml")
+    data = parse_yaml_text(path.read_text(encoding="utf-8"))
+    errors = validate_engine(data, name)
+    if errors:
+        raise PlatformError(f"engines/{name}.yaml 有誤：" + "；".join(errors))
+    return data
+
+
+def engine_argv(engine: dict[str, Any], model: str, effort: str, prompt: str,
+                autocompact_tokens: int | None = None) -> list[str]:
+    if engine.get("model_name") and model in engine.get("models", {}):  # agy: the effort lives in the model name
+        argv = [*engine["command"], engine["model_flag"], engine["model_name"].format(model=model, effort=effort)]
+    else:
+        argv = [*engine["command"], engine["model_flag"], model, engine["effort_flag"], effort]
+    if autocompact_tokens and engine.get("autocompact_flag"):  # the worker compacts itself instead of handing off
+        argv += [engine["autocompact_flag"], str(autocompact_tokens)]
+    if engine["prompt_flag"]:
+        argv.append(engine["prompt_flag"])
+    return argv + [prompt]
+
+
+def hook_warning(engine: dict[str, Any], role_name: str) -> str | None:
+    """warn when spawning/rotating an engine without full pre-hook protection; never blocks."""
+    if engine.get("hooks") is True:
+        return None
+    if role_name == "blackbox_tester":
+        return (
+            f"[WARN] {role_name} 使用的引擎 {engine['name']} 缺少事前 hook 防護（讀檔前無法攔截讀取程式碼）；"
+            "補救檢查：隔離工作區會移除 review.blackbox.hidden_files，交件後由主 session 確認驗收結果。"
+        )
+    return (
+        f"[WARN] {role_name} 使用的引擎 {engine['name']} 缺少事前 hook 防護"
+        "（危險指令與受保護路徑無法在執行前攔截、每回合結束不自動擋紅燈）；"
+        "補救檢查：交件與合併時由 check_spec --stage post（補查受保護路徑與完整測試全綠）、"
+        "run_checks.py 與 state_ctl ready 把關。"
+    )
+
+
+def _task_prompt(task: str, platform: str) -> str:
+    prompt = f"請讀 {task} 這份任務單並照做。做完把回報印在畫面最後。"
+    if platform == "herdr":  # built-in messaging cannot reach a main session on another account
+        prompt += "主 session 會用 hc 讀你的畫面；不要用 Claude 內建傳訊或其他方式找主 session。"
+    return prompt
+
+
+def _terminal_name(role_name: str, task: str) -> str:
+    """hc names: 1-32 of a-z 0-9 - _. Role plus the task's folder (the spec), e.g. implementer-001-login."""
+    folder = Path(task).parent.name
+    raw = f"{role_name}-{folder}" if folder else role_name
+    return re.sub(r"-+", "-", re.sub(r"[^a-z0-9_-]", "-", raw.lower())).strip("-")[:32]
+
+
+def _check_needs(engine: dict[str, Any], needs: list[str]) -> None:
+    for need in needs:
+        if need not in CAPABILITIES:
+            raise PlatformError(f"不認得的能力 {need}（認得：{', '.join(CAPABILITIES)}）")
+        if need != "display" and engine[need] is not True:
+            state = UNVERIFIED if engine[need] == UNVERIFIED else "沒有"
+            raise PlatformError(
+                f"引擎 {engine['name']} 的 {need} {state}：這份工作要它，改 .yunstack/roles.yaml 換成有的引擎"
+            )
+
+
+def _herdr_run(name: str | None, cwd: str | None, on: str | None, argv: list[str], labels: tuple[str, ...] = ()) -> list[str]:
+    #--outlive-parent on every child: otherwise it ends when its parent ends.
+    cmd = ["hc", "run", "--bg", "--outlive-parent"]
+    if name:
+        cmd += ["--name", name]
+    if cwd:
+        cmd += ["--cwd", cwd]
+    for label in labels:
+        cmd += ["--label", label]
+    if on:
+        cmd += ["--on", on]
+    return cmd + ["--", *argv]
+
+
+def check_task_file(task: str, worktree: str) -> None:
+    """the spawned session reads `task` from its working folder; a missing or empty file starts
+ nothing. A relative path is read from the worktree, where the session runs."""
+    path = Path(task) if Path(task).is_absolute() else Path(worktree) / task
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        raise PlatformError(f"任務單 {task} 不存在（從工作資料夾 {worktree} 找）：不開 session；先用工具寫好任務單") from None
+    except (OSError, UnicodeDecodeError) as exc:
+        raise PlatformError(f"任務單 {task} 讀不了（{exc}）：不開 session") from None
+    if not text.strip():
+        raise PlatformError(f"任務單 {task} 是空的：不開 session；先用工具寫好任務單")
+
+
+def plan_spawn(platform: str, role_name: str, role: dict[str, Any], engine: dict[str, Any], task: str,
+               worktree: str, needs: list[str] = (), name: str | None = None, on: str | None = None,
+               account: dict[str, Any] | None = None, autocompact_tokens: int | None = None,
+               auto_trust: bool = True, main_repo: str | None = None) -> list[Step]:
+    """main_repo: the main repository when `worktree` is a linked git worktree (main_repo()); an engine with a
+ trust_file trusts it too, so it reads the main repo's .git (the diff) without asking."""
+    needs = list(needs)
+    _check_needs(engine, needs)
+    prompt = _task_prompt(task, platform)
+    if platform == "subagent":
+        if engine["name"] != "claude":
+            raise PlatformError(
+                f"subagent 平台只能派 claude 引擎；{role_name} 設的是 {engine['name']}：改 roles.yaml 或改用 herdr"
+            )
+        return [("note", f"用 Agent 工具派 {role_name}：model={role['model']}、effort={role['effort']}、"
+                         f"run_in_background=true；prompt 寫「先到 {worktree} 工作。{prompt}」")]
+    argv = engine_argv(engine, role["model"], role["effort"], prompt, autocompact_tokens)
+    labels = (f"role={role_name}",)
+    steps: list[Step] = []
+    if account:  # picked by extras/multi-account (see _pick_account): its launcher runs the engine
+        argv = [*account["prefix"], *argv]
+        labels += (f"account={account['id']}",)
+        steps.append(("note", account["note"]))
+    if engine.get("trust_file"):
+        if not auto_trust:
+            steps.append(("note", f"runtime.auto_trust_worktree 是 false：{engine['name']} 會問要不要信任 {worktree}，"
+                                  "請到那個分頁手動按同意"))
+        elif on:
+            steps.append(("note", f"{engine['name']} 會在 {on} 上問要不要信任 {worktree}：請到那個分頁手動按同意"))
+        else:
+            steps.append(("trust", (engine["trust_file"], str(Path(worktree).resolve()))))
+            if main_repo:
+                steps.append(("trust", (engine["trust_file"], str(Path(main_repo).resolve()))))
+    steps.append(("run", _herdr_run(name or _terminal_name(role_name, task), worktree, on, argv, labels)))
+    if warn := hook_warning(engine, role_name):
+        steps.append(("note", warn))
+    if main_repo and engine["name"] == "antigravity":
+        steps.append((
+            "note",
+            "linked worktree 沙盒中 antigravity 可能無法執行 git commit："
+            "維持 linked worktree 模式，交件後由主 session 在主機該 worktree 檢視變更並代為 commit，再銜接審查與 ship。",
+        ))
+    if "display" in needs and not on:
+        steps.append(("note", "這份工作要畫面：目前機器若是無頭機器，改加 --on <有畫面的機器> 重派"))
+    return steps
+
+
+def plan_wait_any(platform: str, background: bool, timeout: int | None = None) -> list[Step]:
+    if platform == "subagent":
+        return [("note", "子代理在背景跑完會自動通知主 session，不用等也不用輪詢；被叫醒時照 state.json 的 sessions 巡檢全部")]
+    if not background:
+        raise PlatformError(
+            "hc wait 要背景執行才叫得醒主 session：在 Claude Code 用 run_in_background 跑 "
+            "`python tools/platform_ctl.py wait_any --bg`"
+        )
+    argv = ["hc", "wait", "--children", "any"]
+    if timeout:
+        argv += ["--timeout", str(timeout)]
+    return [("run", argv)]
+
+
+BLOCKED_AUTH_RE = re.compile(r"blocked\s*\(\s*auth\s*\)", re.I)
+WAIT_ADDR_RE = re.compile(r"^\s*([a-zA-Z0-9][a-zA-Z0-9_-]{0,31})(?:\s*[:：]|\s+)")
+REAL_AUTH_PROMPT_RE = re.compile(
+    r"please\s+(?:log\s*in|sign\s*in|authenticate|authorize)"
+    r"|authentication\s+required|login\s+required|not\s+logged\s+in|re-?authenticate"
+    r"|session\s+expired|token\s+expired|invalid\s+api\s+key|\bunauthorized\b|\berror\s*401\b|\b401\s*:"
+    r"|enter\s+(?:your\s+)?(?:api\s*key|token|code|password)|device\s+code|paste\s+(?:the\s+)?code"
+    r"|run\s+[`'\"]?[a-z0-9_-]+\s+login\b"
+    r"|do\s+you\s+trust|trust\s+this\s+(?:folder|workspace|directory)|allow\s+(?:once|always)"
+    r"|\[\s*y\s*/\s*n\s*\]|\(\s*y\s*/\s*n\s*\)",
+    re.I,
+)
+ACTIVE_WORK_RE = re.compile(
+    r"[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]"
+    r"|(?:esc|ctrl\+c)\s+to\s+(?:interrupt|cancel)"
+    r"|\b(?:thinking|working|running\s+tests|executing)\b",
+    re.I,
+)
+
+
+def _tail_lines(screen: str, count: int = 15) -> list[str]:
+    cleaned = [ANSI_RE.sub("", line).strip() for line in screen.splitlines()]
+    return [line for line in cleaned if line][-count:]
+
+
+def is_real_auth_block(screen: str) -> bool:
+    """True when the terminal tail contains an interactive auth/login/trust/401 prompt (must never be swallowed)."""
+    return any(REAL_AUTH_PROMPT_RE.search(line) for line in _tail_lines(screen))
+
+
+def is_actively_working(screen: str) -> bool:
+    """True when the terminal tail shows positive signs of active work (spinner, running status, interrupt hint)."""
+    return any(ACTIVE_WORK_RE.search(line) for line in _tail_lines(screen))
+
+
+def _blocked_auth_addresses(text: str) -> list[str]:
+    """Return addresses only when every non-empty status line is a `blocked (auth)` line with a terminal address."""
+    found: list[str] = []
+    for line in text.splitlines():
+        clean = ANSI_RE.sub("", line).strip()
+        if not clean:
+            continue
+        if not BLOCKED_AUTH_RE.search(clean):
+            return []
+        match = WAIT_ADDR_RE.match(clean)
+        if not match:
+            return []
+        if match.group(1) not in found:
+            found.append(match.group(1))
+    return found
+
+
+def wait_herdr(argv: list[str], runner: Runner | None = None, out: TextIO | None = None,
+               max_false_auth: int = 20) -> int:
+    """Run `hc wait` and filter false-positive `blocked (auth)` wakes on actively working children.
+
+    Fail-safe: any real auth prompt, unreadable screen, or ambiguous static screen returns immediately."""
+    out = out or sys.stdout
+    run = runner or _default_runner
+    env = {**os.environ, "MSYS_NO_PATHCONV": "1"}
+    for attempt in range(max_false_auth + 1):
+        code, stdout, stderr = run(argv, env)
+        combined = "\n".join(part for part in (stdout, stderr) if part)
+        if code == 0 and BLOCKED_AUTH_RE.search(combined) and attempt < max_false_auth:
+            addrs = _blocked_auth_addresses(combined)
+            if addrs:
+                all_false = True
+                for addr in addrs:
+                    r_code, screen, _ = run(["hc", "read", addr, "--lines", "40"], env)
+                    if r_code != 0 or is_real_auth_block(screen) or not is_actively_working(screen):
+                        all_false = False
+                        break
+                if all_false:
+                    print(f"[INFO] 過濾 herdr 誤報 blocked (auth)（{'、'.join(addrs)} 仍在執行），繼續等待", file=out)
+                    continue
+        if stdout:
+            print(stdout.rstrip(), file=out)
+        if stderr:
+            print(stderr.rstrip(), file=out)
+        return code
+    return 0
+
+
+def plan_read(platform: str, address: str, lines: int = 200) -> list[Step]:
+    if platform == "subagent":
+        return [("note", f"讀子代理 {address} 的最終回傳（背景完成通知裡的結果）；子代理沒有畫面可讀")]
+    return [("run", ["hc", "read", address, "--lines", str(lines)])]
+
+
+def plan_send(platform: str, address: str, text: str) -> list[Step]:
+    if platform == "subagent":
+        return [("note", f"子代理收不到訊息：重派一個新子代理接 {address} 的工作，prompt 附原任務單與這段話：{text}")]
+    return [("run", ["hc", "send", address, text])]
+
+
+def plan_broadcast(platform: str, addresses: list[str], text: str) -> list[Step]:
+    if platform == "subagent":
+        return [("note", "子代理收不到訊息：模式已寫在 .yunstack/state.json，之後派的子代理會照它；進行中的跑完再處理")]
+    if not addresses:
+        return [("note", "state.json 沒有進行中子 session，不用通知")]
+    return [("run", ["hc", "send", address, text]) for address in addresses]
+
+
+def plan_archive(platform: str, address: str) -> list[Step]:
+    if platform == "subagent":
+        return [("note", f"子代理 {address} 的紀錄留在對話裡，不用動作；把它從 state.json 的 sessions 移除")]
+    # Stop and keep, never `hc rm`: the user must still be able to read it.
+    return [("run", ["hc", "label", address, "archived=1"]), ("run", ["hc", "kill", address])]
+
+
+def plan_rotate(platform: str, role: dict[str, Any], engine: dict[str, Any], handoff: str,
+                cwd: str | None = None, auto_trust: bool = True) -> list[Step]:
+    prompt = f"你是新的主 session。讀 {handoff} 接手：先巡檢全部子 session，再回一行「{TAKEOVER_WORD}」。"
+    if platform in ("subagent", NO_PLATFORM):
+        return [("note", f"{platform} 平台起不了新主 session：請使用者開新對話，第一句貼「{prompt}」；"
+                         f"使用者轉告「{TAKEOVER_WORD}」後，這個對話才停止派工")]
+    argv = engine_argv(engine, role["model"], role["effort"], prompt)
+    resolved_cwd = str(Path(cwd).resolve()) if cwd else None
+    steps: list[Step] = []
+    if engine.get("trust_file") and resolved_cwd:
+        if not auto_trust:
+            steps.append(("note", f"runtime.auto_trust_worktree 是 false：{engine['name']} 會問要不要信任 {resolved_cwd}，"
+                                  "請到那個分頁手動按同意"))
+        else:
+            steps.append(("trust", (engine["trust_file"], resolved_cwd)))
+    steps.append(("run", _herdr_run("coordinator-" + _stamp(), resolved_cwd, None, argv, ("role=coordinator",))))
+    if warn := hook_warning(engine, "coordinator"):
+        steps.append(("note", warn))
+    steps.append(("note", "背景跑 wait_any 等新主回報；`platform_ctl.py takeover <新主位址>` 通過後舊主才退出"))
+    return steps
+
+
+def _stamp() -> str:
+    return dt.datetime.now().strftime("%m%d%H%M%S")
+
+
+REPLY_BULLETS = "●⏺"  # Claude Code starts each reply with one of these
+
+
+def takeover_confirmed(screen: str) -> bool:
+    for line in screen.splitlines():
+        clean = _strip_edge_symbols(ANSI_RE.sub("", line).strip())
+        if clean == TAKEOVER_WORD:
+            return True
+    return False
+
+
+def plan_exec(argv: list[str], timeout: int, on: str | None = None) -> list[Step]:
+    """herdr helper for one command: `hc exec` caps at 600 s, so longer ones run in a kept terminal."""
+    mangled = [arg for arg in argv if GIT_BASH_DRIVE_RE.fullmatch(arg)]
+    if mangled:
+        raise PlatformError(
+            f"參數 {mangled[0]} 像是 Git Bash 把 /c 這類參數改寫成磁碟路徑：先設 MSYS_NO_PATHCONV=1 再跑"
+            "（例 MSYS_NO_PATHCONV=1 python tools/platform_ctl.py exec -- cmd /c dir）"
+        )
+    if timeout <= HC_EXEC_MAX_SECONDS:
+        cmd = ["hc", "exec", "--timeout", str(timeout)]
+        if on:
+            cmd += ["--on", on]
+        return [("run", cmd + ["--", *argv])]
+    return [
+        ("run", _herdr_run(None, None, on, argv)),
+        ("note", f"超過 {HC_EXEC_MAX_SECONDS} 秒，hc exec 會中斷它，改在保留的 terminal 跑；用 wait_any 等、read 看結果"),
+    ]
+
+
+def trust_folder(trust_file: str, folder: str) -> str:
+    """Add folder to the engine's trusted list once; never creates the file, keeps every other setting."""
+    path = Path(trust_file).expanduser()
+    if not path.is_file():
+        return f"找不到 {path}，沒加信任：分頁會問要不要信任 {folder}，請手動按同意"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    trusted = data.setdefault(TRUST_LIST_KEY, []) if isinstance(data, dict) else None
+    if not isinstance(trusted, list):
+        raise PlatformError(f"{path} 的 {TRUST_LIST_KEY} 不是清單，沒動它")
+    if any(str(item).casefold() == folder.casefold() for item in trusted):
+        return f"{folder} 已在信任清單"
+    trusted.append(folder)
+    temp = path.with_name(path.name + ".yunstack-tmp")
+    temp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(temp, path)  # whole-file swap: a failed write never leaves a half-written settings file
+    return f"已把 {folder} 加進信任清單（{path}）"
+
+
+def main_repo(worktree: str) -> str | None:
+    """The main repository's folder when `worktree` is a linked git worktree; None for a main checkout, a folder
+ outside git, or without git."""
+    found = _main_repo(worktree)
+    return str(found) if found is not None else None
+
+
+def read_state(root: Path) -> tuple[dict[str, Any] | None, str]:
+    """.yunstack/state.json once validate_state passed it, or (None, why not): every reader of it here goes through
+ this, so a field of the wrong type is a message, never a crash."""
+    path = state_path(root)
+    if not path.is_file():
+        return None, f"找不到 {path}（先跑 state_ctl.py init）"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return None, f"{path} 讀不了（{exc}）"
+    errors = validate_state(data)
+    if errors:
+        return None, f"{path} 格式不對（{'；'.join(errors[:3])}）"
+    return data, ""
+
+
+def check_spec_flag(root: Path, spec: str | None) -> None:
+    """Review round 2 #3 (REVIEW.md Standards 6): a --spec naming no spec raises before the session starts.
+ Without a readable state.json there is nothing to check it against, so the spawn goes on and leaves it
+ unregistered with a note (decisions.md); an empty --spec is never a spec id and always fails."""
+    if spec is None:
+        return
+    data, _ = read_state(root)
+    if data is None:
+        if not spec.strip():
+            raise PlatformError("--spec 是空的：給 state.json 的規格編號（例 003-report）；不是做規格的 session 就別給 --spec")
+        return
+    known = [item["id"] for item in data["specs"]]
+    if spec not in known:
+        raise PlatformError(f"--spec {spec!r} 不是 state.json 的規格（可用：{'、'.join(known) or '無'}），沒開 session")
+
+
+def register_session(root: Path, name: str, role: str, worktree: str, spec: str | None,
+                     account: dict[str, Any] | None) -> str:
+    """record a spawned session in .yunstack/state.json (an entry with the same name is replaced).
+ The spawn already happened, so nothing here fails it: a missing, unreadable, invalid or read-only state.json,
+ or a --spec that is not one of its specs (changed since check_spec_flag), is left as it is with a note to add
+ the entry by hand."""
+    path = state_path(root)
+    skipped = f"沒登記 {name}：手動補進 sessions"
+    data, problem = read_state(root)
+    if data is None:
+        return f"[WARN] {problem}，{skipped}"
+    known = [item["id"] for item in data["specs"]]
+    if spec is not None and spec not in known:
+        return f"[WARN] --spec {spec!r} 不是 state.json 的規格（可用：{'、'.join(known) or '無'}），{skipped}"
+    result = run_git(worktree, "rev-parse", "--abbrev-ref", "HEAD")
+    branch = result.stdout.strip() if result.returncode == 0 else "未知"
+    if spec is None:  # the branch names it, e.g. feat/003-workflow-tools
+        spec = next((s for s in known if branch == s or branch.endswith("/" + s)), None)
+    entry = {"spec": spec, "role": role, "address": name, "branch": branch,
+             "account": account["id"] if account else "預設",
+             "started_at": dt.datetime.now(dt.timezone.utc).astimezone().isoformat(timespec="seconds")}
+    data["sessions"] = [s for s in data["sessions"] if s["address"] != name] + [entry]
+    if not os.access(path, os.W_OK):  # POSIX lets os.replace swap out a read-only file; Windows does not
+        return f"[WARN] {path} 是唯讀，{skipped}"
+    temp = path.with_name(path.name + ".yunstack-tmp")
+    try:
+        temp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(temp, path)
+    except OSError as exc:  # e.g. a read-only state.json
+        try:
+            temp.unlink(missing_ok=True)
+        except OSError:  # e.g. a read-only leftover from an earlier run
+            return f"[WARN] 寫不進 {path}（{exc}），{skipped}；暫存檔 {temp} 也刪不掉，手動刪"
+        return f"[WARN] 寫不進 {path}（{exc}），{skipped}"
+    return f"已登記 {name}（{role}，帳號 {entry['account']}）進 {path}"
+
+
+def _default_runner(argv: list[str], env: dict[str, str]) -> tuple[int, str, str]:
+    result = subprocess.run(argv, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    return result.returncode, result.stdout, result.stderr
+
+
+def execute(steps: list[Step], runner: Runner = _default_runner, dry_run: bool = False, out: TextIO | None = None) -> int:
+    out = out or sys.stdout
+    # A Git Bash child (e.g. `hc run -- bash`) would rewrite `/c` into `C:/` without this.
+    env = {**os.environ, "MSYS_NO_PATHCONV": "1"}
+    for kind, payload in steps:
+        if kind == "note":
+            print(payload, file=out)
+        elif kind == "trust":
+            if dry_run:
+                print(f"會把 {payload[1]} 加進信任清單（{payload[0]}）", file=out)
+            else:
+                try:
+                    print(trust_folder(*payload), file=out)
+                except (PlatformError, OSError, ValueError) as exc:  # still spawn; the user answers the prompt
+                    print(f"[WARN] 沒加信任（{exc}）：分頁會問要不要信任 {payload[1]}，請手動按同意", file=out)
+        elif dry_run:
+            print(shlex.join(payload), file=out)
+        else:
+            code, stdout, stderr = runner(payload, env)
+            if stdout:
+                print(stdout.rstrip(), file=out)
+            if stderr:
+                print(stderr.rstrip(), file=out)
+            if code != 0:
+                return code
+    return 0
+
+
+def _role(root: Path, role_name: str, index: int = 1) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The role's index-th listed setting (1-based; past the end: the last, as review_plan.py does)."""
+    path = root / ".yunstack" / "roles.yaml"
+    if not path.is_file():
+        raise PlatformError("找不到 .yunstack/roles.yaml：先跑 setup")
+    data = parse_yaml_text(path.read_text(encoding="utf-8"))
+    errors = validate_roles(data)
+    if errors:
+        raise PlatformError("roles.yaml 有誤：" + "；".join(errors))
+    if role_name not in ROLE_NAMES:
+        raise PlatformError(f"roles.yaml 沒有崗位 {role_name}；可用：{', '.join(ROLE_NAMES)}")
+    choices = role_choices(role_setting(data, role_name))
+    role = choices[min(index, len(choices)) - 1]
+    return role, load_engine(role["engine"])
+
+
+def _pick_account(root: Path, engine: dict[str, Any]) -> dict[str, Any] | None:
+    """Optional add-on hook: only with .yunstack/accounts.local.yaml does extras/multi-account pick
+ the Claude account; the core itself never reads accounts or tokens (constitution)."""
+    path = root / ACCOUNTS_CONFIG
+    if engine["name"] != "claude" or not path.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location("multi_account", MULTI_ACCOUNT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.pick_for_spawn(path)  # ValueError (停派) when every account is at its threshold
+
+
+def _session_addresses(root: Path) -> list[str]:
+    data, problem = read_state(root)
+    if data is None:
+        raise PlatformError(f"{problem}：broadcast 要從這裡讀進行中子 session")
+    return [s["address"] for s in data["sessions"]]
+
+
+def _positive_int(text: str) -> int:
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"必須是 ≥ 1 的整數，收到：{text}")
+    return value
+
+
+def main(argv: list[str] | None = None, runner: Runner = _default_runner) -> int:
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")
+    except AttributeError:
+        pass
+    parser = argparse.ArgumentParser(description="平台動作")
+    parser.add_argument("--project", default=".")
+    parser.add_argument("--platform", choices=sorted(ALLOWED_RUNTIME_PLATFORMS))
+    parser.add_argument("--dry-run", action="store_true", help="只印指令，不執行")
+    sub = parser.add_subparsers(dest="action", required=True)
+    spawn = sub.add_parser("spawn")
+    spawn.add_argument("--role", required=True)
+    spawn.add_argument("--task", required=True)
+    spawn.add_argument("--worktree", required=True)
+    spawn.add_argument("--needs", action="append", default=[], choices=CAPABILITIES)
+    spawn.add_argument("--on")
+    spawn.add_argument("--name")
+    spawn.add_argument("--spec", help="這個 session 做哪份規格（state.json 的 specs id）；不給就照工作資料夾的分支名猜")
+    spawn.add_argument("--index", type=_positive_int, default=1, help="崗位列了多個模型時用第幾個（從 1 算）")
+    wait = sub.add_parser("wait_any")
+    wait.add_argument("--bg", action="store_true", help="宣告這個指令已在背景執行")
+    wait.add_argument("--timeout", type=int)
+    read = sub.add_parser("read")
+    read.add_argument("address")
+    read.add_argument("--lines", type=int, default=200)
+    send = sub.add_parser("send")
+    send.add_argument("address")
+    send.add_argument("text")
+    broadcast = sub.add_parser("broadcast")
+    broadcast.add_argument("text")
+    archive = sub.add_parser("archive")
+    archive.add_argument("address")
+    rotate = sub.add_parser("rotate")
+    rotate.add_argument("--handoff", default="HANDOFF.md")
+    takeover = sub.add_parser("takeover")
+    takeover.add_argument("address")
+    run = sub.add_parser("exec")
+    run.add_argument("--timeout", type=int, default=60)
+    run.add_argument("--on")
+    run.add_argument("argv", nargs=argparse.REMAINDER)
+    args = parser.parse_args(argv)
+    root = Path(args.project)
+
+    try:
+        platform = args.platform or load_valid_config(project_root=root)["runtime"]["platform"]
+        if platform == NO_PLATFORM and args.action not in NO_PLATFORM_OK:
+            raise PlatformError("runtime.platform 是 none：不派工，主 session 自己照 implement 做（platforms/none.md）；"
+                                "要派工就把 runtime.platform 改成 herdr 或 subagent")
+        if args.action == "spawn":
+            check_spec_flag(root, args.spec)  # before anything starts
+            role, engine = _role(root, args.role, args.index)
+            check_task_file(args.task, args.worktree)
+            account = _pick_account(root, engine) if platform == "herdr" else None
+            runtime = load_valid_config(project_root=root)["runtime"]
+            name = args.name or _terminal_name(args.role, args.task)
+            steps = plan_spawn(platform, args.role, role, engine, args.task, args.worktree, args.needs, name,
+                               args.on, account, runtime.get("autocompact_tokens"),
+                               runtime.get("auto_trust_worktree", True), main_repo(args.worktree))
+            code = execute(steps, runner=runner, dry_run=args.dry_run)
+            if code == 0 and platform == "herdr" and not args.dry_run:
+                print(register_session(root, name, args.role, args.worktree, args.spec, account))
+            return code
+        elif args.action == "wait_any":
+            steps = plan_wait_any(platform, args.bg, args.timeout)
+            if platform == "herdr" and not args.dry_run:
+                return wait_herdr(steps[0][1], runner=runner)
+        elif args.action == "read":
+            steps = plan_read(platform, args.address, args.lines)
+        elif args.action == "send":
+            steps = plan_send(platform, args.address, args.text)
+        elif args.action == "broadcast":
+            steps = plan_broadcast(platform, _session_addresses(root), args.text)
+        elif args.action == "archive":
+            steps = plan_archive(platform, args.address)
+        elif args.action == "rotate":
+            role, engine = _role(root, "coordinator")
+            runtime = load_valid_config(project_root=root)["runtime"]
+            steps = plan_rotate(platform, role, engine, args.handoff, cwd=str(root.resolve()),
+                                auto_trust=runtime.get("auto_trust_worktree", True))
+        elif args.action == "takeover":
+            if platform != "herdr":
+                print(f"{platform} 平台由使用者轉告新對話已回「{TAKEOVER_WORD}」")
+                return 0
+            read_argv = plan_read(platform, args.address)[0][1]
+            if args.dry_run:
+                return execute([("run", read_argv)], dry_run=True)
+            code, screen, err = runner(read_argv, {**os.environ, "MSYS_NO_PATHCONV": "1"})
+            if code == 0 and takeover_confirmed(screen):
+                print(f"[OK] {args.address} 已回「{TAKEOVER_WORD}」，舊主可以退出")
+                return 0
+            print(f"[FAIL] {args.address} 還沒回「{TAKEOVER_WORD}」，舊主先別退出 {err.strip()}")
+            return 1
+        else:
+            command = args.argv[1:] if args.argv[:1] == ["--"] else args.argv
+            if platform != "herdr":
+                print(f"{platform} 平台直接在本機跑：{shlex.join(command)}")
+                return 0
+            steps = plan_exec(command, args.timeout, args.on)
+    except (PlatformError, OSError, ValueError) as exc:
+        print(f"[FAIL] {exc}")
+        return 2
+    return execute(steps, runner=runner, dry_run=args.dry_run)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

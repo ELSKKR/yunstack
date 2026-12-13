@@ -1,0 +1,2 @@
+# Unity 專案的特徵檔（相對專案根目錄的 glob，一行一個）
+ProjectSettings/ProjectVersion.txt

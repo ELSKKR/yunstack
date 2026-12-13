@@ -1,0 +1,23 @@
+# 引擎：Antigravity（CLI 名 agy）
+# platform_ctl.py 用這份組出啟動指令：command + model_flag 模型 + effort_flag 強度 + prompt_flag 任務。
+# 欄位值寫「未驗證」代表沒實測過；platform_ctl.py 把它當成「沒有」。
+name: antigravity
+command:
+  - agy
+model_flag: --model     # 模型名見 agy models，名稱本身帶強度（例 gemini-4-carbon-high）
+# roles.yaml 寫短名＋強度（model: carbon、effort: high），派工時照 model_name 組成完整名，不另傳 effort_flag
+# 清單查自 agy models；Orchestrator 系列和 agy 代跑的 Claude 不列（使用者決定）
+model_name: gemini-4-{model}-{effort}
+models:
+  carbon: [low, medium, high]
+  hydrogen: [low, medium, high, xhigh]
+  neon: [low, medium, high, xhigh]
+effort_flag: --effort   # none、low、medium、high、xhigh、max；和模型名裡的強度衝突時誰優先：未驗證
+prompt_flag: -i         # 帶第一句提示開互動 session；旗標查自 agy --help，實際啟動：未驗證
+hooks: 未驗證           # 尚未發現與 Claude Code 同等的 Stop／PreToolUse hook 機制
+context_usage: 未驗證   # 目前無法直接從本地逐字稿讀取用量
+# 新資料夾第一次啟動會先問要不要信任，--dangerously-skip-permissions 也跳不過。
+# 信任清單只認完全相同的路徑；spawn 前 platform_ctl.py 把工作資料夾加進這份檔的 trustedWorkspaces，
+# 工作資料夾是 git worktree 時連主 repo 也加，避免讀取主 repo 任務單或設定時卡在權限詢問。
+# 注意：linked worktree 沙盒內 agy 仍無法直接執行 git commit，維持 linked worktree 模式並由主 session 在主機代為 commit。
+trust_file: ~/.gemini/antigravity-cli/settings.json

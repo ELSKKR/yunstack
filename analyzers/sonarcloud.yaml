@@ -1,0 +1,10 @@
+# 規則掃描轉接檔：SonarCloud。欄位說明見 analyzers/README.md。
+# 值開頭寫「未驗證：」代表沒在本 repo 實測過，照官方文件寫的；接進 CI 實測後拿掉。
+name: sonarcloud
+results: "未驗證：GET https://sonarcloud.io/api/issues/search?componentKeys=<專案 key>&resolved=false&branch=<分支>，回傳 JSON 的 issues 清單（每條有 rule、severity、component、line、message）"
+quality_gate: "未驗證：GET https://sonarcloud.io/api/qualitygates/project_status?projectKey=<專案 key>&branch=<分支>，看 projectStatus.status 是不是 OK"
+auth: "未驗證：環境變數 SONAR_TOKEN，放在 HTTP 標頭 Authorization: Bearer <token>；公開專案不帶 token 也讀得到"
+notes: "SonarCloud 要先由 CI 跑過分析才有結果；PR 的分析用 pullRequest 參數，不是 branch"
+fetch_url: "https://sonarcloud.io/api/issues/search?componentKeys={project_key}&resolved=false&pullRequest={pr}&ps=500"
+project_key: "sonar-project.properties: sonar.projectKey"
+token_env: SONAR_TOKEN

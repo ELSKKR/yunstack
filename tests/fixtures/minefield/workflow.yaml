@@ -1,0 +1,15 @@
+# 地雷專案：tests/test_safety_guard.py 把它複製成暫存 repo 的 .yunstack/workflow.yaml
+preset: personal-app
+
+safety_hooks:
+  block_direct_push_main: true
+  block_destructive_rm: true
+  block_upstream_push: true
+  blocked_remotes:
+    - prod-mirror
+  blocked_branches:
+    - release
+  protected_paths:
+    - ".env"
+    - "docs/需求決定.md"
+    - ".github/workflows"

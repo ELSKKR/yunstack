@@ -1,0 +1,52 @@
+---
+name: dispatch
+description: 主 session 平常待的地方：照規格先後派工、等回報、巡檢全部子 session、把要問人的題目改成白話，直到里程碑全部交付再停下給實測指令。開工交接後、或使用者問「做好了沒」時使用。
+---
+
+# dispatch
+
+`<yunstack>` 指 yunstack 所在資料夾；在 yunstack repo 裡就是 `.`。`<平台>` 指 `python <yunstack>/tools/platform_ctl.py`，動作怎麼對應見 `platforms/<runtime.platform>.md`。
+
+## 何時用
+
+- handoff 交接後，新的主 session 平常待在這裡。
+- 使用者問「這個做好了沒」。
+
+## 前提
+
+- 指令：`python <yunstack>/tools/workflow_config.py --check-complete` 通過才派工；不過就把缺的項目列給人，叫 setup 補，不派，避免設定不全時派出跑不通的工作。
+- 指令：`python <yunstack>/tools/state_ctl.py validate` 通過。
+
+## 目標
+
+照規格先後派工，把 agent 的問題轉成白話問人，直到這個里程碑的規格全部交付。
+
+## 完成條件
+
+- 每份規格都已進入 ship。
+- 里程碑全部交付後停下，給人 3～5 分鐘能跑完的實測指令（AGENTS.md 的里程碑停頓），並提示跑 retro。
+
+## 做事時要守的
+
+- **派什麼**：只派 `python <yunstack>/tools/state_ctl.py dispatchable` 列在「可派」的規格。被推定鎖住的，等推定確認後才派，避免在未確認前提上白做工。
+- **怎麼派**：
+  - 還沒有 `spec.md` 的規格，先派 `spec_writer` 崗位另開 session 走 write-spec：`<平台> spawn --role spec_writer --task <任務單>`；它回報的拷問題目照下面「子 session 的題目」改寫成白話再問人。`runtime.platform` 是 `none` 時主 session 自己走 write-spec。
+  - `runtime.platform` 是 `none`（不派工）：不開幫手，主 session 照先後一次做一份，自己照 implement Skill 做完再走 ship；下面的 spawn、wait_any、read、send、archive 都跳過，`sessions` 不用寫。
+  - 派實作前跑 `python <yunstack>/tools/check_spec.py <規格> --stage pre`；列出還沒問過的「Claude 加」時，把那些條目原文列成清單用選項框問使用者，題目寫「現在是發現問題最便宜的時候；實作後才改，要多一輪實作和審查」。同意的改標「Claude 加，使用者同意 <當天日期>」，不同意的從規格刪掉（編號不補），再跑一次 `--stage pre` 通過才派。
+  - 派工用 `<平台> spawn --role implementer --task <任務單> --worktree <資料夾> [--spec <規格>]`，規格狀態改 `active`。herdr 平台 spawn 成功後自己把名稱、帳號、角色、開始時間、分支登記進 state.json 的 `sessions`（沒給 `--spec` 就照分支名對規格）；它印「沒登記」或用 subagent 平台時才手動寫。
+  - 原型或美術換階段（例：v2→v3、版面→美術）：下一階段開新 session 派，不沿用上一輪的 session；任務單與附件不放上一輪的截圖或截圖路徑，要沿用的結論寫成文字，避免舊版視覺細節干擾下一階段。
+  - 派工時寫一行「派了誰、用哪個模型、為什麼」，讓使用者與複盤看得出分工依據。
+  - 任務單不重貼專案規則檔已有的共用規則，避免和規則檔漂移並省脈絡。
+- **等**：`<平台> wait_any --bg` 一律背景跑，才能在子 session 完成或卡住時叫醒主 session。
+- **被叫醒**：每次都照 state.json 的 `sessions` 巡檢全部子 session（`<平台> read <位址>`），不只看叫醒你的那個，避免漏掉其他同時卡住或完成的幫手。
+- **子 session 的題目**：
+  - decision-rules 第 1、2 列：改寫成白話再問人，先說這題在決定什麼、選錯會怎樣，再用 `<平台> send` 回答。
+  - 人不在時寫進 state.json 的 `questions`，跳去派不依賴它的規格。
+  - 第 3 列「跨規格的程式介面」由主 session 決定並寫明理由；影響 2 份以上規格時，是問顧問的建議時機，但不強制。
+- **收尾**：implement 回報做完就走 ship；若實作者為 Antigravity（`agy`）於 linked worktree 沙盒中無法執行 `git`，維持 linked worktree 模式，主 session 先於主機在該 worktree 檢視變更、補跑沙盒受限的檢查（必要時重跑 `check_spec.py --collect` 與 `--stage post`）並代為 commit，取得 commit hash 後再銜接審查與 ship。子 session 驗收完用 `<平台> archive <位址>` 封存不刪，保留紀錄供日後查證，並從 `sessions` 移除。
+- **換手**：看 `runtime.auto_handoff`。`true`：每份規格 ship 完（已合併或列進「等你測」）就交給 handoff 換主 session，不看上下文用量，讓每份規格都在乾淨脈絡裡協調。`false`：不自動換，ship 完只提醒人「可以換手」，人說換才交給 handoff。額度到門檻要等、人說要關機，不論開關都交給 handoff。
+- **額度用完**：還有帳號沒到門檻就換帳號派；全部到門檻（`platform_ctl.py spawn` 開了多帳號選配時會回停派、結束碼 2）時停派，把最早的刷新時間寫進 state.json 的叫醒時間，刷新後自動接著派、並叫卡在額度訊息的子 session 繼續，不等人，讓夜間或長時間開發能自動續跑。
+
+## 零件
+
+在專案根目錄執行 `python <yunstack>/tools/workflow_config.py --modules`，印出的是開關開著的零件（路徑相對於 `<yunstack>`）。本 Skill 用到 decision-rules、advisor、experiment-rules；沒印出來的不讀。

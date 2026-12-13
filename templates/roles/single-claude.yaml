@@ -1,0 +1,59 @@
+# yunstack 崗位模型範本：單引擎（全部崗位使用 Claude Code）
+# 每個崗位可寫一個設定或清單；印出架構圖：python tools/workflow_config.py --roles
+roles:
+  coordinator:
+    engine: claude
+    model: opus
+    effort: medium
+  spec_writer:
+    engine: claude
+    model: opus
+    effort: medium
+  implementer:
+    engine: claude
+    model: opus
+    effort: medium
+  reviewer_standards:
+    engine: claude
+    model: opus
+    effort: medium
+  reviewer_spec:
+    engine: claude
+    model: opus
+    effort: medium
+  reviewer_bugs:
+    engine: claude
+    model: opus
+    effort: medium
+  reviewer_security:
+    engine: claude
+    model: opus
+    effort: medium
+  reviewer_verifier:
+    engine: claude
+    model: opus
+    effort: medium
+  advisor:
+    engine: claude
+    model: opus
+    effort: medium
+  experimenter:
+    engine: claude
+    model: opus
+    effort: medium
+  notifier_summary:
+    engine: claude
+    model: opus
+    effort: medium
+  retro_scanner:
+    engine: claude
+    model: opus
+    effort: medium
+  retro_writer:
+    engine: claude
+    model: opus
+    effort: medium
+  blackbox_tester:
+    engine: claude
+    model: opus
+    effort: medium
