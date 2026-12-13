@@ -31,6 +31,8 @@ herdr 用 `hc` 指令開 terminal 跑 AI CLI，每個 agent 一個 terminal，�
 | 無頭機器開不了視窗 | `--needs display` 沒給 `--on` 就提醒 |
 | agy 每個新資料夾都問要不要信任 | spawn 前把工作資料夾加進 agy 信任清單，是 worktree 時連主 repo 也加；`--on` 別台只提醒 |
 | agy 在 linked worktree 沙盒無法 `git commit` | 維持 linked worktree 模式；`spawn` 印出提醒，交件後由主 session 在主機該 worktree 檢視變更並代為 commit，再銜接審查與 ship |
+| 遠端 `--on <機器>` session 傳入純名稱時 `hc` 找不到 | `read`、`send`、`broadcast`、`archive`、`takeover` 先查 `hc ls --all --json`（失敗時退回 `state.json`）把名稱解析成 `<機器>/<位址>` 再執行 |
+| 跨 Windows 使用者（`--on`）的 agy 沙盒跑 Python 出現 `-1073741502`（`STATUS_DLL_INIT_FAILED`） | 查無不降安全隔離的可靠解法：派駐於該類遠端 Windows 使用者帳號的實作與審查任務，一律由主 session 在主機代跑測試、驗證與收證 |
 | `hc wait` 誤報執行中子 session 為 `blocked (auth)` | `wait_any` 讀畫面確認無真實認證提示且仍在執行時自動續等；若為真實登入／授權阻塞或畫面不明一律立即回傳、不吞掉 |
 
 - 實測紀錄：`hc exec --timeout 601` 回 `timeout must be more than 0 and at most 600 s`；Git Bash 不設 `MSYS_NO_PATHCONV=1` 時，`cmd /c echo hi` 的 `/c` 被改寫，cmd 開成互動模式而不是印 hi。
@@ -45,4 +47,4 @@ herdr 用 `hc` 指令開 terminal 跑 AI CLI，每個 agent 一個 terminal，�
 
 ## 多帳號
 
-選帳號放 `extras/multi-account/`，之後包在 `plan_spawn` 組好引擎指令之後、送給 `hc run` 之前；程式裡有註解標出掛點。主核心不讀帳號資料。
+選帳號放 `extras/multi-account/`（同時支援 Claude Code 與 Antigravity 雙帳號，含遠端前置補齊），只在有 `.yunstack/accounts.local.yaml` 時於 `spawn` 掛入；主核心不讀帳號資料。

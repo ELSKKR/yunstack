@@ -21,7 +21,7 @@ description: 照一份規格 spec.md 做完，收齊每條完成條件的證據�
 1. 證據收齊：指令條件用 `python <yunstack>/tools/check_spec.py <規格> --collect` 收；情境條件自己補進 `<規格>/proof.md`（截圖、前後對照，或「待人工驗收」）。
 2. verify Skill 全綠。
 3. 指令：`python <yunstack>/tools/check_spec.py <規格> --stage post` 通過。
-4. commit（可復原，不問人）。若引擎為 Antigravity（`agy`）且於 linked worktree 沙盒中無法執行 `git`，改好檔案並跑完本機可執行的檢查即可，交件後由主 session 在主機該 worktree 代為 commit（不要繞過沙盒）。
+4. commit（可復原，不問人）。若引擎為 Antigravity（`agy`）且於 linked worktree 沙盒中無法執行 `git`，或於遠端 Windows 使用者帳號沙盒中執行 Python 出現 `-1073741502` 失敗，改好檔案與測試後照實回報，由主 session 在主機該 worktree 代跑測試、收證並代為 commit（不要繞過沙盒）。
 
 回報附：
 - 第 3 步輸出的末段。

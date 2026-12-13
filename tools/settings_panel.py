@@ -102,7 +102,7 @@ def yaml_scalar(value: Any) -> str:
     if isinstance(value, (int, float)):
         return str(value)
     text = re.sub(r"[\x00-\x1f]", " ", str(value)).strip()
-    if text and re.fullmatch(r"[A-Za-z0-9._/@*-]+", text) and text not in ("null", "true", "false", "yes", "no", "~"):
+    if text and re.fullmatch(r"[A-Za-z0-9._/@*-]+", text) and text.lower() not in ("null", "true", "false", "yes", "no", "~"):
         try:
             float(text)
         except ValueError:

@@ -8,3 +8,13 @@ accounts:  # 寫的順序就是同分時的優先順序
   acc2:
     config_dir: ~/.claude-acc2  # 這個帳號登入用的設定資料夾（CLAUDE_CONFIG_DIR）
     five_hour_threshold: 80
+
+# 選填：Antigravity（agy）多帳號（本機 + 經 herdr --on 連線的遠端帳號）
+# antigravity:  # 寫的順序就是同分時的優先順序
+#   main:  # 沒寫 on = 本機帳號（執行 agy usage）
+#     five_hour_min_remaining: 10  # 5 小時剩餘低於此百分比不派（預設 10）
+#   remote_agy:
+#     on: remote_agy  # herdr 遠端機器名稱（執行 hc exec --on <機器> -- agy usage）
+#     user: remote_agy  # 選填：遠端 Windows 使用者名稱（授權工作資料夾用；預設同 on）
+#     five_hour_min_remaining: 10
+#     week_min_remaining: 0  # 選填：週剩餘不高於此百分比視為週額度已滿（預設 0）

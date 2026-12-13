@@ -172,3 +172,82 @@ class TestModuleCopies(unittest.TestCase):
     def test_no_project_copies_no_lines(self):
         _, found = self.report()
         self.assertEqual(found, {})
+
+
+class TestHerdrDesktopAppCheck(unittest.TestCase):
+    """Doctor checks whether the Herdr desktop app is installed; missing is WARN (not FAIL) with official install command."""
+
+    def _base_project(self, tmp):
+        root = Path(tmp)
+        (root / "AGENTS.md").write_text("# rules\n", encoding="utf-8")
+        (root / "CLAUDE.md").write_text("@AGENTS.md\n", encoding="utf-8")
+        (root / ".yunstack").mkdir()
+        (root / ".yunstack" / "workflow.yaml").write_text("preset: prototype\n", encoding="utf-8")
+        return root
+
+    def test_missing_herdr_app_warns_with_official_install_command_and_never_fails(self):
+        for target_os, expected_url in (
+            ("windows", "https://releases.herdr.dev/app/install.ps1"),
+            ("macos", "https://releases.herdr.dev/app/install.sh"),
+            ("linux", "https://releases.herdr.dev/app/install.sh"),
+        ):
+            with self.subTest(os=target_os), tempfile.TemporaryDirectory() as tmp:
+                root = self._base_project(tmp)
+                report = run_doctor(
+                    project_root=root,
+                    level=1,
+                    runner=lambda cmd: (0, "1.0.0", ""),
+                    herdr_app_detector=lambda: None,
+                    target_os=target_os,
+                )
+                app_checks = [c for c in report["checks"] if c["id"] == "herdr-app"]
+                self.assertEqual(len(app_checks), 1, report["checks"])
+                self.assertEqual(app_checks[0]["status"], "WARN")
+                self.assertIn(expected_url, app_checks[0]["fix"])
+                self.assertEqual(report["fail_count"], 0, report["checks"])
+
+    def test_installed_herdr_app_reports_ok(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._base_project(tmp)
+            report = run_doctor(
+                project_root=root,
+                level=1,
+                runner=lambda cmd: (0, "1.0.0", ""),
+                herdr_app_detector=lambda: "/Applications/Herdr.app",
+                target_os="macos",
+            )
+            app_checks = [c for c in report["checks"] if c["id"] == "herdr-app"]
+            self.assertEqual(len(app_checks), 1)
+            self.assertEqual(app_checks[0]["status"], "OK")
+            self.assertIn("Herdr.app", app_checks[0]["summary"])
+
+    def test_detect_herdr_app_checks_os_paths_and_which(self):
+        from tools.doctor import detect_herdr_app
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            local_app = Path(tmp) / "localappdata"
+            # Missing everywhere
+            self.assertIsNone(detect_herdr_app(target_os="windows", which=lambda _: None, home=home, env={"LOCALAPPDATA": str(local_app)}))
+            self.assertIsNone(detect_herdr_app(target_os="macos", which=lambda _: None, home=home, app_dirs=()))
+            self.assertIsNone(detect_herdr_app(target_os="linux", which=lambda _: None, home=home))
+
+            # Windows standard path
+            win_exe = local_app / "Programs" / "herdr-app" / "herdr-app.exe"
+            win_exe.parent.mkdir(parents=True)
+            win_exe.write_text("", encoding="utf-8")
+            self.assertEqual(
+                detect_herdr_app(target_os="windows", which=lambda _: None, home=home, env={"LOCALAPPDATA": str(local_app)}),
+                str(win_exe),
+            )
+
+            # macOS user Applications bundle
+            mac_app = home / "Applications" / "Herdr.app"
+            mac_app.mkdir(parents=True)
+            self.assertEqual(detect_herdr_app(target_os="macos", which=lambda _: None, home=home, app_dirs=()), str(mac_app))
+
+            # Linux PATH binary
+            self.assertEqual(
+                detect_herdr_app(target_os="linux", which=lambda name: "/usr/local/bin/herdr-app" if name == "herdr-app" else None, home=home),
+                "/usr/local/bin/herdr-app",
+            )

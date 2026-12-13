@@ -1129,5 +1129,31 @@ class TestUnattendedSetupApply(PanelCase):
         self.assertEqual(roles_path.read_text(encoding="utf-8"), wc.load_roles_template("dual-claude-agy"))
 
 
+class TestYamlScalarReservedWords(unittest.TestCase):
+    """Case-insensitive YAML reserved words must be quoted so re-parsing keeps them as strings."""
+
+    def test_quotes_case_insensitive_reserved_words_and_roundtrips_as_string(self):
+        reserved = (
+            "true", "True", "TRUE", "tRuE",
+            "false", "False", "FALSE",
+            "null", "Null", "NULL",
+            "yes", "Yes", "YES",
+            "no", "No", "NO",
+            "~",
+        )
+        for word in reserved:
+            with self.subTest(word=word):
+                rendered = sp.yaml_scalar(word)
+                self.assertTrue(rendered.startswith('"') and rendered.endswith('"'), f"{word!r} -> {rendered!r}")
+                parsed = wc.parse_yaml_text(f"val: {rendered}\n")["val"]
+                self.assertIsInstance(parsed, str)
+                self.assertEqual(parsed, word)
+
+    def test_keeps_plain_identifiers_unquoted(self):
+        for word in ("main", "master", "personal-app", "off", "herdr"):
+            with self.subTest(word=word):
+                self.assertEqual(sp.yaml_scalar(word), word)
+
+
 if __name__ == "__main__":
     unittest.main()

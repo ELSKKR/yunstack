@@ -84,7 +84,7 @@ def _strip_edge_symbols(text: str) -> str:
     return text[start:end]
 
 Step = tuple[str, Any]
-Runner = Callable[[list[str], dict[str, str]], tuple[int, str, str]]
+Runner = Callable[..., tuple[int, str, str]]
 
 
 class PlatformError(Exception):
@@ -234,21 +234,37 @@ def plan_spawn(platform: str, role_name: str, role: dict[str, Any], engine: dict
     argv = engine_argv(engine, role["model"], role["effort"], prompt, autocompact_tokens)
     labels = (f"role={role_name}",)
     steps: list[Step] = []
-    if account:  # picked by extras/multi-account (see _pick_account): its launcher runs the engine
-        argv = [*account["prefix"], *argv]
+    effective_on = on or (account.get("on") if account else None)
+    if account:  # picked by extras/multi-account (see _pick_account): its launcher or remote target runs the engine
+        if account.get("prefix"):
+            argv = [*account["prefix"], *argv]
         labels += (f"account={account['id']}",)
         steps.append(("note", account["note"]))
-    if engine.get("trust_file"):
+    resolved_worktree = str(Path(worktree).resolve())
+    remote_prep = bool(account and account.get("remote_prep") and effective_on)
+    if remote_prep:
+        steps.append((
+            "remote_prep",
+            {
+                "machine": effective_on,
+                "user": account.get("user") or effective_on,
+                "worktree": resolved_worktree,
+                "main_repo": str(Path(main_repo).resolve()) if main_repo else None,
+                "trust_file": account.get("trust_file") or engine.get("trust_file") or "~/.gemini/antigravity-cli/settings.json",
+            },
+        ))
+    elif engine.get("trust_file"):
         if not auto_trust:
             steps.append(("note", f"runtime.auto_trust_worktree 是 false：{engine['name']} 會問要不要信任 {worktree}，"
                                   "請到那個分頁手動按同意"))
-        elif on:
-            steps.append(("note", f"{engine['name']} 會在 {on} 上問要不要信任 {worktree}：請到那個分頁手動按同意"))
+        elif effective_on:
+            steps.append(("note", f"{engine['name']} 會在 {effective_on} 上問要不要信任 {resolved_worktree}：請到那個分頁手動按同意"))
         else:
-            steps.append(("trust", (engine["trust_file"], str(Path(worktree).resolve()))))
+            steps.append(("trust", (engine["trust_file"], resolved_worktree)))
             if main_repo:
                 steps.append(("trust", (engine["trust_file"], str(Path(main_repo).resolve()))))
-    steps.append(("run", _herdr_run(name or _terminal_name(role_name, task), worktree, on, argv, labels)))
+    run_cwd = resolved_worktree if effective_on else worktree
+    steps.append(("run", _herdr_run(name or _terminal_name(role_name, task), run_cwd, effective_on, argv, labels)))
     if warn := hook_warning(engine, role_name):
         steps.append(("note", warn))
     if main_repo and engine["name"] == "antigravity":
@@ -257,7 +273,7 @@ def plan_spawn(platform: str, role_name: str, role: dict[str, Any], engine: dict
             "linked worktree 沙盒中 antigravity 可能無法執行 git commit："
             "維持 linked worktree 模式，交件後由主 session 在主機該 worktree 檢視變更並代為 commit，再銜接審查與 ship。",
         ))
-    if "display" in needs and not on:
+    if "display" in needs and not effective_on:
         steps.append(("note", "這份工作要畫面：目前機器若是無頭機器，改加 --on <有畫面的機器> 重派"))
     return steps
 
@@ -277,7 +293,7 @@ def plan_wait_any(platform: str, background: bool, timeout: int | None = None) -
 
 
 BLOCKED_AUTH_RE = re.compile(r"blocked\s*\(\s*auth\s*\)", re.I)
-WAIT_ADDR_RE = re.compile(r"^\s*([a-zA-Z0-9][a-zA-Z0-9_-]{0,31})(?:\s*[:：]|\s+)")
+WAIT_ADDR_RE = re.compile(r"^\s*([a-zA-Z0-9][a-zA-Z0-9_-]{0,31}(?:/[a-zA-Z0-9][a-zA-Z0-9_-]{0,31})?)(?:\s*[:：]|\s+)")
 REAL_AUTH_PROMPT_RE = re.compile(
     r"please\s+(?:log\s*in|sign\s*in|authenticate|authorize)"
     r"|authentication\s+required|login\s+required|not\s+logged\s+in|re-?authenticate"
@@ -363,6 +379,112 @@ def plan_read(platform: str, address: str, lines: int = 200) -> list[Step]:
     if platform == "subagent":
         return [("note", f"讀子代理 {address} 的最終回傳（背景完成通知裡的結果）；子代理沒有畫面可讀")]
     return [("run", ["hc", "read", address, "--lines", str(lines)])]
+
+
+def _extract_terminals(raw_stdout: str) -> list[dict[str, Any]] | None:
+    try:
+        data = json.loads(raw_stdout)
+    except ValueError:
+        return None
+    if isinstance(data, list):
+        return [item for item in data if isinstance(item, dict)]
+    if isinstance(data, dict) and isinstance(data.get("terminals"), list):
+        return [item for item in data["terminals"] if isinstance(item, dict)]
+    return None
+
+
+def _terminal_address(entry: dict[str, Any]) -> str | None:
+    addr = entry.get("address")
+    if isinstance(addr, str) and addr.strip():
+        return addr.strip()
+    machine = entry.get("machine")
+    machine_str = machine.strip() if isinstance(machine, str) and machine.strip() and machine.strip().lower() != "local" else None
+    tid = entry.get("id")
+    if isinstance(tid, str) and tid.strip():
+        tid_str = tid.strip()
+        if "/" in tid_str or not machine_str:
+            return tid_str
+        return f"{machine_str}/{tid_str}"
+    name = entry.get("name")
+    if isinstance(name, str) and name.strip() and machine_str:
+        return f"{machine_str}/{name.strip()}"
+    return None
+
+
+def _is_live_terminal(entry: dict[str, Any]) -> bool:
+    state = entry.get("state")
+    if isinstance(state, str):
+        return state.strip().lower() == "live"
+    return not bool(entry.get("finished"))
+
+
+def _resolve_from_terminals(target: str, terminals: list[dict[str, Any]]) -> str | None:
+    for entry in terminals:
+        addr = _terminal_address(entry)
+        if addr == target:
+            return addr
+    matches = [entry for entry in terminals if entry.get("name") == target]
+    if not matches:
+        return None
+    live = [entry for entry in matches if _is_live_terminal(entry)]
+    chosen = live[0] if live else matches[0]
+    return _terminal_address(chosen)
+
+
+def _state_address_fallback(root: Path | None, target: str) -> str | None:
+    if root is None:
+        return None
+    data, _ = read_state(root)
+    if data is None:
+        return None
+    for session in data.get("sessions") or []:
+        if not isinstance(session, dict) or session.get("address") != target:
+            continue
+        hc_addr = session.get("hc_address")
+        if isinstance(hc_addr, str) and hc_addr.strip():
+            return hc_addr.strip()
+        machine = session.get("machine")
+        if isinstance(machine, str) and machine.strip():
+            return f"{machine.strip()}/{target}"
+    return None
+
+
+def resolve_herdr_addresses(
+    targets: list[str],
+    runner: Runner | None = None,
+    root: Path | None = None,
+    dry_run: bool = False,
+) -> list[str]:
+    """Resolve bare session names (including remote `--on <machine>` sessions) to addressable herdr targets."""
+    if not targets:
+        return []
+    if dry_run:
+        return [t if "/" in t else (_state_address_fallback(root, t) or t) for t in targets]
+    if all("/" in t for t in targets):
+        return list(targets)
+    run = runner or _default_runner
+    env = {**os.environ, "MSYS_NO_PATHCONV": "1"}
+    code, stdout, _ = run(["hc", "ls", "--all", "--json"], env)
+    terminals = _extract_terminals(stdout) if code == 0 and stdout else None
+    resolved: list[str] = []
+    for target in targets:
+        if "/" in target:
+            resolved.append(target)
+            continue
+        found = _resolve_from_terminals(target, terminals) if terminals is not None else None
+        resolved.append(found or _state_address_fallback(root, target) or target)
+    return resolved
+
+
+def _capture_remote_address(outputs: list[str], machine: str | None) -> str | None:
+    if not machine:
+        return None
+    pattern = re.compile(rf"(?<![A-Za-z0-9_/-])({re.escape(machine)}/[A-Za-z0-9][A-Za-z0-9_-]*)")
+    for text in outputs:
+        match = pattern.search(text)
+        if match:
+            return match.group(1)
+    return None
 
 
 def plan_send(platform: str, address: str, text: str) -> list[Step]:
@@ -500,7 +622,8 @@ def check_spec_flag(root: Path, spec: str | None) -> None:
 
 
 def register_session(root: Path, name: str, role: str, worktree: str, spec: str | None,
-                     account: dict[str, Any] | None) -> str:
+                     account: dict[str, Any] | None, machine: str | None = None,
+                     hc_address: str | None = None) -> str:
     """record a spawned session in .yunstack/state.json (an entry with the same name is replaced).
  The spawn already happened, so nothing here fails it: a missing, unreadable, invalid or read-only state.json,
  or a --spec that is not one of its specs (changed since check_spec_flag), is left as it is with a note to add
@@ -520,6 +643,10 @@ def register_session(root: Path, name: str, role: str, worktree: str, spec: str 
     entry = {"spec": spec, "role": role, "address": name, "branch": branch,
              "account": account["id"] if account else "預設",
              "started_at": dt.datetime.now(dt.timezone.utc).astimezone().isoformat(timespec="seconds")}
+    if machine:
+        entry["machine"] = machine
+    if hc_address:
+        entry["hc_address"] = hc_address
     data["sessions"] = [s for s in data["sessions"] if s["address"] != name] + [entry]
     if not os.access(path, os.W_OK):  # POSIX lets os.replace swap out a read-only file; Windows does not
         return f"[WARN] {path} 是唯讀，{skipped}"
@@ -536,12 +663,21 @@ def register_session(root: Path, name: str, role: str, worktree: str, spec: str 
     return f"已登記 {name}（{role}，帳號 {entry['account']}）進 {path}"
 
 
-def _default_runner(argv: list[str], env: dict[str, str]) -> tuple[int, str, str]:
-    result = subprocess.run(argv, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace")
+def _default_runner(argv: list[str], env: dict[str, str], stdin_text: str | None = None) -> tuple[int, str, str]:
+    result = subprocess.run(
+        argv,
+        input=stdin_text,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
     return result.returncode, result.stdout, result.stderr
 
 
-def execute(steps: list[Step], runner: Runner = _default_runner, dry_run: bool = False, out: TextIO | None = None) -> int:
+def execute(steps: list[Step], runner: Runner = _default_runner, dry_run: bool = False,
+            out: TextIO | None = None, captured: list[str] | None = None) -> int:
     out = out or sys.stdout
     # A Git Bash child (e.g. `hc run -- bash`) would rewrite `/c` into `C:/` without this.
     env = {**os.environ, "MSYS_NO_PATHCONV": "1"}
@@ -556,10 +692,35 @@ def execute(steps: list[Step], runner: Runner = _default_runner, dry_run: bool =
                     print(trust_folder(*payload), file=out)
                 except (PlatformError, OSError, ValueError) as exc:  # still spawn; the user answers the prompt
                     print(f"[WARN] 沒加信任（{exc}）：分頁會問要不要信任 {payload[1]}，請手動按同意", file=out)
+        elif kind == "remote_prep":
+            if dry_run:
+                extra = f"（含主 repo {payload['main_repo']}）" if payload.get("main_repo") else ""
+                print(
+                    f"會在派工前為遠端 {payload['machine']} 補齊 {payload['worktree']}{extra} 的寫入權限、git safe.directory 與 Antigravity 信任清單",
+                    file=out,
+                )
+            else:
+                try:
+                    module = _load_multi_account()
+                    for note in module.prepare_remote_workspace(
+                        machine=payload["machine"],
+                        worktree=payload["worktree"],
+                        main_repo=payload.get("main_repo"),
+                        user=payload.get("user"),
+                        trust_file=payload.get("trust_file"),
+                        runner=runner,
+                        env=env,
+                    ):
+                        print(note, file=out)
+                except (PlatformError, OSError, ValueError) as exc:
+                    print(f"[FAIL] {exc}", file=out)
+                    return 2
         elif dry_run:
             print(shlex.join(payload), file=out)
         else:
             code, stdout, stderr = runner(payload, env)
+            if captured is not None and stdout:
+                captured.append(stdout)
             if stdout:
                 print(stdout.rstrip(), file=out)
             if stderr:
@@ -585,16 +746,28 @@ def _role(root: Path, role_name: str, index: int = 1) -> tuple[dict[str, Any], d
     return role, load_engine(role["engine"])
 
 
-def _pick_account(root: Path, engine: dict[str, Any]) -> dict[str, Any] | None:
-    """Optional add-on hook: only with .yunstack/accounts.local.yaml does extras/multi-account pick
- the Claude account; the core itself never reads accounts or tokens (constitution)."""
-    path = root / ACCOUNTS_CONFIG
-    if engine["name"] != "claude" or not path.is_file():
-        return None
+def _load_multi_account() -> Any:
     spec = importlib.util.spec_from_file_location("multi_account", MULTI_ACCOUNT)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return module.pick_for_spawn(path)  # ValueError (停派) when every account is at its threshold
+    return module
+
+
+def _pick_account(root: Path, engine: dict[str, Any], role: dict[str, Any] | None = None,
+                  on: str | None = None, runner: Runner | None = None) -> dict[str, Any] | None:
+    """Optional add-on hook: only with .yunstack/accounts.local.yaml does extras/multi-account pick
+ the account; the core itself never reads accounts or tokens (constitution)."""
+    path = root / ACCOUNTS_CONFIG
+    if engine["name"] not in ("claude", "antigravity") or not path.is_file():
+        return None
+    module = _load_multi_account()
+    return module.pick_for_spawn(
+        path,
+        engine=engine["name"],
+        model=(role or {}).get("model"),
+        on=on,
+        runner=runner,
+    )  # ValueError (停派) when every account is at its threshold
 
 
 def _session_addresses(root: Path) -> list[str]:
@@ -663,28 +836,38 @@ def main(argv: list[str] | None = None, runner: Runner = _default_runner) -> int
             check_spec_flag(root, args.spec)  # before anything starts
             role, engine = _role(root, args.role, args.index)
             check_task_file(args.task, args.worktree)
-            account = _pick_account(root, engine) if platform == "herdr" else None
+            account = _pick_account(root, engine, role=role, on=args.on, runner=runner) if platform == "herdr" else None
+            effective_on = args.on or (account.get("on") if account else None)
             runtime = load_valid_config(project_root=root)["runtime"]
             name = args.name or _terminal_name(args.role, args.task)
             steps = plan_spawn(platform, args.role, role, engine, args.task, args.worktree, args.needs, name,
                                args.on, account, runtime.get("autocompact_tokens"),
                                runtime.get("auto_trust_worktree", True), main_repo(args.worktree))
-            code = execute(steps, runner=runner, dry_run=args.dry_run)
+            captured: list[str] = []
+            code = execute(steps, runner=runner, dry_run=args.dry_run, captured=captured)
             if code == 0 and platform == "herdr" and not args.dry_run:
-                print(register_session(root, name, args.role, args.worktree, args.spec, account))
+                hc_addr = _capture_remote_address(captured, effective_on)
+                print(register_session(root, name, args.role, args.worktree, args.spec, account,
+                                       machine=effective_on, hc_address=hc_addr))
             return code
         elif args.action == "wait_any":
             steps = plan_wait_any(platform, args.bg, args.timeout)
             if platform == "herdr" and not args.dry_run:
                 return wait_herdr(steps[0][1], runner=runner)
         elif args.action == "read":
-            steps = plan_read(platform, args.address, args.lines)
+            target = resolve_herdr_addresses([args.address], runner=runner, root=root, dry_run=args.dry_run)[0] if platform == "herdr" else args.address
+            steps = plan_read(platform, target, args.lines)
         elif args.action == "send":
-            steps = plan_send(platform, args.address, args.text)
+            target = resolve_herdr_addresses([args.address], runner=runner, root=root, dry_run=args.dry_run)[0] if platform == "herdr" else args.address
+            steps = plan_send(platform, target, args.text)
         elif args.action == "broadcast":
-            steps = plan_broadcast(platform, _session_addresses(root), args.text)
+            addrs = _session_addresses(root)
+            if platform == "herdr":
+                addrs = resolve_herdr_addresses(addrs, runner=runner, root=root, dry_run=args.dry_run)
+            steps = plan_broadcast(platform, addrs, args.text)
         elif args.action == "archive":
-            steps = plan_archive(platform, args.address)
+            target = resolve_herdr_addresses([args.address], runner=runner, root=root, dry_run=args.dry_run)[0] if platform == "herdr" else args.address
+            steps = plan_archive(platform, target)
         elif args.action == "rotate":
             role, engine = _role(root, "coordinator")
             runtime = load_valid_config(project_root=root)["runtime"]
@@ -694,7 +877,8 @@ def main(argv: list[str] | None = None, runner: Runner = _default_runner) -> int
             if platform != "herdr":
                 print(f"{platform} 平台由使用者轉告新對話已回「{TAKEOVER_WORD}」")
                 return 0
-            read_argv = plan_read(platform, args.address)[0][1]
+            target = resolve_herdr_addresses([args.address], runner=runner, root=root, dry_run=args.dry_run)[0]
+            read_argv = plan_read(platform, target)[0][1]
             if args.dry_run:
                 return execute([("run", read_argv)], dry_run=True)
             code, screen, err = runner(read_argv, {**os.environ, "MSYS_NO_PATHCONV": "1"})

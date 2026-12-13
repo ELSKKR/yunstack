@@ -6,12 +6,13 @@ Usage:
 from __future__ import annotations
 
 import json
+import os
 import platform
 import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -32,6 +33,57 @@ from tools.workflow_config import (
 )
 
 CommandRunner = Callable[[list[str]], tuple[int, str, str]]
+
+HERDR_APP_INSTALL_CMD = {
+    "windows": 'powershell -NoProfile -Command "irm https://releases.herdr.dev/app/install.ps1 | iex"',
+    "macos": "curl -fsSL https://releases.herdr.dev/app/install.sh | sh",
+    "linux": "curl -fsSL https://releases.herdr.dev/app/install.sh | sh",
+}
+
+
+def _detect_os_key() -> str:
+    sys_name = platform.system().lower()
+    if sys_name.startswith("win"):
+        return "windows"
+    if sys_name == "darwin":
+        return "macos"
+    return "linux"
+
+
+def detect_herdr_app(
+    target_os: str | None = None,
+    which: Callable[[str], str | None] = shutil.which,
+    home: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    app_dirs: tuple[Path, ...] | None = None,
+) -> str | None:
+    """Detect whether the Herdr desktop app is installed locally without launching it."""
+    os_key = target_os or _detect_os_key()
+    env_map = os.environ if env is None else env
+    user_home = Path.home() if home is None else home
+
+    found = which("herdr-app")
+    if found:
+        return found
+
+    candidates: list[Path] = []
+    if os_key == "windows":
+        local_app = env_map.get("LOCALAPPDATA")
+        if local_app:
+            candidates.append(Path(local_app) / "Programs" / "herdr-app" / "herdr-app.exe")
+        candidates.append(user_home / "AppData" / "Local" / "Programs" / "herdr-app" / "herdr-app.exe")
+    elif os_key == "macos":
+        roots = (Path("/Applications"),) if app_dirs is None else app_dirs
+        candidates.extend(root / "Herdr.app" for root in roots)
+        candidates.append(user_home / "Applications" / "Herdr.app")
+    else:
+        candidates.append(user_home / ".local" / "bin" / "herdr-app")
+        candidates.append(user_home / ".local" / "share" / "herdr-app")
+
+    for path in candidates:
+        if path.exists():
+            return str(path)
+    return None
 
 
 def _default_runner(cmd: list[str]) -> tuple[int, str, str]:
@@ -172,6 +224,8 @@ def run_doctor(
     level: int = 1,
     runner: CommandRunner = _default_runner,
     engines_dir: Path = ENGINES_DIR,
+    herdr_app_detector: Callable[[], str | None] | None = None,
+    target_os: str | None = None,
 ) -> dict[str, Any]:
     """Run tiered diagnostics (Level 1 MVP / Level 2 Herdr / Level 3 Dual-Engine)."""
     root = Path(project_root) if project_root else Path.cwd()
@@ -293,6 +347,22 @@ def run_doctor(
 
     # Level 1: project copies of modules
     checks.extend(_module_copies(root))
+
+    # Herdr desktop app check (advisory WARN when absent, never FAIL)
+    os_key = target_os or _detect_os_key()
+    app_path = herdr_app_detector() if herdr_app_detector is not None else detect_herdr_app(target_os=os_key)
+    if app_path:
+        checks.append(_record("herdr-app", "OK", f"已安裝 Herdr 桌面 App（{app_path}）"))
+    else:
+        install_cmd = HERDR_APP_INSTALL_CMD.get(os_key, HERDR_APP_INSTALL_CMD["linux"])
+        checks.append(
+            _record(
+                "herdr-app",
+                "WARN",
+                "尚未安裝 Herdr 桌面 App（會一併安裝 herdr-core）",
+                f"執行官方安裝指令：{install_cmd}",
+            )
+        )
 
     # Level 2: Herdr CLI
     if level >= 2:

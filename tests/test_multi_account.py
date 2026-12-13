@@ -405,5 +405,401 @@ class TestCompliance(unittest.TestCase):
                 self.assertNotIn(word, text, path.name)
 
 
+def agy_tsv(*entries):
+    """Build tab-separated four-column `agy usage` output."""
+    lines = []
+    for group, five_rem, five_reset, week_rem, week_reset in entries:
+        lines.append(f"{group}\tFive Hour Limit Remaining\t{five_rem}%\t{five_reset}")
+        lines.append(f"{group}\tWeekly Limit Remaining\t{week_rem}%\t{week_reset}")
+    return "\n".join(lines) + "\n"
+
+
+def utc_iso(ts):
+    import datetime as dt
+    return dt.datetime.fromtimestamp(ts, tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class TestAntigravityQuotaAndPicking(unittest.TestCase):
+    """Parse local and remote `agy usage` TSV output and pick the right Antigravity account."""
+
+    def _agy_config_yaml(self):
+        return (
+            "antigravity:\n"
+            "  main:\n"
+            "    five_hour_min_remaining: 10\n"
+            "  gem2:\n"
+            "    on: gem2\n"
+            "    user: gem2\n"
+            "    five_hour_min_remaining: 10\n"
+        )
+
+    def test_parses_tsv_matches_role_model_group_and_ignores_non_gemini(self):
+        five_reset = utc_iso(NOW + 3600)
+        week_reset = utc_iso(NOW + 3.5 * DAY)
+        raw = (
+            "Model Group\tLimit\tRemaining\tReset Time\n"
+            f"Claude Sonnet 4.5\tFive Hour Limit Remaining\t5%\t{five_reset}\n"
+            f"Claude Sonnet 4.5\tWeekly Limit Remaining\t5%\t{week_reset}\n"
+            + agy_tsv(
+                ("Gemini 4 Carbon", 90, five_reset, 40, week_reset),
+                ("Gemini 4 Neon", 80, five_reset, 80, week_reset),
+            )
+        )
+        groups = ma.parse_agy_usage(raw)
+        self.assertEqual(sorted(groups), ["Gemini 4 Carbon", "Gemini 4 Neon"])
+
+        row_neon = ma.evaluate_agy(
+            {"id": "main", "on": None, "user": None, "five_hour_min_remaining": 10, "week_min_remaining": 0, "trust_file": None},
+            raw,
+            NOW,
+            model="neon",
+        )
+        self.assertEqual(row_neon["group"], "Gemini 4 Neon")
+        self.assertEqual(row_neon["status"], ma.USABLE)
+        self.assertAlmostEqual(row_neon["week"], 20.0)
+        self.assertAlmostEqual(row_neon["pace"], -30.0)
+
+        # Unmatched model falls back to the lowest-remaining Gemini group (Carbon: 40% vs Neon: 80%)
+        row_fallback = ma.evaluate_agy(
+            {"id": "main", "on": None, "user": None, "five_hour_min_remaining": 10, "week_min_remaining": 0, "trust_file": None},
+            raw,
+            NOW,
+            model="gemini-9-unknown",
+        )
+        self.assertEqual(row_fallback["group"], "Gemini 4 Carbon")
+        self.assertAlmostEqual(row_fallback["week_rem"], 40.0)
+
+    def test_five_hour_below_10_percent_blocked_but_10_percent_usable(self):
+        five_reset = utc_iso(NOW + 1800)
+        week_reset = utc_iso(NOW + 3.5 * DAY)
+        acct = {"id": "main", "on": None, "user": None, "five_hour_min_remaining": 10, "week_min_remaining": 0, "trust_file": None}
+        low = ma.evaluate_agy(acct, agy_tsv(("Gemini 4 Neon", 9.9, five_reset, 90, week_reset)), NOW, model="neon")
+        at_ten = ma.evaluate_agy(acct, agy_tsv(("Gemini 4 Neon", 10, five_reset, 90, week_reset)), NOW, model="neon")
+        self.assertEqual(low["status"], ma.AT_THRESHOLD)
+        self.assertAlmostEqual(low["resets_at"], NOW + 1800)
+        self.assertEqual(at_ten["status"], ma.USABLE)
+
+    def test_blank_reset_time_100_percent_is_slowest_and_non_100_is_not_counted(self):
+        five_reset = utc_iso(NOW + 3600)
+        week_reset = utc_iso(NOW + 1.0 * DAY)  # 6/7 week gone -> pace = 0 - 85.7% = -85.7%
+        acct_main = {"id": "main", "on": None, "user": None, "five_hour_min_remaining": 10, "week_min_remaining": 0, "trust_file": None}
+        acct_gem2 = {"id": "gem2", "on": "gem2", "user": "gem2", "five_hour_min_remaining": 10, "week_min_remaining": 0, "trust_file": None}
+
+        # main has started timer (100% remaining, 1 day left); gem2 is untouched (100% remaining, blank reset) -> gem2 wins as slowest
+        row_main = ma.evaluate_agy(acct_main, agy_tsv(("Gemini 4 Neon", 100, five_reset, 100, week_reset)), NOW, model="neon")
+        row_gem2 = ma.evaluate_agy(acct_gem2, agy_tsv(("Gemini 4 Neon", 100, "", 100, "")), NOW, model="neon")
+        best, _ = ma.choose([row_main, row_gem2])
+        self.assertEqual(best["id"], "gem2")
+
+        # Tie between two untouched 100%-blank accounts follows config order
+        row_main_blank = ma.evaluate_agy(acct_main, agy_tsv(("Gemini 4 Neon", 100, "", 100, "")), NOW, model="neon")
+        best_tie, _ = ma.choose([row_main_blank, row_gem2])
+        self.assertEqual(best_tie["id"], "main")
+
+        # Non-100% with blank reset time -> incomplete reading -> NOT_COUNTED
+        row_incomplete = ma.evaluate_agy(acct_main, agy_tsv(("Gemini 4 Neon", 80, five_reset, 80, "")), NOW, model="neon")
+        self.assertEqual(row_incomplete["status"], ma.NOT_COUNTED)
+
+    def test_picks_remote_gem2_via_fake_runner_and_stops_when_all_exhausted(self):
+        five_soon = utc_iso(NOW + 900)
+        five_later = utc_iso(NOW + 3600)
+        week_reset = utc_iso(NOW + 3.5 * DAY)
+        seen = []
+
+        def runner_pick(argv, env):
+            seen.append(argv)
+            if argv == ["agy", "usage"]:
+                return (0, agy_tsv(("Gemini 4 Neon", 5, five_later, 70, week_reset)), "")
+            if argv == ["hc", "exec", "--on", "gem2", "--", "agy", "usage"]:
+                return (0, agy_tsv(("Gemini 4 Neon", 80, five_later, 90, week_reset)), "")
+            raise AssertionError(f"unexpected argv: {argv}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "accounts.local.yaml"
+            cfg.write_text(self._agy_config_yaml(), encoding="utf-8")
+            picked = ma.pick_for_spawn(cfg, now=NOW, engine="antigravity", model="neon", runner=runner_pick)
+            self.assertEqual(picked["id"], "gem2")
+            self.assertEqual(picked["on"], "gem2")
+            self.assertIn(["agy", "usage"], seen)
+            self.assertIn(["hc", "exec", "--on", "gem2", "--", "agy", "usage"], seen)
+
+            # All exhausted: main has blank reset time (unreadable), gem2 resets in 900s -> stop dispatch with earliest reset
+            def runner_all_exhausted(argv, env):
+                if argv == ["agy", "usage"]:
+                    return (0, agy_tsv(("Gemini 4 Neon", 5, "", 60, week_reset)), "")
+                if argv == ["hc", "exec", "--on", "gem2", "--", "agy", "usage"]:
+                    return (0, agy_tsv(("Gemini 4 Neon", 0, five_soon, 80, week_reset)), "")
+                raise AssertionError(f"unexpected argv: {argv}")
+
+            with self.assertRaises(ValueError) as ctx:
+                ma.pick_for_spawn(cfg, now=NOW, engine="antigravity", model="neon", runner=runner_all_exhausted)
+            msg = str(ctx.exception)
+            self.assertTrue(msg.startswith("停派"), msg)
+            self.assertIn("main", msg)
+            self.assertIn("刷新時間讀不到", msg)
+            self.assertIn("gem2", msg)
+            self.assertIn(f"最早刷新時間 {ma.iso_time(NOW + 900)}", msg)
+            self.assertIn("mode.wake_at", msg)
+
+
+class TestRemoteWorkspacePrerequisites(unittest.TestCase):
+    """Remote account dispatch prepares ACL, git safe.directory, and agy trust idempotently and fail-closed."""
+
+    def test_prepares_worktree_and_linked_main_repo_without_touching_parents(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            parent = Path(tmp).resolve()
+            wt = parent / "proj-009"
+            main_dir = parent / "proj"
+            wt.mkdir()
+            (main_dir / ".git").mkdir(parents=True)
+            calls = []
+            written = {}
+
+            def runner(argv, env, stdin=None):
+                calls.append((argv, stdin))
+                if argv == ["icacls", str(wt)]:
+                    return (0, f"{wt} BUILTIN\\Administrators:(OI)(CI)(F)\n", "")
+                if argv == ["icacls", str(wt), "/grant", "gem2:(OI)(CI)M"]:
+                    return (0, "processed 1 files\n", "")
+                if argv == ["icacls", str(main_dir / ".git")]:
+                    return (0, f"{main_dir / '.git'} BUILTIN\\Administrators:(OI)(CI)(F)\n", "")
+                if argv == ["icacls", str(main_dir / ".git"), "/grant", "gem2:(OI)(CI)RX"]:
+                    return (0, "processed 1 files\n", "")
+                if argv == ["hc", "exec", "--on", "gem2", "--", "git", "config", "--global", "--get-all", "safe.directory"]:
+                    return (1, "", "")
+                if argv[:9] == ["hc", "exec", "--on", "gem2", "--", "git", "config", "--global", "--add"] and argv[9] == "safe.directory":
+                    return (0, "", "")
+                if argv == ["hc", "file", "read", "--on", "gem2", ".gemini/antigravity-cli/settings.json"]:
+                    return (0, json.dumps({"model": "neon", "trustedWorkspaces": []}), "")
+                if argv == ["hc", "file", "write", "--on", "gem2", ".gemini/antigravity-cli/settings.json"]:
+                    written["settings"] = json.loads(stdin)
+                    return (0, "", "")
+                raise AssertionError(f"unexpected argv: {argv}")
+
+            notes = ma.prepare_remote_workspace(
+                machine="gem2",
+                worktree=str(wt),
+                main_repo=str(main_dir),
+                user="gem2",
+                runner=runner,
+                is_windows=True,
+            )
+            self.assertTrue(notes)
+            # Parent folder must never be granted or added
+            for argv, _ in calls:
+                self.assertNotIn(str(parent), argv)
+                self.assertNotIn(parent.as_posix(), argv)
+            self.assertIn((["icacls", str(wt), "/grant", "gem2:(OI)(CI)M"], None), calls)
+            self.assertIn((["icacls", str(main_dir / ".git"), "/grant", "gem2:(OI)(CI)RX"], None), calls)
+            self.assertIn((["hc", "exec", "--on", "gem2", "--", "git", "config", "--global", "--add", "safe.directory", wt.as_posix()], None), calls)
+            self.assertIn((["hc", "exec", "--on", "gem2", "--", "git", "config", "--global", "--add", "safe.directory", main_dir.as_posix()], None), calls)
+            self.assertEqual(written["settings"]["model"], "neon")
+            self.assertEqual(written["settings"]["trustedWorkspaces"], [str(wt), str(main_dir)])
+
+    def test_idempotent_skips_already_configured_items(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            wt = (Path(tmp) / "wt").resolve()
+            wt.mkdir()
+            calls = []
+
+            def runner(argv, env, stdin=None):
+                calls.append(argv)
+                if argv == ["icacls", str(wt)]:
+                    return (0, f"{wt} HOST\\gem2:(OI)(CI)(M)\n", "")
+                if argv == ["hc", "exec", "--on", "gem2", "--", "git", "config", "--global", "--get-all", "safe.directory"]:
+                    return (0, wt.as_posix() + "\n", "")
+                if argv == ["hc", "file", "read", "--on", "gem2", ".gemini/antigravity-cli/settings.json"]:
+                    return (0, json.dumps({"trustedWorkspaces": [str(wt)]}), "")
+                raise AssertionError(f"should not write already-configured item: {argv}")
+
+            ma.prepare_remote_workspace(machine="gem2", worktree=str(wt), user="gem2", runner=runner, is_windows=True)
+            self.assertEqual(len(calls), 3)
+
+    def test_aborts_with_failed_item_and_reason_when_any_prerequisite_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            wt = (Path(tmp) / "wt").resolve()
+            wt.mkdir()
+
+            # 1. ACL failure
+            with self.assertRaises(ValueError) as ctx1:
+                ma.prepare_remote_workspace(
+                    machine="gem2", worktree=str(wt), user="gem2", is_windows=True,
+                    runner=lambda argv, env, stdin=None: (5, "", "access denied"),
+                )
+            self.assertIn("寫入權限", str(ctx1.exception))
+            self.assertIn("access denied", str(ctx1.exception))
+
+            # 2. git safe.directory failure
+            def fail_git(argv, env, stdin=None):
+                if argv[0] == "icacls":
+                    return (0, f"{wt} HOST\\gem2:(OI)(CI)(M)\n", "")
+                return (128, "", "git config failed")
+
+            with self.assertRaises(ValueError) as ctx2:
+                ma.prepare_remote_workspace(machine="gem2", worktree=str(wt), user="gem2", is_windows=True, runner=fail_git)
+            self.assertIn("safe.directory", str(ctx2.exception))
+            self.assertIn("git config failed", str(ctx2.exception))
+
+            # 3. agy trust list failure (corrupt JSON)
+            def fail_trust(argv, env, stdin=None):
+                if argv[0] == "icacls":
+                    return (0, f"{wt} HOST\\gem2:(OI)(CI)(M)\n", "")
+                if argv[:2] == ["hc", "exec"]:
+                    return (0, wt.as_posix() + "\n", "")
+                if argv[:3] == ["hc", "file", "read"]:
+                    return (0, "{broken json", "")
+                raise AssertionError(argv)
+
+            with self.assertRaises(ValueError) as ctx3:
+                ma.prepare_remote_workspace(machine="gem2", worktree=str(wt), user="gem2", is_windows=True, runner=fail_trust)
+            self.assertIn("信任", str(ctx3.exception))
+
+            # 4. missing settings.json on fresh remote user initializes it; machine-not-found fails closed
+            written = {}
+
+            def fresh_remote(argv, env, stdin=None):
+                if argv[0] == "icacls":
+                    return (0, f"{wt} HOST\\gem2:(OI)(CI)(M)\n", "")
+                if argv[:2] == ["hc", "exec"]:
+                    return (0, wt.as_posix() + "\n", "")
+                if argv[:3] == ["hc", "file", "read"]:
+                    return (3, "", '{"error":{"kind":"not_found","message":"no such file"}}')
+                if argv[:3] == ["hc", "file", "write"]:
+                    written["data"] = json.loads(stdin)
+                    return (0, "", "")
+                raise AssertionError(argv)
+
+            ma.prepare_remote_workspace(machine="gem2", worktree=str(wt), user="gem2", is_windows=True, runner=fresh_remote)
+            self.assertEqual(written["data"]["trustedWorkspaces"], [str(wt)])
+
+            def machine_missing(argv, env, stdin=None):
+                if argv[0] == "icacls":
+                    return (0, f"{wt} HOST\\gem2:(OI)(CI)(M)\n", "")
+                if argv[:2] == ["hc", "exec"]:
+                    return (0, wt.as_posix() + "\n", "")
+                if argv[:3] == ["hc", "file", "read"]:
+                    return (3, "", "machine 'gem2' not found")
+                raise AssertionError(argv)
+
+            with self.assertRaises(ValueError) as ctx4:
+                ma.prepare_remote_workspace(machine="gem2", worktree=str(wt), user="gem2", is_windows=True, runner=machine_missing)
+            self.assertIn("信任", str(ctx4.exception))
+
+    def test_agy_config_validation_and_unreadable_quota_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_cases = (
+                ("antigravity: {}\n", "antigravity"),
+                ("antigravity:\n  a/b:\n    on: gem2\n", "a/b"),
+                ("antigravity:\n  a:\n    five_hour_min_remaining: 0\n", "five_hour_min_remaining"),
+                ("antigravity:\n  a:\n    week_min_remaining: 100\n", "week_min_remaining"),
+                ("antigravity:\n  a:\n    extra_field: 1\n", "extra_field"),
+            )
+            for text, expected in bad_cases:
+                cfg = Path(tmp) / "accounts.local.yaml"
+                cfg.write_text(text, encoding="utf-8")
+                with self.assertRaises(ValueError, msg=text) as ctx:
+                    ma.load_config(cfg)
+                self.assertIn(expected, str(ctx.exception))
+
+            # Unreadable remote quota falls back cleanly when local is exhausted
+            cfg = Path(tmp) / "accounts.local.yaml"
+            cfg.write_text("antigravity:\n  main:\n  gem2:\n    on: gem2\n", encoding="utf-8")
+            reset = utc_iso(NOW + 3600)
+
+            def runner(argv, env):
+                if argv == ["agy", "usage"]:
+                    return (0, agy_tsv(("Gemini 4 Carbon", 5, reset, 50, utc_iso(NOW + 3 * DAY))), "")
+                return (1, "", "remote offline")
+
+            picked = ma.pick_for_spawn(cfg, now=NOW, engine="antigravity", model="gemini-4-carbon-high", runner=runner)
+            self.assertEqual(picked["id"], "gem2")
+            self.assertIn(ma.NOT_COUNTED, picked["note"])
+
+    def test_invoke_runner_rejects_two_arg_runner_when_stdin_text_is_required(self):
+        called = []
+
+        def two_arg_runner(argv, env):
+            called.append(argv)
+            return (0, "", "")
+
+        with self.assertRaises(ValueError):
+            ma._invoke_runner(
+                two_arg_runner,
+                ["hc", "file", "write", "--on", "gem2", ".gemini/antigravity-cli/settings.json"],
+                {},
+                stdin_text='{"trustedWorkspaces": ["C:\\\\wt"]}\n',
+            )
+        self.assertEqual(called, [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            wt = (Path(tmp) / "wt").resolve()
+            wt.mkdir()
+            prep_calls = []
+
+            def two_arg_prep_runner(argv, env):
+                prep_calls.append(argv)
+                if argv[0] == "icacls":
+                    return (0, f"{wt} HOST\\gem2:(OI)(CI)(M)\n", "")
+                if argv[:2] == ["hc", "exec"]:
+                    return (0, wt.as_posix() + "\n", "")
+                if argv[:3] == ["hc", "file", "read"]:
+                    return (0, json.dumps({"trustedWorkspaces": []}), "")
+                raise AssertionError(f"must not call write without stdin_text: {argv}")
+
+            with self.assertRaises(ValueError):
+                ma.prepare_remote_workspace(
+                    machine="gem2", worktree=str(wt), user="gem2", runner=two_arg_prep_runner, is_windows=True
+                )
+            self.assertFalse(any(c[:3] == ["hc", "file", "write"] for c in prep_calls))
+
+    def test_platform_ctl_default_runner_forwards_stdin_text_even_as_main(self):
+        from unittest import mock
+        import tools.platform_ctl as pctl
+
+        fake_proc = mock.Mock(returncode=0, stdout="ok", stderr="")
+        with mock.patch.object(pctl.subprocess, "run", return_value=fake_proc) as mock_run:
+            orig_module = pctl._default_runner.__module__
+            try:
+                pctl._default_runner.__module__ = "__main__"
+                code, out, err = ma._invoke_runner(
+                    pctl._default_runner,
+                    ["hc", "file", "write", "--on", "gem2", ".gemini/antigravity-cli/settings.json"],
+                    {"MSYS_NO_PATHCONV": "1"},
+                    stdin_text='{"trustedWorkspaces": ["C:\\\\wt"]}\n',
+                )
+            finally:
+                pctl._default_runner.__module__ = orig_module
+        self.assertEqual((code, out, err), (0, "ok", ""))
+        mock_run.assert_called_once()
+        self.assertEqual(mock_run.call_args.kwargs.get("input"), '{"trustedWorkspaces": ["C:\\\\wt"]}\n')
+
+    def test_agy_non_numeric_null_and_bool_thresholds_fail_cleanly_with_exit_2(self):
+        import io
+        from contextlib import redirect_stdout
+
+        bad_cases = (
+            ("antigravity:\n  a:\n    five_hour_min_remaining: null\n", "five_hour_min_remaining"),
+            ("antigravity:\n  a:\n    five_hour_min_remaining: true\n", "five_hour_min_remaining"),
+            ("antigravity:\n  a:\n    five_hour_min_remaining: abc\n", "five_hour_min_remaining"),
+            ("antigravity:\n  a:\n    week_min_remaining: null\n", "week_min_remaining"),
+            ("antigravity:\n  a:\n    week_min_remaining: false\n", "week_min_remaining"),
+            ("antigravity:\n  a:\n    week_min_remaining: xyz\n", "week_min_remaining"),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "accounts.local.yaml"
+            for text, field in bad_cases:
+                with self.subTest(text=text.strip()):
+                    cfg.write_text(text, encoding="utf-8")
+                    with self.assertRaises(ValueError) as ctx:
+                        ma.load_config(cfg)
+                    self.assertIn(field, str(ctx.exception))
+                    buf = io.StringIO()
+                    with redirect_stdout(buf):
+                        code = ma.main(["pick", "--config", str(cfg), "--engine", "antigravity"])
+                    self.assertEqual(code, 2, buf.getvalue())
+                    self.assertIn("[FAIL]", buf.getvalue())
+                    self.assertIn(field, buf.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

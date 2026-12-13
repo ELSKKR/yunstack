@@ -944,5 +944,422 @@ class TestWaitAuthFalsePositiveFilter(unittest.TestCase):
         self.assertIn("t17: idle (done)", out)
 
 
+class TestRemoteSessionResolution(unittest.TestCase):
+    """Resolve remote herdr session names across read, archive, send, broadcast, and takeover."""
+
+    def _project(self, tmp, state_data=None):
+        root = Path(tmp)
+        (root / ".yunstack").mkdir()
+        (root / ".yunstack" / "workflow.yaml").write_text("preset: personal-app\n", encoding="utf-8")
+        if state_data is not None:
+            (root / ".yunstack" / "state.json").write_text(json.dumps(state_data, ensure_ascii=False), encoding="utf-8")
+        return root
+
+    def _run(self, root, args, runner):
+        from contextlib import redirect_stdout
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = main(["--project", str(root), "--platform", "herdr", *args], runner=runner)
+        return code, out.getvalue()
+
+    def test_read_resolves_remote_session_name_via_hc_ls(self):
+        calls = []
+        ls_payload = json.dumps([
+            {"id": "t3", "address": "gem2/t3", "name": "implementer-009", "machine": "gem2", "state": "live"},
+        ])
+
+        def runner(argv, env):
+            calls.append(argv)
+            if argv[:2] == ["hc", "ls"]:
+                return (0, ls_payload, "")
+            if argv == ["hc", "read", "gem2/t3", "--lines", "80"]:
+                return (0, "remote screen output\n", "")
+            raise AssertionError(f"unexpected argv: {argv}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            code, out = self._run(self._project(tmp), ["read", "implementer-009", "--lines", "80"], runner)
+        self.assertEqual(code, 0, out)
+        self.assertIn("remote screen output", out)
+        self.assertIn(["hc", "read", "gem2/t3", "--lines", "80"], calls)
+
+    def test_archive_resolves_remote_name_prefers_live_and_labels_then_kills(self):
+        calls = []
+        ls_payload = json.dumps({
+            "terminals": [
+                {"id": "t1", "name": "implementer-009", "machine": "gem2", "state": "finished"},
+                {"id": "t5", "name": "implementer-009", "machine": "gem2", "state": "live"},
+            ]
+        })
+
+        def runner(argv, env):
+            calls.append(argv)
+            if argv[:2] == ["hc", "ls"]:
+                return (0, ls_payload, "")
+            if argv in (["hc", "label", "gem2/t5", "archived=1"], ["hc", "kill", "gem2/t5"]):
+                return (0, "", "")
+            raise AssertionError(f"unexpected argv: {argv}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            code, out = self._run(self._project(tmp), ["archive", "implementer-009"], runner)
+        self.assertEqual(code, 0, out)
+        self.assertIn(["hc", "label", "gem2/t5", "archived=1"], calls)
+        self.assertIn(["hc", "kill", "gem2/t5"], calls)
+        self.assertFalse(any("rm" in c for c in calls))
+
+    def test_send_broadcast_and_takeover_resolve_remote_session_names(self):
+        from tests.test_state_ctl import VALID
+
+        ls_payload = json.dumps([
+            {"id": "t2", "name": "implementer-001-login", "state": "live"},
+            {"id": "t3", "address": "gem2/t3", "name": "implementer-remote", "machine": "gem2", "state": "live"},
+            {"id": "t8", "address": "gem2/t8", "name": "coord-remote", "machine": "gem2", "state": "live"},
+        ])
+        state = json.loads(json.dumps(VALID))
+        state["sessions"].append({
+            "spec": "001-login",
+            "role": "reviewer_bugs",
+            "address": "implementer-remote",
+            "branch": "feat/001-login",
+        })
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._project(tmp, state)
+
+            # send
+            send_calls = []
+
+            def send_runner(argv, env):
+                send_calls.append(argv)
+                if argv[:2] == ["hc", "ls"]:
+                    return (0, ls_payload, "")
+                return (0, "", "")
+
+            code, out = self._run(root, ["send", "implementer-remote", "繼續"], send_runner)
+            self.assertEqual(code, 0, out)
+            self.assertIn(["hc", "send", "gem2/t3", "繼續"], send_calls)
+
+            # broadcast (queries hc ls once and routes both local and remote)
+            bcast_calls = []
+
+            def bcast_runner(argv, env):
+                bcast_calls.append(argv)
+                if argv[:2] == ["hc", "ls"]:
+                    return (0, ls_payload, "")
+                return (0, "", "")
+
+            code, out = self._run(root, ["broadcast", "切到 sleep"], bcast_runner)
+            self.assertEqual(code, 0, out)
+            self.assertEqual(sum(1 for c in bcast_calls if c[:2] == ["hc", "ls"]), 1, bcast_calls)
+            self.assertIn(["hc", "send", "gem2/t3", "切到 sleep"], bcast_calls)
+            self.assertTrue(
+                ["hc", "send", "t2", "切到 sleep"] in bcast_calls
+                or ["hc", "send", "implementer-001-login", "切到 sleep"] in bcast_calls,
+                bcast_calls,
+            )
+
+            # takeover
+            tk_calls = []
+
+            def tk_runner(argv, env):
+                tk_calls.append(argv)
+                if argv[:2] == ["hc", "ls"]:
+                    return (0, ls_payload, "")
+                if argv == ["hc", "read", "gem2/t8", "--lines", "200"]:
+                    return (0, "巡檢完畢\n✦ 已接管\n", "")
+                raise AssertionError(f"unexpected argv: {argv}")
+
+            code, out = self._run(root, ["takeover", "coord-remote"], tk_runner)
+            self.assertEqual(code, 0, out)
+            self.assertIn(["hc", "read", "gem2/t8", "--lines", "200"], tk_calls)
+
+    def test_falls_back_to_state_json_hc_address_when_hc_ls_fails(self):
+        from tests.test_state_ctl import VALID
+
+        state = json.loads(json.dumps(VALID))
+        state["sessions"].append({
+            "spec": "001-login",
+            "role": "implementer",
+            "address": "impl-gem2",
+            "branch": "feat/001-login",
+            "machine": "gem2",
+            "hc_address": "gem2/t11",
+        })
+        calls = []
+
+        def runner(argv, env):
+            calls.append(argv)
+            if argv[:2] == ["hc", "ls"]:
+                return (1, "", "ls unavailable")
+            if argv == ["hc", "read", "gem2/t11", "--lines", "200"]:
+                return (0, "ok from fallback\n", "")
+            raise AssertionError(f"unexpected argv: {argv}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            code, out = self._run(self._project(tmp, state), ["read", "impl-gem2"], runner)
+        self.assertEqual(code, 0, out)
+        self.assertIn("ok from fallback", out)
+        self.assertIn(["hc", "read", "gem2/t11", "--lines", "200"], calls)
+
+    def test_spawn_on_remote_records_machine_and_hc_address_in_state(self):
+        from tests.test_state_ctl import VALID
+        from tools.state_ctl import validate_state
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_repo(Path(tmp) / "repo", feature="feat/002-export")
+            (root / ".yunstack").mkdir()
+            (root / ".yunstack" / "workflow.yaml").write_text("preset: personal-app\n", encoding="utf-8")
+            (root / ".yunstack" / "roles.yaml").write_text(roles_yaml(VALID_ROLES), encoding="utf-8")
+            state_file = root / ".yunstack" / "state.json"
+            state_file.write_text(json.dumps(VALID, ensure_ascii=False), encoding="utf-8")
+            (root / "task.md").write_text("做事\n", encoding="utf-8")
+
+            code, out = self._run(
+                root,
+                ["spawn", "--role", "implementer", "--task", "task.md", "--worktree", str(root), "--on", "gem2", "--name", "impl-gem2"],
+                runner=lambda argv, env: (0, "gem2/t12\n", ""),
+            )
+            self.assertEqual(code, 0, out)
+            saved = json.loads(state_file.read_text(encoding="utf-8"))
+            self.assertEqual(validate_state(saved), [])
+            entry = next(s for s in saved["sessions"] if s["address"] == "impl-gem2")
+            self.assertEqual(entry.get("machine"), "gem2")
+            self.assertEqual(entry.get("hc_address"), "gem2/t12")
+
+    def test_local_bare_id_never_matches_remote_terminal_with_same_id(self):
+        # Remote gem2/t3 appears before local t3: bare "t3" must resolve to local "t3", never "gem2/t3"
+        ls_both = json.dumps([
+            {"id": "t3", "address": "gem2/t3", "name": "impl-remote", "machine": "gem2", "state": "live"},
+            {"id": "t3", "name": "impl-local", "state": "live"},
+        ])
+        calls_both = []
+
+        def runner_both(argv, env):
+            calls_both.append(argv)
+            if argv[:2] == ["hc", "ls"]:
+                return (0, ls_both, "")
+            if argv == ["hc", "read", "t3", "--lines", "200"]:
+                return (0, "local screen\n", "")
+            raise AssertionError(f"unexpected argv: {argv}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            code, out = self._run(self._project(tmp), ["read", "t3"], runner_both)
+        self.assertEqual(code, 0, out)
+        self.assertIn(["hc", "read", "t3", "--lines", "200"], calls_both)
+
+        # Only remote gem2/t3 exists: bare "t3" must NOT hijack remote gem2/t3; remote needs "gem2/t3" or name
+        ls_remote_only = json.dumps([
+            {"id": "t3", "address": "gem2/t3", "name": "impl-remote", "machine": "gem2", "state": "live"},
+        ])
+        calls_remote_only = []
+
+        def runner_remote_only(argv, env):
+            calls_remote_only.append(argv)
+            if argv[:2] == ["hc", "ls"]:
+                return (0, ls_remote_only, "")
+            if argv in (["hc", "label", "t3", "archived=1"], ["hc", "kill", "t3"],
+                        ["hc", "read", "gem2/t3", "--lines", "200"]):
+                return (0, "", "")
+            raise AssertionError(f"unexpected argv: {argv}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = self._project(tmp)
+            code, out = self._run(proj, ["archive", "t3"], runner_remote_only)
+            self.assertEqual(code, 0, out)
+            self.assertIn(["hc", "kill", "t3"], calls_remote_only)
+            self.assertNotIn(["hc", "kill", "gem2/t3"], calls_remote_only)
+
+            code2, out2 = self._run(proj, ["read", "gem2/t3"], runner_remote_only)
+            self.assertEqual(code2, 0, out2)
+            code3, out3 = self._run(proj, ["read", "impl-remote"], runner_remote_only)
+            self.assertEqual(code3, 0, out3)
+            self.assertIn(["hc", "read", "gem2/t3", "--lines", "200"], calls_remote_only)
+
+
+class TestAgyMultiAccountSpawn(unittest.TestCase):
+    """Automatic Antigravity account picking, stop-dispatch, explicit --on respect, and remote prep integration."""
+
+    def _setup_project(self, tmp, with_accounts=True):
+        root = Path(tmp) / "proj"
+        (root / ".yunstack").mkdir(parents=True)
+        (root / ".yunstack" / "workflow.yaml").write_text("preset: personal-app\n", encoding="utf-8")
+        roles = {**VALID_ROLES, "implementer": {"engine": "antigravity", "model": "neon", "effort": "high"}}
+        (root / ".yunstack" / "roles.yaml").write_text(roles_yaml(roles), encoding="utf-8")
+        (root / "task.md").write_text("實作任務\n", encoding="utf-8")
+        if with_accounts:
+            (root / ".yunstack" / "accounts.local.yaml").write_text(
+                "antigravity:\n"
+                "  main:\n"
+                "    five_hour_min_remaining: 10\n"
+                "  gem2:\n"
+                "    on: gem2\n"
+                "    user: gem2\n"
+                "    five_hour_min_remaining: 10\n",
+                encoding="utf-8",
+            )
+        return root
+
+    def _spawn(self, root, runner, *extra):
+        from contextlib import redirect_stdout
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = main(
+                ["--project", str(root), "--platform", "herdr", "spawn", "--role", "implementer",
+                 "--task", "task.md", "--worktree", str(root), *extra],
+                runner=runner,
+            )
+        return code, out.getvalue()
+
+    def test_auto_picks_gem2_runs_remote_prep_and_spawns_with_on_gem2(self):
+        calls = []
+        reset = "2099-12-20T00:00:00Z"
+
+        def runner(argv, env, stdin=None):
+            calls.append(argv)
+            if argv == ["agy", "usage"]:
+                return (0, f"Gemini 4 Neon\tFive Hour Limit Remaining\t5%\t{reset}\nGemini 4 Neon\tWeekly Limit Remaining\t80%\t{reset}\n", "")
+            if argv == ["hc", "exec", "--on", "gem2", "--", "agy", "usage"]:
+                return (0, f"Gemini 4 Neon\tFive Hour Limit Remaining\t90%\t{reset}\nGemini 4 Neon\tWeekly Limit Remaining\t90%\t{reset}\n", "")
+            if argv[0] == "icacls":
+                return (0, f"{argv[1]} HOST\\gem2:(OI)(CI)(M)\n", "")
+            if argv[:2] == ["hc", "exec"] and "safe.directory" in argv:
+                return (0, Path(argv[-1] if "--add" in argv else ".").as_posix() + "\n" if "--add" not in argv else "", "")
+            if argv[:3] == ["hc", "file", "read"]:
+                return (0, json.dumps({"trustedWorkspaces": []}), "")
+            if argv[:3] == ["hc", "file", "write"]:
+                return (0, "", "")
+            if argv[:2] == ["hc", "run"]:
+                return (0, "gem2/t20\n", "")
+            if argv[:2] == ["hc", "exec"] and "test" in argv:
+                return (0, "", "")
+            raise AssertionError(f"unexpected argv: {argv}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._setup_project(tmp, with_accounts=True)
+            code, out = self._spawn(root, runner)
+        self.assertEqual(code, 0, out)
+        run_cmds = [c for c in calls if c[:2] == ["hc", "run"]]
+        self.assertEqual(len(run_cmds), 1, calls)
+        self.assertIn("--on", run_cmds[0])
+        self.assertEqual(run_cmds[0][run_cmds[0].index("--on") + 1], "gem2")
+        self.assertIn("account=gem2", run_cmds[0])
+        # Remote trust write happened before hc run
+        write_idx = next(i for i, c in enumerate(calls) if c[:3] == ["hc", "file", "write"])
+        run_idx = next(i for i, c in enumerate(calls) if c[:2] == ["hc", "run"])
+        self.assertLess(write_idx, run_idx)
+
+    def test_all_agy_accounts_exhausted_stops_dispatch_with_nonzero_and_no_hc_run(self):
+        calls = []
+        reset_a = "2099-12-20T02:00:00Z"
+        reset_b = "2099-12-20T01:00:00Z"
+
+        def runner(argv, env, stdin=None):
+            calls.append(argv)
+            if argv == ["agy", "usage"]:
+                return (0, f"Gemini 4 Neon\tFive Hour Limit Remaining\t5%\t{reset_a}\nGemini 4 Neon\tWeekly Limit Remaining\t80%\t{reset_a}\n", "")
+            if argv == ["hc", "exec", "--on", "gem2", "--", "agy", "usage"]:
+                return (0, f"Gemini 4 Neon\tFive Hour Limit Remaining\t0%\t{reset_b}\nGemini 4 Neon\tWeekly Limit Remaining\t80%\t{reset_b}\n", "")
+            raise AssertionError(f"unexpected argv: {argv}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._setup_project(tmp, with_accounts=True)
+            code, out = self._spawn(root, runner)
+        self.assertNotEqual(code, 0, out)
+        self.assertIn("停派", out)
+        self.assertIn("mode.wake_at", out)
+        self.assertFalse(any(c[:2] == ["hc", "run"] for c in calls))
+
+    def test_explicit_on_flag_is_respected_and_not_overridden_by_auto_pick(self):
+        calls = []
+
+        def runner(argv, env, stdin=None):
+            calls.append(argv)
+            if argv[0] == "icacls":
+                return (0, f"{argv[1]} HOST\\gem2:(OI)(CI)(M)\n", "")
+            if argv[:2] == ["hc", "exec"] and "safe.directory" in argv:
+                return (0, "", "")
+            if argv[:2] == ["hc", "exec"] and "test" in argv:
+                return (0, "", "")
+            if argv[:3] == ["hc", "file", "read"]:
+                return (0, json.dumps({"trustedWorkspaces": []}), "")
+            if argv[:3] == ["hc", "file", "write"]:
+                return (0, "", "")
+            if argv[:2] == ["hc", "run"]:
+                return (0, "gem2/t21\n", "")
+            raise AssertionError(f"unexpected argv (should not auto-query agy usage when --on is explicit): {argv}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._setup_project(tmp, with_accounts=True)
+            code, out = self._spawn(root, runner, "--on", "gem2")
+        self.assertEqual(code, 0, out)
+        self.assertNotIn(["agy", "usage"], calls)
+        self.assertTrue(any(c[:3] == ["hc", "file", "write"] for c in calls), calls)
+        run_cmds = [c for c in calls if c[:2] == ["hc", "run"]]
+        self.assertEqual(run_cmds[0][run_cmds[0].index("--on") + 1], "gem2")
+
+    def test_remote_prep_failure_aborts_spawn_before_hc_run(self):
+        calls = []
+        reset = "2099-12-20T00:00:00Z"
+
+        def runner(argv, env, stdin=None):
+            calls.append(argv)
+            if argv == ["agy", "usage"]:
+                return (0, f"Gemini 4 Neon\tFive Hour Limit Remaining\t5%\t{reset}\nGemini 4 Neon\tWeekly Limit Remaining\t80%\t{reset}\n", "")
+            if argv == ["hc", "exec", "--on", "gem2", "--", "agy", "usage"]:
+                return (0, f"Gemini 4 Neon\tFive Hour Limit Remaining\t90%\t{reset}\nGemini 4 Neon\tWeekly Limit Remaining\t90%\t{reset}\n", "")
+            if argv[0] == "icacls":
+                return (5, "", "access denied")
+            if argv[:2] == ["hc", "exec"] and "test" in argv:
+                return (1, "", "not writable")
+            if argv[0] == "setfacl":
+                return (1, "", "setfacl denied")
+            raise AssertionError(f"unexpected argv: {argv}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._setup_project(tmp, with_accounts=True)
+            code, out = self._spawn(root, runner)
+        self.assertNotEqual(code, 0, out)
+        self.assertIn("遠端前置補齊失敗", out)
+        self.assertFalse(any(c[:2] == ["hc", "run"] for c in calls))
+
+    def test_without_accounts_file_agy_spawn_is_unchanged(self):
+        calls = []
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._setup_project(tmp, with_accounts=False)
+            code, out = self._spawn(root, lambda argv, env: calls.append(argv) or (0, "", ""))
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][:2], ["hc", "run"])
+        self.assertNotIn("--on", calls[0])
+        self.assertNotIn("account=", " ".join(calls[0]))
+
+    def test_remote_spawn_uses_same_resolved_absolute_cwd_as_remote_prep(self):
+        rel_wt = "../wt-rel-009"
+        expected_abs = str(Path(rel_wt).resolve())
+        acct = {
+            "id": "gem2",
+            "note": "多帳號：選 gem2",
+            "prefix": [],
+            "on": "gem2",
+            "user": "gem2",
+            "trust_file": None,
+            "remote_prep": True,
+        }
+        steps = plan_spawn(
+            "herdr", "implementer", GEMINI, AGY, "specs/009/task.md", rel_wt, account=acct,
+        )
+        (prep_payload,) = [payload for kind, payload in steps if kind == "remote_prep"]
+        (run_argv,) = runs(steps)
+        cwd_arg = run_argv[run_argv.index("--cwd") + 1]
+        self.assertEqual(prep_payload["worktree"], expected_abs)
+        self.assertEqual(cwd_arg, expected_abs)
+
+        # Explicit --on without remote_prep also resolves relative worktree to absolute path
+        steps_explicit = plan_spawn(
+            "herdr", "implementer", GEMINI, AGY, "specs/009/task.md", rel_wt, on="gem2",
+        )
+        (explicit_argv,) = runs(steps_explicit)
+        self.assertEqual(explicit_argv[explicit_argv.index("--cwd") + 1], expected_abs)
+
+
 if __name__ == "__main__":
     unittest.main()

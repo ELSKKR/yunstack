@@ -185,7 +185,7 @@ class TestBootstrapWindowsPs1(unittest.TestCase):
 
             # Must list missing tools and Windows install commands
             self.assertIn("herdr", out)
-            self.assertIn("releases.herdr.dev/core/install.ps1", out)
+            self.assertIn("releases.herdr.dev/app/install.ps1", out)
             self.assertIn("gh", out)
             self.assertIn("GitHub.cli", out)
             self.assertIn("agy", out)
@@ -232,7 +232,7 @@ class TestBootstrapWindowsPs1(unittest.TestCase):
             self.assertEqual(called_tools, ["herdr", "gh", "agy"], f"應跳過已裝的 git/claude，失敗後繼續裝其餘工具：{calls}")
             self.assertTrue(all(c["os"] == "windows" for c in calls))
             self.assertIn("simulated install failure for herdr", out)
-            self.assertIn("releases.herdr.dev/core/install.ps1", out)
+            self.assertIn("releases.herdr.dev/app/install.ps1", out)
             self.assertTrue((project / ".yunstack" / "workflow.yaml").is_file())
             self.assertFalse((fake_home / ".claude").exists())
 
@@ -240,8 +240,8 @@ class TestBootstrapWindowsPs1(unittest.TestCase):
 class TestBootstrapCrossPlatformAndEdgeCases(unittest.TestCase):
     def test_macos_and_linux_parity_via_bootstrap_py(self):
         for target_os, expected_snippets in (
-            ("macos", ("brew install git", "releases.herdr.dev/core/install.sh", "brew install gh", "claude.ai/install.sh", "antigravity.google/cli/install.sh")),
-            ("linux", ("apt-get install -y git", "releases.herdr.dev/core/install.sh", "githubcli-archive-keyring.gpg", "claude.ai/install.sh", "antigravity.google/cli/install.sh")),
+            ("macos", ("brew install git", "releases.herdr.dev/app/install.sh", "brew install gh", "claude.ai/install.sh", "antigravity.google/cli/install.sh")),
+            ("linux", ("apt-get install -y git", "releases.herdr.dev/app/install.sh", "githubcli-archive-keyring.gpg", "claude.ai/install.sh", "antigravity.google/cli/install.sh")),
         ):
             with self.subTest(os=target_os), tempfile.TemporaryDirectory(prefix=f"yunstack-bs-{target_os}-") as tmp:
                 root = Path(tmp)
@@ -582,6 +582,24 @@ class TestShellScriptsLineEndings(unittest.TestCase):
             (root / "sub").mkdir()
             (root / "sub" / "bad.sh").write_bytes(b"#!/usr/bin/env bash\r\necho bad\r\n")
             self.assertEqual(_find_crlf_shell_scripts(root), ["sub/bad.sh"])
+
+
+class TestHerdrAppInstallUrls(unittest.TestCase):
+    """Herdr installation uses the official desktop app installer scripts across Windows, macOS, and Linux."""
+
+    def test_herdr_tool_spec_uses_official_app_install_scripts(self):
+        from tools.bootstrap import TOOL_SPECS
+
+        herdr = next(spec for spec in TOOL_SPECS if spec["name"] == "herdr")
+        win = herdr["install"]["windows"]
+        self.assertIn("https://releases.herdr.dev/app/install.ps1", win["manual"])
+        self.assertIn("https://releases.herdr.dev/app/install.ps1", " ".join(win["argv"]))
+        self.assertNotIn("releases.herdr.dev/core/", win["manual"])
+        for unix_os in ("macos", "linux"):
+            info = herdr["install"][unix_os]
+            self.assertIn("https://releases.herdr.dev/app/install.sh", info["manual"])
+            self.assertIn("https://releases.herdr.dev/app/install.sh", " ".join(info["argv"]))
+            self.assertNotIn("releases.herdr.dev/core/", info["manual"])
 
 
 if __name__ == "__main__":

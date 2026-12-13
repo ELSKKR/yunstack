@@ -43,7 +43,7 @@ description: 主 session 平常待的地方：照規格先後派工、等回報�
   - decision-rules 第 1、2 列：改寫成白話再問人，先說這題在決定什麼、選錯會怎樣，再用 `<平台> send` 回答。
   - 人不在時寫進 state.json 的 `questions`，跳去派不依賴它的規格。
   - 第 3 列「跨規格的程式介面」由主 session 決定並寫明理由；影響 2 份以上規格時，是問顧問的建議時機，但不強制。
-- **收尾**：implement 回報做完就走 ship；若實作者為 Antigravity（`agy`）於 linked worktree 沙盒中無法執行 `git`，維持 linked worktree 模式，主 session 先於主機在該 worktree 檢視變更、補跑沙盒受限的檢查（必要時重跑 `check_spec.py --collect` 與 `--stage post`）並代為 commit，取得 commit hash 後再銜接審查與 ship。子 session 驗收完用 `<平台> archive <位址>` 封存不刪，保留紀錄供日後查證，並從 `sessions` 移除。
+- **收尾**：implement 回報做完就走 ship；若實作者為 Antigravity（`agy`）於 linked worktree 沙盒中無法執行 `git`，或派駐於遠端 Windows 使用者帳號（`--on <遠端機器>`）因沙盒執行 Python 失敗（`-1073741502`）而無法自跑測試，維持 linked worktree 模式，由主 session 於主機在該 worktree 檢視變更、代跑測試（含 TDD 紅／綠燈驗證、`run_checks.py`、`check_spec.py --collect` 與 `--stage post`）並代為 commit，取得 commit hash 後再銜接審查與 ship。遠端 Windows 使用者帳號上的審查任務若同樣無法執行 Python，亦由主 session 在主機代跑重現或驗證指令。子 session 驗收完用 `<平台> archive <位址>` 封存不刪，保留紀錄供日後查證，並從 `sessions` 移除。
 - **換手**：看 `runtime.auto_handoff`。`true`：每份規格 ship 完（已合併或列進「等你測」）就交給 handoff 換主 session，不看上下文用量，讓每份規格都在乾淨脈絡裡協調。`false`：不自動換，ship 完只提醒人「可以換手」，人說換才交給 handoff。額度到門檻要等、人說要關機，不論開關都交給 handoff。
 - **額度用完**：還有帳號沒到門檻就換帳號派；全部到門檻（`platform_ctl.py spawn` 開了多帳號選配時會回停派、結束碼 2）時停派，把最早的刷新時間寫進 state.json 的叫醒時間，刷新後自動接著派、並叫卡在額度訊息的子 session 繼續，不等人，讓夜間或長時間開發能自動續跑。
 

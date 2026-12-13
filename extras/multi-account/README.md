@@ -1,12 +1,12 @@
 # 多帳號選配（extras/multi-account）
 
-派子 session 前，從幾個 Claude 帳號裡選一個來跑，並用那個帳號啟動。
+派子 session 前，從多個 Claude Code 或 Antigravity（`agy`）帳號裡選一個來跑，並用那個帳號啟動。
 
 ## 免責聲明（先讀）
 
 - **這是選配**。yunstack 主核心不依賴它：沒有 `.yunstack/accounts.local.yaml` 時，`tools/platform_ctl.py` 的 spawn 行為完全不變。
-- 用多個訂閱帳號輪流跑 Claude Code，**可能違反 Anthropic 的服務條款（Terms of Service，使用規定）或使用政策**。要不要用由你決定；因此造成的停權或其他後果，**風險由使用者自負**。使用前請自己讀過並遵守你所用服務的條款。
-- 它**不讀、不抽取、不傳送任何 OAuth token（登入憑證）**。用量只讀它自己的狀態列寫入器寫下的檔案。
+- 用多個訂閱帳號輪流跑 Claude Code 或 Antigravity，**可能違反對應服務的服務條款（Terms of Service，使用規定）或使用政策**。要不要用由你決定；因此造成的停權或其他後果，**風險由使用者自負**。使用前請自己讀過並遵守你所用服務的條款。
+- 它**不讀、不抽取、不傳送任何 OAuth token（登入憑證）**。Claude 用量只讀狀態列寫入器留下的檔案；Antigravity 用量直接呼叫官方 `agy usage`（遠端透過 `hc exec --on <機器> -- agy usage`）。
 
 ## 它做的三件事
 
@@ -31,9 +31,20 @@
 
 - 不做額度看板；你現有的看板照用。
 - 不讀登入憑證，不向任何網站查用量。
-- 只管 `claude` 引擎；Gemini 等其他引擎不選帳號，照原本的指令派。
+- 只管設定檔裡有列的 `claude`（`accounts:`）與 `antigravity`（`antigravity:`）引擎；未列出該引擎段或呼叫者明確指定 `--on <機器>` 時不覆蓋原本的派工目標。
 - `rotate`（起新主 session）不經過選帳號。
 - 已經在跑的 session 不換帳號；只在派新 session 時選一次。
+
+## Antigravity 雙帳號與遠端前置補齊
+
+在 `.yunstack/accounts.local.yaml` 加上 `antigravity:` 段即可啟用 Antigravity 自動選帳號（見 `accounts.example.yaml`）：
+
+- **額度解析與挑選**：本機呼叫 `agy usage`、遠端呼叫 `hc exec --on <機器> -- agy usage`，解析 tab 分隔四欄中的 Gemini 額度；先對齊該崗位模型所屬群組，對不上時取剩餘最低的 Gemini 群組。5 小時剩餘低於 10%（可設定 `five_hour_min_remaining`）不派，其餘挑週進度最慢，同分照設定檔順序；重置時間空白時，剩餘 100% 視為週進度最慢，非 100%（且未耗盡）走未計入規則。全部不可派時停派（非 0 結束碼）並輸出各帳號原因、重置時間與最早重置時間供寫入 `mode.wake_at`。
+- **遠端前置補齊**：派工至遠端帳號前自動檢查並只針對該次派工工作資料夾補齊三項前置（已具備不重複寫入，任一失敗即中止派工並回報失敗項目）：
+  1. 該使用者的工作資料夾寫入權限（linked worktree 時主 repo 的 `.git` 另補讀取權限，不授權任何上層資料夾）。
+  2. 該使用者的 `git config --global --add safe.directory`（linked worktree 時含主 repo）。
+  3. 該使用者的 Antigravity 信任清單（`~/.gemini/antigravity-cli/settings.json` 的 `trustedWorkspaces`，透過 `hc file read`／`write` 寫入）。
+- **跨 Windows 使用者沙盒限制**：若遠端 Windows 使用者帳號的 Antigravity 沙盒執行 Python 出現 `-1073741502`（`STATUS_DLL_INIT_FAILED`），實作與審查任務由主 session 在主機代跑測試、驗證與收證。
 
 ## 設定步驟
 

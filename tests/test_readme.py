@@ -63,6 +63,18 @@ class TestReadmeConstraints(unittest.TestCase):
         self.assertIn("agy plugin install", paste)
         self.assertNotIn("<yunstack>", text, "README.md 不應依賴未解釋的 <yunstack> 佔位符")
 
+    def test_paste_to_ai_defaults_to_install_tools_while_manual_default_unchanged(self):
+        text = README_MD.read_text(encoding="utf-8")
+        paste = text.split("```text", 1)[1].split("```", 1)[0]
+        self.assertIn("bootstrap.ps1 -Project . -InstallTools", paste)
+        self.assertIn("bootstrap.sh --project . --install-tools", paste)
+
+        manual_default = text.split("### 第一層：預設模式", 1)[1].split("### 第二層：全裝模式", 1)[0]
+        self.assertIn("bootstrap.ps1\" -Project .", manual_default)
+        self.assertIn("bootstrap.sh --project .", manual_default)
+        self.assertNotIn("-InstallTools", manual_default)
+        self.assertNotIn("--install-tools", manual_default)
+
 
 if __name__ == "__main__":
     unittest.main()
