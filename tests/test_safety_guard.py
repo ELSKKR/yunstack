@@ -1,4 +1,5 @@
 """Tests for the PreToolUse safety hook (rules): the minefield fixture plus switches and wiring."""
+import atexit
 import json
 import os
 import shutil
@@ -16,6 +17,16 @@ REPO = Path(__file__).resolve().parent.parent
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "minefield"
 HOOK = REPO / "hooks" / "safety_guard.py"
 
+_REPO_TEMPLATES: dict[str, tempfile.TemporaryDirectory] = {}
+
+
+def _cleanup_repo_templates() -> None:
+    while _REPO_TEMPLATES:
+        _REPO_TEMPLATES.popitem()[1].cleanup()
+
+
+atexit.register(_cleanup_repo_templates)
+
 
 def make_repo(root: Path, branch: str) -> Path:
     """A real git repo with one commit on main, checked out on `branch`, wearing the minefield workflow.yaml."""
@@ -26,12 +37,21 @@ def make_repo(root: Path, branch: str) -> Path:
     return root
 
 
+def _repo_template(branch: str) -> str:
+    if branch not in _REPO_TEMPLATES:
+        folder = tempfile.TemporaryDirectory()
+        make_repo(Path(folder.name), branch)
+        _REPO_TEMPLATES[branch] = folder
+    return _REPO_TEMPLATES[branch].name
+
+
 class RepoCase(unittest.TestCase):
     branch = "feat/x"
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
-        self.repo = make_repo(Path(self._tmp.name), self.branch)
+        self.repo = Path(self._tmp.name) / "repo"
+        shutil.copytree(_repo_template(self.branch), self.repo)
         self.safety, _ = load_safety(self.repo)
 
     def tearDown(self):
@@ -263,12 +283,34 @@ class TestNoGitFallback(RepoCase):
 class TestHookProcess(RepoCase):
     """Feed the real PreToolUse JSON to the hook as Claude Code does: exit 2 + stderr blocks, exit 0 allows."""
 
-    def run_hook(self, payload, raw=None):
+    def run_hook_subprocess(self, payload, raw=None):
         env = {**os.environ, "CLAUDE_PROJECT_DIR": str(self.repo)}
         return subprocess.run(
             [sys.executable, str(HOOK)], input=raw if raw is not None else json.dumps(payload),
             capture_output=True, text=True, encoding="utf-8", env=env, timeout=60,
         )
+
+    def run_hook(self, payload, raw=None):
+        """Run hooks.safety_guard.main() in-process with identical stdin/stdout/stderr/exit-code contract."""
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        from types import SimpleNamespace
+        from hooks import safety_guard as sg
+
+        text = raw if raw is not None else json.dumps(payload)
+        out, err = io.StringIO(), io.StringIO()
+        code = 0
+        with (
+            mock.patch.dict(os.environ, {"CLAUDE_PROJECT_DIR": str(self.repo)}),
+            mock.patch.object(sys, "stdin", io.StringIO(text)),
+            redirect_stdout(out),
+            redirect_stderr(err),
+        ):
+            try:
+                sg.main()
+            except SystemExit as exc:
+                code = exc.code if isinstance(exc.code, int) else 1
+        return SimpleNamespace(returncode=code, stdout=out.getvalue(), stderr=err.getvalue())
 
     def payload(self, command, tool="Bash"):
         return {
@@ -277,7 +319,7 @@ class TestHookProcess(RepoCase):
         }
 
     def test_block_exits_2_with_reason_on_stderr(self):
-        done = self.run_hook(self.payload("git push origin main"))
+        done = self.run_hook_subprocess(self.payload("git push origin main"))
         self.assertEqual(done.returncode, 2)
         self.assertIn("block_direct_push_main", done.stderr)
 
@@ -358,6 +400,236 @@ class TestUnresolvedRmRewriteGuidance(unittest.TestCase):
             self.assertIn("展開", joined)
             self.assertIn("字面路徑", joined)
             self.assertEqual(check("rm -rf build", "bash", proj, proj, STRICT), [])
+
+
+class TestPipeExitCodeGuard(unittest.TestCase):
+    """Block unprotected `| tail` / `| head` pipelines that swallow failing exit codes, while allowing protected ones."""
+
+    def test_blocks_unprotected_pipe_tail_and_head_with_rewrite_guidance(self):
+        from hooks.safety_guard import STRICT, check
+
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp) / "proj"
+            proj.mkdir()
+            blocked_cmds = [
+                ("bash", "python tools/run_checks.py | tail -20"),
+                ("bash", "python tools/state_ctl.py validate | head -5"),
+                ("bash", "python -m unittest tests.test_cost | tail -n 10 && git commit -m x"),
+                ("bash", "pytest | tail -5"),
+                ("powershell", "python tools/run_checks.py | Select-Object -Last 20"),
+            ]
+            for shell, cmd in blocked_cmds:
+                with self.subTest(shell=shell, cmd=cmd):
+                    reasons = check(cmd, shell, proj, proj, STRICT)
+                    self.assertTrue(reasons, f"must block unprotected pipe: {cmd}")
+                    joined = "\n".join(reasons)
+                    self.assertTrue(
+                        any(hint in joined for hint in ("pipefail", "PIPESTATUS", "LASTEXITCODE", "--tail")),
+                        f"must include rewrite guidance: {joined}",
+                    )
+
+    def test_allows_exit_code_preserving_pipes_and_safe_inspection(self):
+        from hooks.safety_guard import STRICT, check
+
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp) / "proj"
+            proj.mkdir()
+            allowed_cmds = [
+                ("bash", "set -o pipefail; python tools/run_checks.py | tail -20"),
+                ("bash", "set -euo pipefail\npython -m unittest tests.test_cost | head -30"),
+                ("bash", "python tools/state_ctl.py validate | tail -5; exit ${PIPESTATUS[0]}"),
+                ("bash", "python tools/run_checks.py --tail 20"),
+                ("bash", "ls 2>&1 | head"),
+                ("powershell", "python tools/run_checks.py | Select-Object -Last 20; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }"),
+            ]
+            for shell, cmd in allowed_cmds:
+                with self.subTest(shell=shell, cmd=cmd):
+                    reasons = check(cmd, shell, proj, proj, STRICT)
+                    self.assertEqual(reasons, [], f"must not false-block: {cmd} -> {reasons}")
+
+    def test_blocks_bash_pipe_stderr_and_multistage_pipelines(self):
+        from hooks.safety_guard import STRICT, check
+
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp) / "proj"
+            proj.mkdir()
+            blocked_cmds = [
+                ("bash", "python tools/run_checks.py |& tail -20"),
+                ("bash", "python tools/state_ctl.py validate |& head -5"),
+                ("bash", "python tools/run_checks.py | grep FAIL | tail -20"),
+                ("bash", "python tools/run_checks.py | sort | head -10"),
+                ("bash", "python -m unittest tests.test_cost |& grep -v ok | sort | tail -5"),
+                ("bash", "cat input.txt | python tools/run_checks.py | tail -5"),
+                ("powershell", "python tools/run_checks.py | Select-String FAIL | Select-Object -Last 20"),
+            ]
+            for shell, cmd in blocked_cmds:
+                with self.subTest(shell=shell, cmd=cmd):
+                    reasons = check(cmd, shell, proj, proj, STRICT)
+                    self.assertTrue(reasons, f"must block unprotected pipe: {cmd}")
+
+            allowed_cmds = [
+                ("bash", "set -o pipefail; python tools/run_checks.py |& tail -20"),
+                ("bash", "set -o pipefail; python tools/run_checks.py | grep FAIL | tail -20"),
+                ("bash", "python tools/run_checks.py |& grep FAIL | tail -20; exit ${PIPESTATUS[0]}"),
+                ("bash", "ls 2>&1 | grep foo | sort | head -5"),
+            ]
+            for shell, cmd in allowed_cmds:
+                with self.subTest(shell=shell, cmd=cmd):
+                    reasons = check(cmd, shell, proj, proj, STRICT)
+                    self.assertEqual(reasons, [], f"must not false-block: {cmd} -> {reasons}")
+
+    def test_command_substitution_inherits_outer_pipefail_and_respects_order_and_scope(self):
+        from hooks.safety_guard import STRICT, check
+
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp)
+            allowed_cmds = [
+                "set -o pipefail; out=$(python tools/run_checks.py | tail -20)",
+                'set -o pipefail; echo "$(python tools/run_checks.py | head -5)"',
+                'set -o pipefail; out=$(echo "$(python tools/run_checks.py | tail -20)")',
+                "set -o pipefail; out=`python tools/run_checks.py | tail -20`",
+            ]
+            for cmd in allowed_cmds:
+                with self.subTest(allowed=cmd):
+                    reasons = check(cmd, "bash", proj, proj, STRICT)
+                    self.assertEqual(reasons, [], f"must inherit outer pipefail: {cmd} -> {reasons}")
+
+            blocked_cmds = [
+                "out=$(python tools/run_checks.py | tail -20); set -o pipefail",
+                "set -o pipefail; set +o pipefail; out=$(python tools/run_checks.py | tail -20)",
+                "set -o pipefail; out=$(set +o pipefail; python tools/run_checks.py | tail -20)",
+                "set -o pipefail; (set +o pipefail; out=$(python tools/run_checks.py | tail -20))",
+            ]
+            for cmd in blocked_cmds:
+                with self.subTest(blocked=cmd):
+                    reasons = check(cmd, "bash", proj, proj, STRICT)
+                    self.assertTrue(reasons, f"must still block unprotected substitution: {cmd}")
+
+    def test_parenthesized_subshell_piped_to_trunc_sink_is_blocked_and_abnormal_parens_safe(self):
+        from hooks.safety_guard import STRICT, check
+
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp)
+            blocked_cmds = [
+                "(python tools/run_checks.py) | tail -20",
+                "(cd sub && python tools/run_checks.py) | head -5",
+                "((python tools/run_checks.py)) | tail -20",
+                "(python tools/run_checks.py) |& tail -20",
+                "(python tools/run_checks.py) > out.log | tail -20",
+                "(set -o pipefail; python tools/run_checks.py) | tail -20",
+            ]
+            for cmd in blocked_cmds:
+                with self.subTest(blocked=cmd):
+                    reasons = check(cmd, "bash", proj, proj, STRICT)
+                    self.assertTrue(reasons, f"must block parenthesized pipe bypass: {cmd}")
+
+            allowed_cmds = [
+                "set -o pipefail; (python tools/run_checks.py) | tail -20",
+                "(ls) | tail -5",
+            ]
+            for cmd in allowed_cmds:
+                with self.subTest(allowed=cmd):
+                    reasons = check(cmd, "bash", proj, proj, STRICT)
+                    self.assertEqual(reasons, [], f"must not false-block: {cmd} -> {reasons}")
+
+            # Abnormal inputs: unmatched or empty parens / unclosed $( must never crash
+            self.assertEqual(check("() | tail -20", "bash", proj, proj, STRICT), [])
+            self.assertEqual(check(") | tail -20", "bash", proj, proj, STRICT), [])
+            self.assertTrue(check("(((python tools/run_checks.py) | tail -20", "bash", proj, proj, STRICT))
+            self.assertEqual(check("set -o pipefail; out=$(python tools/run_checks.py | tail -20", "bash", proj, proj, STRICT), [])
+
+    def test_parenthesized_group_checks_inner_pipestatus_and_lastexitcode(self):
+        from hooks.safety_guard import STRICT, check
+
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp)
+            allowed_cmds = [
+                ("bash", "(python tools/run_checks.py | tail -20; exit ${PIPESTATUS[0]})"),
+                ("bash", "(python tools/run_checks.py | head -10; rc=${PIPESTATUS[0]}; exit $rc)"),
+                ("bash", "((python tools/run_checks.py | tail -20; exit ${PIPESTATUS[0]}))"),
+                ("powershell", "(python tools/run_checks.py | Select-Object -Last 20; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE })"),
+            ]
+            for shell, cmd in allowed_cmds:
+                with self.subTest(allowed=cmd, shell=shell):
+                    reasons = check(cmd, shell, proj, proj, STRICT)
+                    self.assertEqual(reasons, [], f"must allow exit-code preserving group: {cmd} -> {reasons}")
+
+            blocked_cmds = [
+                ("bash", "(python tools/run_checks.py | tail -20); exit ${PIPESTATUS[0]}"),
+                ("bash", "((python tools/run_checks.py | tail -20); exit ${PIPESTATUS[0]})"),
+                ("powershell", "(python tools/run_checks.py | Select-Object -Last 20); exit $LASTEXITCODE"),
+            ]
+            for shell, cmd in blocked_cmds:
+                with self.subTest(blocked=cmd, shell=shell):
+                    reasons = check(cmd, shell, proj, proj, STRICT)
+                    self.assertTrue(reasons, f"must still block inner unprotected pipe when check is outside subshell: {cmd}")
+
+            # Abnormal inputs: unclosed paren / unclosed ${...} / empty nested parens must never crash
+            self.assertEqual(check("(python tools/run_checks.py | tail -20; exit ${PIPESTATUS[0]}", "bash", proj, proj, STRICT), [])
+            self.assertEqual(check("(python tools/run_checks.py | tail -20; exit ${PIPESTATUS[", "bash", proj, proj, STRICT), [])
+            self.assertEqual(check("(() | tail -20; exit ${PIPESTATUS[0]})", "bash", proj, proj, STRICT), [])
+
+    def test_brace_group_pipe_protection_pipefail_scope_and_abnormal_braces(self):
+        from hooks.safety_guard import STRICT, check
+
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp)
+            blocked_cmds = [
+                "{ python tools/run_checks.py; } | tail -20",
+                "{ cd sub && python tools/run_checks.py; } | head -5",
+                "{{ python tools/run_checks.py; }; } | tail -20",
+                "{ python tools/run_checks.py; } |& tail -20",
+                "{ python tools/run_checks.py; } > out.log | tail -20",
+                "{ set -o pipefail; python tools/run_checks.py; } | tail -20",
+                "set -o pipefail; { set +o pipefail; }; python tools/run_checks.py | tail -20",
+                "set -o pipefail; { set +o pipefail; python tools/run_checks.py | tail -20; }",
+                "python tools/run_checks.py | { tail -20; }",
+                "{ python tools/run_checks.py | tail -20; } | cat; exit ${PIPESTATUS[0]}",
+            ]
+            for cmd in blocked_cmds:
+                with self.subTest(blocked=cmd):
+                    reasons = check(cmd, "bash", proj, proj, STRICT)
+                    self.assertTrue(reasons, f"must block brace group pipe bypass: {cmd}")
+
+            allowed_cmds = [
+                "{ set -o pipefail; }; python tools/run_checks.py | tail -20",
+                "{ set -o pipefail; } && python tools/run_checks.py | tail -20",
+                "set -o pipefail; { python tools/run_checks.py; } | tail -20",
+                "{ python tools/run_checks.py; } | tail -20; exit ${PIPESTATUS[0]}",
+                "{ python tools/run_checks.py | tail -20; exit ${PIPESTATUS[0]}; }",
+                "{ python tools/run_checks.py | tail -20; }; exit ${PIPESTATUS[0]}",
+                "{ ls; } | tail -5",
+                "{ set -o pipefail; }; out=$(python tools/run_checks.py | tail -20)",
+            ]
+            for cmd in allowed_cmds:
+                with self.subTest(allowed=cmd):
+                    reasons = check(cmd, "bash", proj, proj, STRICT)
+                    self.assertEqual(reasons, [], f"must not false-block brace group: {cmd} -> {reasons}")
+
+            # Abnormal inputs: empty/unmatched/mismatched braces and parens must never crash
+            self.assertEqual(check("{ } | tail -20", "bash", proj, proj, STRICT), [])
+            self.assertEqual(check("} | tail -20", "bash", proj, proj, STRICT), [])
+            self.assertTrue(check("{{{python tools/run_checks.py} | tail -20", "bash", proj, proj, STRICT))
+            self.assertTrue(check("{(python tools/run_checks.py} | tail -20", "bash", proj, proj, STRICT))
+            self.assertTrue(check("{ echo a ) ; python tools/run_checks.py; } | tail -20", "bash", proj, proj, STRICT))
+
+
+    def test_brace_expansion_is_a_word_not_a_group(self):
+        from hooks.safety_guard import STRICT, check
+
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp)
+            for cmd in ["ls {src,tests} | tail -5", "find {tools,hooks} -name x | head -20",
+                        "echo file{1..3}.txt | tail -1"]:
+                with self.subTest(allowed=cmd):
+                    self.assertEqual(check(cmd, "bash", proj, proj, STRICT), [])
+            for cmd in ["python tools/run_checks.py {a,b} | tail -5", "{ python tools/run_checks.py {a,b}; } | tail -5"]:
+                with self.subTest(blocked=cmd):
+                    self.assertTrue(check(cmd, "bash", proj, proj, STRICT))
+            # Abnormal: unclosed or empty expansions must not crash
+            for cmd in ["ls {src,tests | tail -5", "ls {} | tail -5", "ls {,} | tail -5", "ls {a,{b,c}} | tail -5"]:
+                with self.subTest(abnormal=cmd):
+                    check(cmd, "bash", proj, proj, STRICT)
 
 
 if __name__ == "__main__":

@@ -209,6 +209,52 @@ class TestAntigravityContextUsage(unittest.TestCase):
             self.assertIn("掃了 1 份逐字稿", text2)
             self.assertIn("未計入", text2)
 
+    def test_since_window_excludes_older_milestone_reads_and_defaults_to_state_baseline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "proj"
+            (root / "skills" / "ship").mkdir(parents=True)
+            (root / "skills" / "implement").mkdir(parents=True)
+            (root / "skills" / "ship" / "SKILL.md").write_text("# ship\n", encoding="utf-8")
+            (root / "skills" / "implement" / "SKILL.md").write_text("# implement\n", encoding="utf-8")
+            (root / ".yunstack").mkdir()
+            (root / ".yunstack" / "state.json").write_text(
+                json.dumps({
+                    "milestone": {"name": "cur", "base_commit": "abc", "usage_baseline": "2026-12-10T00:00:00+08:00"},
+                    "mode": {"name": "default", "wake_at": None},
+                    "specs": [], "assumptions": [], "sessions": [], "questions": [], "decisions": [], "next_step": "ok",
+                }),
+                encoding="utf-8",
+            )
+            config = base / "claude"
+            folder = config / "projects" / project_key(root)
+            folder.mkdir(parents=True)
+            # Old milestone session read skills/ship/SKILL.md
+            (folder / "old-session.jsonl").write_text(
+                json.dumps({
+                    "uuid": "u-old", "timestamp": "2026-11-01T10:00:00+08:00",
+                    "message": {"content": [{"type": "tool_use", "name": "Read", "input": {"file_path": str(root / "skills" / "ship" / "SKILL.md")}}]},
+                }) + "\n",
+                encoding="utf-8",
+            )
+            # Current round session read skills/implement/SKILL.md
+            (folder / "cur-session.jsonl").write_text(
+                json.dumps({
+                    "uuid": "u-cur", "timestamp": "2026-12-14T10:00:00+08:00",
+                    "message": {"content": [{"type": "tool_use", "name": "Read", "input": {"file_path": str(root / "skills" / "implement" / "SKILL.md")}}]},
+                }) + "\n",
+                encoding="utf-8",
+            )
+            empty_agy = base / "empty-agy"
+            empty_agy.mkdir()
+            code, out = self._run_cli([
+                "--project", str(root), "--config-dir", str(config), "--agy-dir", str(empty_agy),
+            ])
+            self.assertEqual(code, 0, out)
+            self.assertIn("- skills/ship/SKILL.md", out)
+            self.assertNotIn("- skills/implement/SKILL.md", out)
+            self.assertIn("掃了 1 份", out)  # only the 1 in-window transcript, not the 0-record old file
+
 
 if __name__ == "__main__":
     unittest.main()

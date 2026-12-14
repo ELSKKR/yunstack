@@ -169,6 +169,18 @@ def _task_prompt(task: str, platform: str) -> str:
     return prompt
 
 
+SESSION_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+
+
+def validate_session_name(name: str) -> str:
+    """Validate an explicit herdr session name before account picking, trust edits, or remote prep."""
+    if not isinstance(name, str) or not SESSION_NAME_RE.fullmatch(name):
+        raise PlatformError(
+            f"不合法的 session 名稱 {name!r}：只能用 1–32 個小寫英數、- 與 _，且須以小寫英數開頭（例 implementer-001）"
+        )
+    return name
+
+
 def _terminal_name(role_name: str, task: str) -> str:
     """hc names: 1-32 of a-z 0-9 - _. Role plus the task's folder (the spec), e.g. implementer-001-login."""
     folder = Path(task).parent.name
@@ -222,6 +234,8 @@ def plan_spawn(platform: str, role_name: str, role: dict[str, Any], engine: dict
     """main_repo: the main repository when `worktree` is a linked git worktree (main_repo()); an engine with a
  trust_file trusts it too, so it reads the main repo's .git (the diff) without asking."""
     needs = list(needs)
+    if name is not None:
+        validate_session_name(name)
     _check_needs(engine, needs)
     prompt = _task_prompt(task, platform)
     if platform == "subagent":
@@ -310,6 +324,12 @@ ACTIVE_WORK_RE = re.compile(
     r"|\b(?:thinking|working|running\s+tests|executing)\b",
     re.I,
 )
+COMPLETED_WORK_RE = re.compile(
+    r"\[OK\]\s+\S+.*通過"
+    r"|已完成(?:交件|回報|實作|任務)"
+    r"|Ran\s+\d+\s+tests?\s+in\s+\d+(?:\.\d+)?s",
+    re.I,
+)
 
 
 def _tail_lines(screen: str, count: int = 15) -> list[str]:
@@ -325,6 +345,30 @@ def is_real_auth_block(screen: str) -> bool:
 def is_actively_working(screen: str) -> bool:
     """True when the terminal tail shows positive signs of active work (spinner, running status, interrupt hint)."""
     return any(ACTIVE_WORK_RE.search(line) for line in _tail_lines(screen))
+
+
+def is_completed_output(screen: str) -> bool:
+    """True when the terminal tail shows clear completion output without active work or auth prompts."""
+    tail = "\n".join(_tail_lines(screen, count=20))
+    return bool(COMPLETED_WORK_RE.search(tail))
+
+
+def classify_blocked_auth(screen: str | None, *, read_ok: bool = True, terminal_live: bool | None = None) -> dict[str, Any]:
+    """Classify a `blocked (auth)` signal fail-safely: real_auth_block | working | completed | uncertain.
+
+    Fail-safe rule: unreadable screen, real auth/trust prompts, or ambiguous static screens are NEVER false positives.
+    """
+    if not read_ok or not isinstance(screen, str) or not screen.strip():
+        return {"status": "uncertain", "false_positive": False, "action": "無法讀出畫面，不可當成誤報，請人工確認"}
+    if is_real_auth_block(screen):
+        return {"status": "real_auth_block", "false_positive": False, "action": "真實認證／授權或信任確認阻塞，請人工介入"}
+    if terminal_live is False:
+        return {"status": "completed", "false_positive": True, "action": "誤報：子 session 已結束（已完成待收件），可直接收件驗證"}
+    if is_actively_working(screen):
+        return {"status": "working", "false_positive": True, "action": "誤報：子 session 仍在工作中，繼續等待"}
+    if is_completed_output(screen):
+        return {"status": "completed", "false_positive": True, "action": "誤報：子 session 已完成待收件，可直接收件驗證"}
+    return {"status": "uncertain", "false_positive": False, "action": "畫面靜止且無法判讀，不可當成誤報，請人工確認"}
 
 
 def _blocked_auth_addresses(text: str) -> list[str]:
@@ -346,7 +390,7 @@ def _blocked_auth_addresses(text: str) -> list[str]:
 
 def wait_herdr(argv: list[str], runner: Runner | None = None, out: TextIO | None = None,
                max_false_auth: int = 20) -> int:
-    """Run `hc wait` and filter false-positive `blocked (auth)` wakes on actively working children.
+    """Run `hc wait` and auto-triage `blocked (auth)` wakes (working vs completed vs real auth block).
 
     Fail-safe: any real auth prompt, unreadable screen, or ambiguous static screen returns immediately."""
     out = out or sys.stdout
@@ -358,21 +402,108 @@ def wait_herdr(argv: list[str], runner: Runner | None = None, out: TextIO | None
         if code == 0 and BLOCKED_AUTH_RE.search(combined) and attempt < max_false_auth:
             addrs = _blocked_auth_addresses(combined)
             if addrs:
-                all_false = True
+                verdicts: list[tuple[str, dict[str, Any]]] = []
                 for addr in addrs:
                     r_code, screen, _ = run(["hc", "read", addr, "--lines", "40"], env)
-                    if r_code != 0 or is_real_auth_block(screen) or not is_actively_working(screen):
-                        all_false = False
-                        break
-                if all_false:
+                    verdicts.append((addr, classify_blocked_auth(screen, read_ok=(r_code == 0))))
+                if all(v["status"] == "working" for _, v in verdicts):
                     print(f"[INFO] 過濾 herdr 誤報 blocked (auth)（{'、'.join(addrs)} 仍在執行），繼續等待", file=out)
                     continue
+                completed_addrs = [a for a, v in verdicts if v["status"] == "completed"]
+                if completed_addrs and all(v["false_positive"] for _, v in verdicts):
+                    if stdout:
+                        print(stdout.rstrip(), file=out)
+                    print(
+                        f"[INFO] {'、'.join(completed_addrs)} 為誤報 blocked (auth)：目標子 session 已完成待收件，請直接收件並驗證",
+                        file=out,
+                    )
+                    return code
         if stdout:
             print(stdout.rstrip(), file=out)
         if stderr:
             print(stderr.rstrip(), file=out)
         return code
     return 0
+
+
+def triage_blocked_auth(
+    targets: list[str],
+    runner: Runner | None = None,
+    root: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Inspect one or more herdr targets after a `blocked (auth)` notification (including proactive push)."""
+    run = runner or _default_runner
+    env = {**os.environ, "MSYS_NO_PATHCONV": "1"}
+    ls_code, ls_stdout, _ = run(["hc", "ls", "--all", "--json"], env)
+    terminals = _extract_terminals(ls_stdout) if ls_code == 0 and ls_stdout else None
+
+    results: list[dict[str, Any]] = []
+    for raw in targets:
+        resolved = raw
+        terminal_live: bool | None = None
+        if terminals is not None:
+            matched_entry = next(
+                (e for e in terminals if _terminal_address(e) == raw),
+                None,
+            )
+            if matched_entry is None and "/" not in raw:
+                matches = [e for e in terminals if e.get("name") == raw]
+                if matches:
+                    live_matches = [e for e in matches if _is_live_terminal(e)]
+                    matched_entry = live_matches[0] if live_matches else matches[0]
+            if matched_entry is not None:
+                resolved = _terminal_address(matched_entry) or raw
+                terminal_live = _is_live_terminal(matched_entry)
+        elif "/" not in raw:
+            resolved = _state_address_fallback(root, raw) or raw
+        r_code, screen, _ = run(["hc", "read", resolved, "--lines", "40"], env)
+        verdict = classify_blocked_auth(screen, read_ok=(r_code == 0), terminal_live=terminal_live)
+        results.append({"target": raw, "address": resolved, **verdict})
+    return results
+
+
+def parse_herdr_machines(raw_stdout: str) -> list[str]:
+    """Extract registered machine names from `hc machine ls --json` or plain-text output."""
+    text = (raw_stdout or "").strip()
+    if not text:
+        return []
+    try:
+        data = json.loads(text)
+    except ValueError:
+        names: list[str] = []
+        for line in text.splitlines():
+            clean = ANSI_RE.sub("", line).strip()
+            if not clean or clean.lower().startswith(("name", "machine", "---")):
+                continue
+            token = clean.split()[0]
+            if token not in names:
+                names.append(token)
+        return names
+    items = data if isinstance(data, list) else (data.get("machines") if isinstance(data, dict) else [])
+    names = []
+    if isinstance(items, list):
+        for item in items:
+            if isinstance(item, str) and item.strip():
+                name = item.strip()
+            elif isinstance(item, dict):
+                name = str(item.get("name") or item.get("id") or item.get("machine") or "").strip()
+            else:
+                name = ""
+            if name and name not in names:
+                names.append(name)
+    return names
+
+
+def list_herdr_machines(runner: Runner | None = None) -> tuple[int, list[str], str]:
+    """Query `hc machine ls` and return (exit_code, machine_names, error_text)."""
+    run = runner or _default_runner
+    env = {**os.environ, "MSYS_NO_PATHCONV": "1"}
+    code, stdout, stderr = run(["hc", "machine", "ls", "--json"], env)
+    if code != 0:
+        code, stdout, stderr = run(["hc", "machine", "ls"], env)
+    if code != 0:
+        return code, [], (stderr or stdout).strip()
+    return 0, parse_herdr_machines(stdout), ""
 
 
 def plan_read(platform: str, address: str, lines: int = 200) -> list[Step]:
@@ -820,6 +951,11 @@ def main(argv: list[str] | None = None, runner: Runner = _default_runner) -> int
     rotate.add_argument("--handoff", default="HANDOFF.md")
     takeover = sub.add_parser("takeover")
     takeover.add_argument("address")
+    triage = sub.add_parser("triage_auth", help="自動分辨 herdr 的 blocked (auth) 通知真假（真實阻塞／仍在工作／已完成待收件）")
+    triage.add_argument("addresses", nargs="+")
+    triage.add_argument("--json", action="store_true")
+    machines = sub.add_parser("machines", help="列出 herdr 目前已註冊的機器清單")
+    machines.add_argument("--json", action="store_true")
     run = sub.add_parser("exec")
     run.add_argument("--timeout", type=int, default=60)
     run.add_argument("--on")
@@ -833,6 +969,8 @@ def main(argv: list[str] | None = None, runner: Runner = _default_runner) -> int
             raise PlatformError("runtime.platform 是 none：不派工，主 session 自己照 implement 做（platforms/none.md）；"
                                 "要派工就把 runtime.platform 改成 herdr 或 subagent")
         if args.action == "spawn":
+            if args.name is not None:
+                validate_session_name(args.name)
             check_spec_flag(root, args.spec)  # before anything starts
             role, engine = _role(root, args.role, args.index)
             check_task_file(args.task, args.worktree)
@@ -887,6 +1025,40 @@ def main(argv: list[str] | None = None, runner: Runner = _default_runner) -> int
                 return 0
             print(f"[FAIL] {args.address} 還沒回「{TAKEOVER_WORD}」，舊主先別退出 {err.strip()}")
             return 1
+        elif args.action == "triage_auth":
+            if platform != "herdr":
+                print(f"[INFO] {platform} 平台沒有 herdr blocked (auth) 通知")
+                return 0
+            if args.dry_run:
+                for addr in args.addresses:
+                    print(f"hc read {addr} --lines 40")
+                return 0
+            results = triage_blocked_auth(args.addresses, runner=runner, root=root)
+            if args.json:
+                print(json.dumps(results, ensure_ascii=False, indent=2))
+            else:
+                for item in results:
+                    tag = "[INFO]" if item["false_positive"] else "[WARN]"
+                    print(f"{tag} {item['address']}（{item['status']}）：{item['action']}")
+            return 0 if all(item["false_positive"] for item in results) else 1
+        elif args.action == "machines":
+            if platform != "herdr":
+                print(f"[INFO] {platform} 平台沒有 herdr 遠端機器清單")
+                return 0
+            if args.dry_run:
+                print("hc machine ls --json")
+                return 0
+            code, names, err = list_herdr_machines(runner=runner)
+            if code != 0:
+                print(f"[FAIL] 查不到 herdr 已註冊機器：{err}")
+                return code
+            if args.json:
+                print(json.dumps({"machines": names}, ensure_ascii=False, indent=2))
+            elif names:
+                print("已註冊 herdr 機器：" + "、".join(names))
+            else:
+                print("已註冊 herdr 機器：（無，僅本機）")
+            return 0
         else:
             command = args.argv[1:] if args.argv[:1] == ["--"] else args.argv
             if platform != "herdr":

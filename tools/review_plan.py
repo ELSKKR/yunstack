@@ -116,7 +116,9 @@ def _rounds(text: str) -> list[tuple[int, str, bool]]:
     return sorted(rounds)
 
 
-def _next_round(root: Path, spec_path: Path, own: str, untracked: list[str]) -> dict[str, Any]:
+def _next_round(
+    root: Path, spec_path: Path, own: str, untracked: list[str], head_sha: str | None = None,
+) -> dict[str, Any]:
     """Which round comes next for this spec: number, kind, and for a fix round the commit it starts from
  and the paths changed since (`changed`, read once for both the amend check and the code check)."""
     review = spec_path / REVIEW_FILE
@@ -130,12 +132,13 @@ def _next_round(root: Path, spec_path: Path, own: str, untracked: list[str]) -> 
     if not rounds:
         return info
     last, since = rounds[-1][0], rounds[-1][1]
-    try:  # unknown to git, or left behind by a rebase (the object still exists, the branch no longer has it)
-        _git(root, "merge-base", "--is-ancestor", since, "HEAD")
-    except GitMissing:
-        raise
-    except PlanError:
-        raise PlanError(f"{REVIEW_FILE} 第 {last} 輪的 commit {since} 不在這個分支上（rebase 過？）：改成分支裡的 commit 再送審") from None
+    if not (head_sha and head_sha.startswith(since.lower())):
+        try:  # unknown to git, or left behind by a rebase (the object still exists, the branch no longer has it)
+            _git(root, "merge-base", "--is-ancestor", since, "HEAD")
+        except GitMissing:
+            raise
+        except PlanError:
+            raise PlanError(f"{REVIEW_FILE} 第 {last} 輪的 commit {since} 不在這個分支上（rebase 過？）：改成分支裡的 commit 再送審") from None
     changed = changed_since(root, since, untracked)
     if f"{own}/spec.md" in changed:
         return info  # amend changed the spec: a full review again
@@ -178,6 +181,7 @@ def review_plan(root: Path | str, base: str | None = None, high_risk: bool = Fal
     review = config["review"]
     base = base or config["verification"]["review_rules_ref"]  # unwritten it is git.main_branch
     round_info: dict[str, Any] = {"round": None, "kind": "完整審查", "since": None}
+    git_ctx: dict[str, Any] = {}
     if spec is not None:
         spec_path = root / spec
         try:
@@ -187,15 +191,26 @@ def review_plan(root: Path | str, base: str | None = None, high_risk: bool = Fal
         stop = _open_importants_at_limit(spec_path, review["max_rounds"])
         if stop:
             raise PlanError(stop)
-        problems = check(spec_path, config=config, project_root=root, stage="post")  # reports unreadable files itself
+        problems = check(spec_path, config=config, project_root=root, stage="post", _git_ctx=git_ctx)  # reports unreadable files itself
         if problems:
             raise PlanError("check_spec --stage post 沒過，先修好再送審：\n" + "\n".join("- " + p for p in problems))
     # change_scope's pieces, not all of it: a plan needs the sensitive files, and the line count only for by-risk
     # with review.deep_over_lines set, so the generated-file and line-count git processes run only then.
-    merge_base, files, untracked = branch_files(root, base)
+    cached_mb = git_ctx.get(("merge_base", base))
+    if (
+        cached_mb is not None
+        and cached_mb.returncode == 0
+        and "untracked" in git_ctx
+        and ("diff_files", cached_mb.stdout.strip()) in git_ctx
+    ):
+        merge_base = cached_mb.stdout.strip()
+        untracked = list(git_ctx["untracked"])
+        files = sorted(set(git_ctx[("diff_files", merge_base)] + untracked))
+    else:
+        merge_base, files, untracked = branch_files(root, base)
     if spec is not None:
         try:
-            round_info = _next_round(root, spec_path, own, untracked)
+            round_info = _next_round(root, spec_path, own, untracked, head_sha=git_ctx.get("head_sha"))
         except ValueError as exc:  # check_spec.read_text: review.md changed or unreadable since
             raise PlanError(str(exc)) from None
     roles = _roles(root)

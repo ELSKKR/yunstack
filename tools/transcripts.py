@@ -19,7 +19,84 @@ import sys
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from tools.git_cmd import run_git
+
 File = tuple[str, str, Path]  # (session id, part, path)
+
+
+def discover_related_worktrees(root: Path) -> list[Path]:
+    """Auto-discover local review/sandbox worktrees and review task folders belonging to `root`."""
+    resolved = Path(root).resolve()
+    found: list[Path] = []
+    seen = {str(resolved).casefold()}
+
+    def add(candidate: Path) -> None:
+        try:
+            c = candidate.resolve()
+        except OSError:
+            return
+        key = str(c).casefold()
+        if c.exists() and key not in seen:
+            seen.add(key)
+            found.append(c)
+
+    # 1. Linked git worktrees reported by git
+    wt = run_git(resolved, "worktree", "list", "--porcelain")
+    if wt.returncode == 0:
+        for line in wt.stdout.splitlines():
+            if line.startswith("worktree "):
+                add(Path(line[len("worktree "):].strip()))
+
+    # 2. Sandbox & review worktrees created next to the repo (`<name>-sandboxes/*`)
+    sandbox_parent = resolved.parent / f"{resolved.name}-sandboxes"
+    if sandbox_parent.is_dir():
+        try:
+            for entry in sorted(sandbox_parent.iterdir()):
+                if entry.is_dir():
+                    add(entry)
+        except OSError:
+            pass
+
+    # 3. Review task directory inside the repo (`.yunstack/state/review`)
+    review_dir = resolved / ".yunstack" / "state" / "review"
+    if review_dir.is_dir():
+        add(review_dir)
+
+    # 4. Sibling linked worktrees (`<name>-*` whose `.git` file points into `root/.git/worktrees`)
+    git_dir_marker = str(resolved / ".git").replace("\\", "/").casefold()
+    try:
+        for entry in sorted(resolved.parent.glob(f"{resolved.name}-*")):
+            if not entry.is_dir() or entry == sandbox_parent:
+                continue
+            dot_git = entry / ".git"
+            if dot_git.is_file():
+                try:
+                    content = dot_git.read_text(encoding="utf-8", errors="replace").replace("\\", "/").casefold()
+                except OSError:
+                    continue
+                if git_dir_marker in content:
+                    add(entry)
+    except OSError:
+        pass
+
+    return found
+
+
+def expand_projects(project: Path | str, also: Iterable[Path | str] = ()) -> list[Path]:
+    """Return `[project, *also, *discovered_worktrees]` deduplicated in order."""
+    root = Path(project)
+    items: list[Path] = [root, *(Path(p) for p in also), *discover_related_worktrees(root)]
+    deduped: list[Path] = []
+    seen: set[str] = set()
+    for p in items:
+        key = str(p.resolve()).casefold()
+        if key not in seen:
+            seen.add(key)
+            deduped.append(p)
+    return deduped
 
 
 def project_key(path: Path | str, resolve: bool = True) -> str:
@@ -206,12 +283,12 @@ def add_source_args(parser: argparse.ArgumentParser) -> None:
 
 def files_from_args(args: argparse.Namespace, unreadable: list[Path] | None = None) -> list[File]:
     configs = [Path(c).expanduser() for c in args.config_dir] or default_config_dirs()
-    return transcript_files(configs, [Path(args.project), *map(Path, args.also)], unreadable)
+    return transcript_files(configs, expand_projects(args.project, args.also), unreadable)
 
 
 def agy_files_from_args(args: argparse.Namespace, unreadable: list[Path] | None = None) -> list[File]:
     dirs = [Path(d).expanduser() for d in getattr(args, "agy_dir", [])] or default_agy_dirs()
-    return agy_transcript_files(dirs, [Path(args.project), *map(Path, args.also)], unreadable)
+    return agy_transcript_files(dirs, expand_projects(args.project, args.also), unreadable)
 
 
 def main(argv: list[str] | None = None) -> int:

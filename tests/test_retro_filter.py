@@ -370,5 +370,178 @@ class TestRetroPack(unittest.TestCase):
                 self.assertNotIn("| antigravity |", pack_text)
 
 
+VALID_VERSION_A_REPORT = """# 示範複盤報告
+
+> 範圍：示範規格交付回顧，完整明細見文末附錄。
+
+## 一、重點與決定
+
+本輪順利交付核心功能並降低返工，僅剩一項設定調整待確認。
+
+### 3 個最重要的發現
+1. 程式把關有效減少重複犯錯。
+2. 測試平行切分大幅縮短驗證等待時間。
+3. 遠端帳號花費補齊讓成本視角更完整。
+
+### 要使用者決定的事
+1. 確認是否保留預設測試分片數量。
+
+## 二、開發時間
+
+本次從開工到合併共耗時 2 小時，主要時間花在實作與跑測試。
+
+| 階段 | 耗時 | 占比 |
+|---|---:|---:|
+| 實作 | 50 分 | 41.7% |
+| 跑測試 | 30 分 | 25.0% |
+| 審查 | 20 分 | 16.7% |
+| 等使用者回覆 | 10 分 | 8.3% |
+| 等 CI（自動測試） | 10 分 | 8.3% |
+
+## 三、花費
+
+本輪合計消耗 12,000 tokens（AI 讀寫文字計量單位），本機與遠端均已核對。
+
+| 引擎 | 對話數 | 總用量 |
+|---|---:|---:|
+| Claude | 1 | 7,000 |
+| AGY | 2 | 5,000 |
+
+## 四、決策
+
+本輪共記 4 筆決策，全數依分流規則執行且無多餘停頓。
+
+| 類別 | 數量 |
+|---|---:|
+| auto | 4 |
+
+## 五、品質
+
+自動測試與審查皆一次通過，沒有漏補紅燈紀錄。
+
+| 規格 | 結果 |
+|---|---|
+| 001 | 全部通過 |
+
+## 六、sleep 推定
+
+本次全程採一般互動模式，沒有開啟 sleep 夜間模式。
+
+## 七、改進候選
+
+本輪整理 1 項自動檢查改善提案，優先寫成程式把關。
+
+| 嚴重度 | 類別 | 重點 |
+|---|---|---|
+| 中 | 自動檢查 | 補測試分片快取 |
+
+---
+
+## 附錄
+
+### 附錄 A：完整明細
+
+| 項目 | 說明（附錄表格不受每格十五字上限限制可以放很長的完整路徑與描述） |
+|---|---|
+| 明細一 | 這裡可以放非常長而且詳細的證據描述、檔案路徑與行號資訊完全不應被正文十五字規則擋下 |
+"""
+
+
+class TestRetroReportVersionAValidator(unittest.TestCase):
+    """Validate Version A retro reports (<= 100-line body + appendix, required sections, 開發時間, jargon, <= 15-char body cells)."""
+
+    def _run_check(self, text: str) -> subprocess.CompletedProcess:
+        with tempfile.TemporaryDirectory() as tmp:
+            report = Path(tmp) / "spec001_retro1.md"
+            report.write_text(text, encoding="utf-8")
+            return subprocess.run(
+                [sys.executable, str(Path(__file__).resolve().parent.parent / "tools" / "retro_filter.py"),
+                 "--check-report", str(report)],
+                capture_output=True, text=True, encoding="utf-8",
+            )
+
+    def test_valid_version_a_report_passes_including_long_appendix_table_cells(self):
+        res = self._run_check(VALID_VERSION_A_REPORT)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("[OK]", res.stdout)
+
+    def test_rejects_body_over_100_lines(self):
+        bloated = VALID_VERSION_A_REPORT.replace("## 附錄", ("\n" * 60) + "## 附錄")
+        res = self._run_check(bloated)
+        self.assertNotEqual(res.returncode, 0, res.stdout)
+        self.assertIn("100", res.stdout + res.stderr)
+
+    def test_rejects_missing_section1_items_or_dev_time_breakdown(self):
+        no_decide = VALID_VERSION_A_REPORT.replace("### 要使用者決定的事", "### 其他")
+        res1 = self._run_check(no_decide)
+        self.assertNotEqual(res1.returncode, 0, res1.stdout)
+        self.assertIn("要使用者決定的事", res1.stdout + res1.stderr)
+
+        no_dev_time = VALID_VERSION_A_REPORT.replace("## 二、開發時間", "## 二、進度").replace("等使用者回覆", "其他項目")
+        res2 = self._run_check(no_dev_time)
+        self.assertNotEqual(res2.returncode, 0, res2.stdout)
+        self.assertIn("開發時間", res2.stdout + res2.stderr)
+
+    def test_rejects_body_table_cell_over_15_chars_and_missing_section_conclusion(self):
+        long_cell = VALID_VERSION_A_REPORT.replace("補測試分片快取", "這是一個超過十五個字的正文表格儲存格內容應該要被擋下")
+        res1 = self._run_check(long_cell)
+        self.assertNotEqual(res1.returncode, 0, res1.stdout)
+        self.assertIn("15", res1.stdout + res1.stderr)
+
+        no_conclusion = VALID_VERSION_A_REPORT.replace(
+            "## 四、決策\n\n本輪共記 4 筆決策，全數依分流規則執行且無多餘停頓。\n",
+            "## 四、決策\n",
+        )
+        res2 = self._run_check(no_conclusion)
+        self.assertNotEqual(res2.returncode, 0, res2.stdout)
+        self.assertIn("結論", res2.stdout + res2.stderr)
+
+    def test_rejects_unexplained_jargon_on_first_appearance(self):
+        unexplained = VALID_VERSION_A_REPORT.replace(
+            "本輪整理 1 項自動檢查改善提案，優先寫成程式把關。",
+            "本輪整理 1 項針對 worktree 的改善提案，優先寫成程式把關。",
+        )
+        res = self._run_check(unexplained)
+        self.assertNotEqual(res.returncode, 0, res.stdout)
+        self.assertIn("worktree", res.stdout + res.stderr)
+
+    def test_retro_skill_and_pack_task_use_version_a_template_and_check_report(self):
+        repo = Path(__file__).resolve().parent.parent
+        skill = (repo / "skills" / "retro" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("開發時間", skill)
+        self.assertIn("100 行", skill)
+        self.assertIn("--check-report", skill)
+
+    def test_check_report_equals_form_and_missing_files_fail_nonzero(self):
+        script = str(Path(__file__).resolve().parent.parent / "tools" / "retro_filter.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            valid = Path(tmp) / "ok.md"
+            valid.write_text(VALID_VERSION_A_REPORT, encoding="utf-8")
+            bad = Path(tmp) / "bad.md"
+            bad.write_text("# 空報告\n", encoding="utf-8")
+            missing = Path(tmp) / "nope.md"
+
+            res_ok = subprocess.run(
+                [sys.executable, script, f"--check-report={valid}"],
+                capture_output=True, text=True, encoding="utf-8",
+            )
+            self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
+            self.assertIn("[OK]", res_ok.stdout)
+
+            for args in (
+                [f"--check-report={bad}"],
+                [f"--check-report={missing}"],
+                ["--check-report", str(missing)],
+                ["--check-report="],
+            ):
+                with self.subTest(args=args):
+                    res = subprocess.run(
+                        [sys.executable, script, *args],
+                        capture_output=True, text=True, encoding="utf-8",
+                    )
+                    self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+                    self.assertIn("[FAIL]", res.stdout + res.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

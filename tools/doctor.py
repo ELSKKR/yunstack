@@ -17,6 +17,7 @@ from typing import Any, Callable, Mapping
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from tools.platform_ctl import parse_herdr_machines
 from tools.protect_sync import drift
 from tools.run_checks import fast_checks
 from tools.workflow_config import (
@@ -219,6 +220,60 @@ def _module_copies(root: Path) -> list[dict[str, str]]:
     return found
 
 
+def _skill_plugin_checks(
+    installed_engines: set[str],
+    runner: CommandRunner,
+    home: Path | None = None,
+    yunstack_dir: Path | None = None,
+) -> list[dict[str, str]]:
+    """Verify yunstack Skill/plugin is actually loaded in installed Claude Code and Antigravity CLIs."""
+    user_home = Path.home() if home is None else home
+    ys_posix = (yunstack_dir or Path(__file__).resolve().parent.parent).resolve().as_posix()
+    found: list[dict[str, str]] = []
+
+    if "claude" in installed_engines:
+        rc, out, _ = runner(["claude", "plugin", "list"])
+        loaded = rc == 0 and "yunstack" in out.lower()
+        if not loaded and rc != 0:
+            installed_json = user_home / ".claude" / "plugins" / "installed_plugins.json"
+            if installed_json.is_file():
+                try:
+                    loaded = "yunstack" in installed_json.read_text(encoding="utf-8", errors="replace").lower()
+                except OSError:
+                    loaded = False
+        if loaded:
+            found.append(_record("skill-claude", "OK", "Claude Code 已載入 yunstack Skill／plugin"))
+        else:
+            found.append(
+                _record(
+                    "skill-claude",
+                    "WARN",
+                    "Claude Code 尚未載入 yunstack Skill／plugin（僅有 .claude/settings.json 的 hook 接線不算已載入 Skill）",
+                    f'執行 claude plugin marketplace add "{ys_posix}" 再執行 claude plugin install yunstack@yunstack，裝完重開 Claude Code',
+                )
+            )
+
+    if "antigravity" in installed_engines:
+        rc, out, _ = runner(["agy", "plugin", "list"])
+        loaded = rc == 0 and "yunstack" in out.lower()
+        if not loaded and rc != 0:
+            agy_plugin = user_home / ".gemini" / "antigravity-cli" / "plugins" / "yunstack"
+            loaded = agy_plugin.exists()
+        if loaded:
+            found.append(_record("skill-antigravity", "OK", "Antigravity 已載入 yunstack Skill／plugin"))
+        else:
+            found.append(
+                _record(
+                    "skill-antigravity",
+                    "WARN",
+                    "Antigravity 尚未載入 yunstack Skill／plugin",
+                    f'執行 agy plugin install "{ys_posix}"，裝完重開 Antigravity（git pull 更新後重跑一次）',
+                )
+            )
+
+    return found
+
+
 def run_doctor(
     project_root: Path | str | None = None,
     level: int = 1,
@@ -226,6 +281,7 @@ def run_doctor(
     engines_dir: Path = ENGINES_DIR,
     herdr_app_detector: Callable[[], str | None] | None = None,
     target_os: str | None = None,
+    home: Path | None = None,
 ) -> dict[str, Any]:
     """Run tiered diagnostics (Level 1 MVP / Level 2 Herdr / Level 3 Dual-Engine)."""
     root = Path(project_root) if project_root else Path.cwd()
@@ -255,10 +311,12 @@ def run_doctor(
     # Level 1: at least one engine CLI, one per engines/<name>.yaml
     clis = _engine_clis(engines_dir)
     found_clis: list[str] = []
+    installed_engines: set[str] = set()
     missing: list[str] = []
     for name, program in clis.items():
         rc, out, _ = runner([program, "--version"])
         if rc == 0:
+            installed_engines.add(name)
             found_clis.append(f"{name} ({out.splitlines()[0] if out else 'ok'})")
         else:
             missing.append(f"{name}（{program}）")
@@ -273,6 +331,7 @@ def run_doctor(
                 "至少安裝其中一個並登入（引擎清單在 engines/*.yaml）",
             )
         )
+    checks.extend(_skill_plugin_checks(installed_engines, runner=runner, home=home))
 
     # Level 1: Project AGENTS.md & CLAUDE.md
     agents_file = root / "AGENTS.md"
@@ -364,11 +423,31 @@ def run_doctor(
             )
         )
 
-    # Level 2: Herdr CLI
+    # Level 2: Herdr CLI + registered machines
     if level >= 2:
         hc_rc, hc_out, _ = runner(["hc", "--version"])
         if hc_rc == 0:
             checks.append(_record("herdr-cli", "OK", hc_out.splitlines()[0] if hc_out else "hc available"))
+            m_rc, m_out, m_err = runner(["hc", "machine", "ls", "--json"])
+            if m_rc != 0:
+                m_rc, m_out, m_err = runner(["hc", "machine", "ls"])
+            if m_rc == 0:
+                machines = parse_herdr_machines(m_out)
+                summary = (
+                    "已註冊 herdr 機器：" + "、".join(machines)
+                    if machines
+                    else "已註冊 herdr 機器：（無遠端機器，僅本機）"
+                )
+                checks.append(_record("herdr-machines", "OK", summary))
+            else:
+                checks.append(
+                    _record(
+                        "herdr-machines",
+                        "WARN",
+                        f"查不到 herdr 已註冊機器清單（{m_err or f'結束碼 {m_rc}'}）",
+                        "確認 herdr 背景服務已啟動後再跑 hc machine ls",
+                    )
+                )
         else:
             checks.append(
                 _record(

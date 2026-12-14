@@ -33,7 +33,8 @@ herdr 用 `hc` 指令開 terminal 跑 AI CLI，每個 agent 一個 terminal，�
 | agy 在 linked worktree 沙盒無法 `git commit` | 維持 linked worktree 模式；`spawn` 印出提醒，交件後由主 session 在主機該 worktree 檢視變更並代為 commit，再銜接審查與 ship |
 | 遠端 `--on <機器>` session 傳入純名稱時 `hc` 找不到 | `read`、`send`、`broadcast`、`archive`、`takeover` 先查 `hc ls --all --json`（失敗時退回 `state.json`）把名稱解析成 `<機器>/<位址>` 再執行 |
 | 跨 Windows 使用者（`--on`）的 agy 沙盒跑 Python 出現 `-1073741502`（`STATUS_DLL_INIT_FAILED`） | 查無不降安全隔離的可靠解法：派駐於該類遠端 Windows 使用者帳號的實作與審查任務，一律由主 session 在主機代跑測試、驗證與收證 |
-| `hc wait` 誤報執行中子 session 為 `blocked (auth)` | `wait_any` 讀畫面確認無真實認證提示且仍在執行時自動續等；若為真實登入／授權阻塞或畫面不明一律立即回傳、不吞掉 |
+| `hc wait` 或 `herdr` 主動推送通知誤報子 session 為 `blocked (auth)` | `wait_any` 與 `triage_auth <位址>` 會讀畫面並分辨真實認證／授權阻塞、仍在工作中（誤報：續等）或已完成待收件（誤報：直接收件）；真實阻塞或畫面無法判讀一律立即回報、不吞掉 |
+| 派工時指定不合法 session 名稱導致遠端權限或信任清單殘留半完成變更 | `spawn` 在挑選帳號、寫入信任清單或開遠端權限之前即驗證 `--name`（1–32 個小寫英數、`-`、`_`，小寫英數開頭），不合法立即中止 |
 
 - 實測紀錄：`hc exec --timeout 601` 回 `timeout must be more than 0 and at most 600 s`；Git Bash 不設 `MSYS_NO_PATHCONV=1` 時，`cmd /c echo hi` 的 `/c` 被改寫，cmd 開成互動模式而不是印 hi。
 - 子 session 換了帳號時，用 Claude 內建傳訊找不到主 session（推測：內建傳訊只看得到同帳號）；所以 spawn 的 prompt 要它把回報印在畫面最後、不要用內建傳訊，主 session 用 read 讀。
@@ -48,3 +49,5 @@ herdr 用 `hc` 指令開 terminal 跑 AI CLI，每個 agent 一個 terminal，�
 ## 多帳號
 
 選帳號放 `extras/multi-account/`（同時支援 Claude Code 與 Antigravity 雙帳號，含遠端前置補齊），只在有 `.yunstack/accounts.local.yaml` 時於 `spawn` 掛入；主核心不讀帳號資料。
+
+- **操作遠端帳號前必先查環境**：動手前先查 `herdr` 已註冊機器（`python tools/doctor.py --level 2` 或 `python tools/platform_ctl.py machines`）與多帳號設定（`.yunstack/accounts.local.yaml`），不建議手動 `runas` 切換本機帳號。

@@ -98,5 +98,117 @@ class TestDetectDefaultBranch(GitRepoCase):
         self.assertEqual(detect_default_branch(repo), "master")
 
 
+class TestFastGitHelpers(GitRepoCase):
+    """has_dot_git, fast_git_head, and fast_ref_sha: fast local .git checks and abnormal-input safety."""
+
+    def test_has_dot_git_for_non_git_repo_subdir_worktree_env_and_missing_path(self):
+        from tests.git_repo import git
+        from tools.git_cmd import has_dot_git
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            for name in ("GIT_DIR", "GIT_WORK_TREE"):
+                os.environ.pop(name, None)
+            self.assertFalse(has_dot_git(self.root))
+            self.assertFalse(has_dot_git(self.root / "no-such-dir" / "file.py"))
+
+            repo = make_repo(self.root / "repo", branch="main")
+            sub = repo / "a" / "b"
+            sub.mkdir(parents=True)
+            self.assertTrue(has_dot_git(repo))
+            self.assertTrue(has_dot_git(sub))
+
+            wt = self.root / "wt"
+            git(repo, "worktree", "add", "-q", "-b", "feat/wt", str(wt))
+            self.addCleanup(lambda: subprocess.run(["git", "-C", str(repo), "worktree", "remove", "--force", str(wt)],
+                                                   capture_output=True))
+            self.assertTrue(has_dot_git(wt))
+
+        with mock.patch.dict(os.environ, {"GIT_DIR": str(self.root / "fake")}, clear=False):
+            self.assertTrue(has_dot_git(self.root))
+
+    def test_fast_git_head_and_fast_ref_sha_normal_and_abnormal_inputs(self):
+        from tests.git_repo import git
+        from tools.git_cmd import fast_git_head, fast_ref_sha
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            for name in ("GIT_DIR", "GIT_WORK_TREE"):
+                os.environ.pop(name, None)
+            self.assertIsNone(fast_git_head(self.root))
+            self.assertIsNone(fast_ref_sha(self.root, "main"))
+
+            repo = make_repo(self.root / "repo", branch="main", feature="feat/demo")
+            sha = git(repo, "rev-parse", "HEAD")
+            self.assertEqual(fast_git_head(repo), ("feat/demo", sha.lower()))
+            self.assertEqual(fast_ref_sha(repo, "feat/demo"), sha.lower())
+            self.assertEqual(fast_ref_sha(repo, "main"), sha.lower())
+            self.assertIsNone(fast_ref_sha(repo, "no-such-branch"))
+
+            # Linked worktree (.git is file) -> None
+            wt = self.root / "wt"
+            git(repo, "worktree", "add", "-q", "-b", "feat/wt2", str(wt))
+            self.addCleanup(lambda: subprocess.run(["git", "-C", str(repo), "worktree", "remove", "--force", str(wt)],
+                                                   capture_output=True))
+            self.assertIsNone(fast_git_head(wt))
+
+            # Abnormal inputs: path traversal / invalid ref name / corrupt ref file / bare repo / detached HEAD
+            (repo / ".git" / "refs" / "heads" / "badsha").write_text("not-40-hex\n", encoding="utf-8")
+            self.assertIsNone(fast_ref_sha(repo, "badsha"))
+            self.assertIsNone(fast_ref_sha(repo, ""))
+            self.assertIsNone(fast_ref_sha(repo, "bad name"))
+            outside = repo / ".git" / "fake40"
+            outside.write_text("a" * 40 + "\n", encoding="utf-8")
+            self.assertIsNone(fast_ref_sha(repo, "../../fake40"))
+            self.assertIsNone(fast_ref_sha(repo, str(outside)))
+
+            git(repo, "checkout", "-q", "--detach", sha)
+            self.assertIsNone(fast_git_head(repo))
+
+            (repo / ".git" / "HEAD").write_text("ref: refs/heads/../../fake40\n", encoding="utf-8")
+            self.assertIsNone(fast_git_head(repo))
+
+            (repo / ".git" / "config").write_text("[core]\n\tbare = true\n", encoding="utf-8")
+            (repo / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+            self.assertIsNone(fast_git_head(repo))
+
+    def test_find_dot_git_and_has_dot_git_resolve_relative_paths_and_handle_abnormal_inputs(self):
+        from tools.git_cmd import _find_dot_git, has_dot_git
+
+        repo = make_repo(self.root / "repo", branch="main")
+        sub = repo / "a" / "b"
+        sub.mkdir(parents=True)
+        outside = self.root / "outside"
+        outside.mkdir()
+        expected_dot_git = (repo / ".git").resolve()
+
+        orig_cwd = os.getcwd()
+        with mock.patch.dict(os.environ, {}, clear=False):
+            for name in ("GIT_DIR", "GIT_WORK_TREE"):
+                os.environ.pop(name, None)
+            try:
+                os.chdir(sub)
+                self.assertEqual(_find_dot_git(Path(".")), expected_dot_git)
+                self.assertTrue(has_dot_git("."))
+                self.assertTrue(has_dot_git(Path(".")))
+
+                os.chdir(repo)
+                self.assertEqual(_find_dot_git(Path("a/b")), expected_dot_git)
+                self.assertTrue(has_dot_git("a/b"))
+                self.assertEqual(_find_dot_git(Path("a/b/missing/file.py")), expected_dot_git)
+                self.assertTrue(has_dot_git("a/b/missing/file.py"))
+
+                os.chdir(outside)
+                self.assertIsNone(_find_dot_git(Path(".")))
+                self.assertFalse(has_dot_git("."))
+
+                # Abnormal inputs: invalid/unresolvable path must return None / False without crashing
+                self.assertIsNone(_find_dot_git(Path("bad\x00path")))
+                self.assertFalse(has_dot_git("bad\x00path"))
+                with mock.patch.object(Path, "resolve", side_effect=OSError("symlink loop")):
+                    self.assertIsNone(_find_dot_git(Path(".")))
+                    self.assertFalse(has_dot_git("."))
+            finally:
+                os.chdir(orig_cwd)
+
+
 if __name__ == "__main__":
     unittest.main()

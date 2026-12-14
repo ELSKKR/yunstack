@@ -43,6 +43,7 @@ TOP_KEYS = ("milestone", "mode", "specs", "assumptions", "sessions", "questions"
 MODES = ("default", "sleep", "limit")
 SPEC_STATUSES = ("todo", "active", "shipping", "done")  # shipping: implement done, in review / waiting to merge
 MAX_TEXT = 300  # a handoff carries summaries, not pasted conversation
+CONSECUTIVE_SPECS_HANDOFF_LIMIT = 2  # remind main session to handoff after delivering this many specs in a row
 
 
 def _text(path: str, value: Any, errors: list[str]) -> None:
@@ -96,6 +97,14 @@ def validate_state(data: Any) -> list[str]:
     if isinstance(milestone, dict):
         for field in ("name", "base_commit", "usage_baseline"):
             _text(f"milestone.{field}", milestone.get(field), errors)
+        if "delivered_since_handoff" in milestone:
+            cnt = milestone["delivered_since_handoff"]
+            if isinstance(cnt, bool) or not isinstance(cnt, int) or cnt < 0:
+                errors.append(f"milestone.delivered_since_handoff 必須是 ≥ 0 的整數，收到：{cnt!r}")
+        if "handoff_done_specs" in milestone:
+            done_list = milestone["handoff_done_specs"]
+            if not isinstance(done_list, list) or not all(isinstance(x, str) and x.strip() for x in done_list):
+                errors.append(f"milestone.handoff_done_specs 必須是非空字串清單，收到：{done_list!r}")
     elif "milestone" in data:
         errors.append("milestone 必須是設定段（name、base_commit、usage_baseline）")
 
@@ -329,8 +338,72 @@ def default_mode_assumption_warnings(data: dict[str, Any]) -> list[str]:
     ]
 
 
-def _print_assumption_warnings(data: dict[str, Any]) -> None:
+def consecutive_delivered_count(data: dict[str, Any]) -> int:
+    """Count specs delivered since the last handoff (explicit counter or done specs added since handoff)."""
+    milestone = data.get("milestone") if isinstance(data.get("milestone"), dict) else {}
+    raw_explicit = milestone.get("delivered_since_handoff", 0)
+    explicit = raw_explicit if (isinstance(raw_explicit, int) and not isinstance(raw_explicit, bool) and raw_explicit >= 0) else 0
+    done_ids = {
+        s["id"]
+        for s in (data.get("specs") or [])
+        if isinstance(s, dict) and s.get("status") == "done" and isinstance(s.get("id"), str)
+    }
+    recorded_done = milestone.get("handoff_done_specs")
+    if isinstance(recorded_done, list):
+        inferred = len(done_ids - {x for x in recorded_done if isinstance(x, str)})
+    else:
+        inferred = len(done_ids)
+    return max(explicit, inferred)
+
+
+def consecutive_handoff_warnings(data: dict[str, Any]) -> list[str]:
+    """Warn when one main session has delivered >= CONSECUTIVE_SPECS_HANDOFF_LIMIT specs without handoff.
+
+    Never silenced by runtime.auto_handoff: false; resets when state_ctl.py handoff runs.
+    """
+    count = consecutive_delivered_count(data)
+    if count < CONSECUTIVE_SPECS_HANDOFF_LIMIT:
+        return []
+    return [
+        f"[WARN] 同一個主 session 已連續交付 {count} 份規格（達 {CONSECUTIVE_SPECS_HANDOFF_LIMIT} 份提醒門檻）："
+        "即使 runtime.auto_handoff 關閉，仍建議立即執行 handoff 換新主 session，避免長對話累積過高快取讀成本（換手後重新起算）。"
+    ]
+
+
+def _print_assumption_warnings(data: dict[str, Any], *, include_handoff: bool = True) -> None:
     for msg in default_mode_assumption_warnings(data):
+        print(msg)
+    if include_handoff:
+        for msg in consecutive_handoff_warnings(data):
+            print(msg)
+
+
+def _reset_handoff_counter(root: Path, data: dict[str, Any]) -> None:
+    milestone = data.get("milestone")
+    if not isinstance(milestone, dict):
+        return
+    done_ids = sorted(
+        s["id"]
+        for s in (data.get("specs") or [])
+        if isinstance(s, dict) and s.get("status") == "done" and isinstance(s.get("id"), str)
+    )
+    milestone["delivered_since_handoff"] = 0
+    milestone["handoff_done_specs"] = done_ids
+    path = state_path(root)
+    if path.is_file():
+        path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def _record_spec_delivery(root: Path) -> None:
+    data, errors = _load(root)
+    if errors or not isinstance(data, dict):
+        return
+    milestone = data.get("milestone")
+    if not isinstance(milestone, dict):
+        return
+    milestone["delivered_since_handoff"] = consecutive_delivered_count(data) + 1
+    state_path(root).write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    for msg in consecutive_handoff_warnings(data):
         print(msg)
 
 
@@ -580,6 +653,7 @@ def _merge(root: Path, args: argparse.Namespace) -> int:
         print(f"[FAIL] 合併 PR #{number} 失敗（gh pr merge）：{merged.stderr.strip()}")
         return 1
     print(f"[OK] 已合併 PR #{number}（merge commit）")
+    _record_spec_delivery(root)
     return 0
 
 
@@ -614,6 +688,10 @@ def _ready(root: Path, args: argparse.Namespace) -> int:
         print("\n".join(f"  {number}. {question}" for number, question in rows))
     if config["runtime"]["auto_handoff"]:
         print("[INFO] runtime.auto_handoff 開著：合併後要交給 handoff 換主 session")
+    state_data, state_errors = _load(root)
+    if not state_errors and isinstance(state_data, dict):
+        for msg in consecutive_handoff_warnings(state_data):
+            print(msg)
     if (config.get("retro") or {}).get("auto_run"):
         print("[INFO] retro.auto_run 開著：合併後要自動派 retro_writer 寫複盤報告")
     after_merge = post_merge_checks(folder)
@@ -746,8 +824,9 @@ def main(argv: list[str] | None = None) -> int:
     else:
         out = Path(args.out) if args.out else root / "HANDOFF.md"
         out.write_text(render_handoff(data), encoding="utf-8")
+        _reset_handoff_counter(root, data)
         print(f"[OK] 已寫入 {out}")
-        _print_assumption_warnings(data)
+        _print_assumption_warnings(data, include_handoff=False)
     return 0
 
 

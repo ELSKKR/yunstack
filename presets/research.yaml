@@ -129,6 +129,7 @@ safety_hooks:
 
 verification:
   stop_hook: true
+  stop_hook_frequency: related  # full（每輪整套）| related（預設：每輪只跑相關測試）| delivery（只在交件時跑）
   checks: []  # 各專案測試指令不同，由 setup Skill 填入
   check_timeout_seconds: 300  # 每條 check 最多跑幾秒，超過就停掉算失敗；Stop hook 的 timeout 要 ≥ 這個 × checks 條數
   max_failures: 3

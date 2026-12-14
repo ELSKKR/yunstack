@@ -26,8 +26,20 @@ from tools.workflow_config import load_workflow_config, validate_config
 
 TAIL_LINES = 20
 STATE_FILE = Path(".yunstack") / "state" / "stop_checks.json"
-# the tree this CLI last passed with every check; the Stop hook never writes it
+# the tree that last passed every verification.checks command (written by run_checks.py,
+# and by the Stop hook only when it actually ran the full checks with no slow_checks skipped).
 FULL_GREEN_FILE = Path(".yunstack") / "state" / "run_checks.json"
+EVIDENCE_FILENAMES = frozenset({
+    "proof.md", "review.md", "tdd-red.md", "decisions.md", "overview.md", "report.html", "acceptance.md",
+})
+
+
+def is_evidence_path(rel_path: str) -> bool:
+    """True for spec-folder evidence files (specs/<spec>/proof.md, review.md, tdd-red.md, decisions.md, etc.)."""
+    parts = Path(rel_path.replace("\\", "/")).parts
+    if len(parts) == 3 and parts[0] == "specs" and parts[2] in EVIDENCE_FILENAMES:
+        return True
+    return len(parts) >= 4 and parts[0] == "specs" and parts[2] == "shots"
 
 
 def _argv(command: str) -> list[str]:
@@ -50,8 +62,12 @@ def load_verification(repo: Path) -> dict:
     return cfg.get("verification", {})
 
 
-def working_tree_id(repo: Path) -> str:
-    """Git tree hash of the whole working tree (tracked + untracked, minus ignored), without touching the real index."""
+def working_tree_id(repo: Path, *, ignore_evidence: bool = False) -> str:
+    """Git tree hash of the working tree (tracked + untracked, minus ignored), without touching the real index.
+
+    When `ignore_evidence` is True, spec-folder evidence files (proof.md, review.md, tdd-red.md, decisions.md, etc.)
+    are excluded from the temporary index so writing delivery evidence never invalidates a full-green check pass.
+    """
     with tempfile.TemporaryDirectory() as tmp:
         env = {**os.environ, "GIT_INDEX_FILE": str(Path(tmp) / "index")}
 
@@ -65,7 +81,42 @@ def working_tree_id(repo: Path) -> str:
 
         git("read-tree", "HEAD")
         git("add", "-A")
+        if ignore_evidence and (repo / "specs").is_dir():
+            listed = git("ls-files", "--", "specs").splitlines()
+            evidence = [p for p in listed if is_evidence_path(p)]
+            if evidence:
+                git("rm", "--cached", "-q", "--", *evidence)
         return git("write-tree")
+
+
+def working_tree_ids(repo: Path) -> tuple[str, str]:
+    """Compute `(full_tree_id, verification_tree_id)` in a single temporary git index."""
+    with tempfile.TemporaryDirectory() as tmp:
+        env = {**os.environ, "GIT_INDEX_FILE": str(Path(tmp) / "index")}
+
+        def git(*args: str) -> str:
+            result = run_git(repo, *args, env=env)
+            if git_missing(result):
+                raise FileNotFoundError(GIT_MISSING)
+            if result.returncode != 0:
+                raise subprocess.CalledProcessError(result.returncode, result.args, result.stdout, result.stderr)
+            return result.stdout.strip()
+
+        git("read-tree", "HEAD")
+        git("add", "-A")
+        full = git("write-tree")
+        if (repo / "specs").is_dir():
+            listed = git("ls-files", "--", "specs").splitlines()
+            evidence = [p for p in listed if is_evidence_path(p)]
+            if evidence:
+                git("rm", "--cached", "-q", "--", *evidence)
+                return full, git("write-tree")
+        return full, full
+
+
+def verification_tree_id(repo: Path) -> str:
+    """Git tree hash of all non-evidence files (code, tests, config, spec.md) for shared full-green tracking."""
+    return working_tree_id(repo, ignore_evidence=True)
 
 
 def record_green(repo: Path, tree: str) -> None:
@@ -150,7 +201,7 @@ def main(argv: list[str] | None = None) -> None:
         print("[WARN] verification.checks 是空的，沒有檢查可跑；請在 .yunstack/workflow.yaml 填入測試指令")
         return
     try:
-        tree = working_tree_id(repo)  # before the checks run, like the Stop hook
+        tree = verification_tree_id(repo)  # before the checks run, ignoring spec evidence files
     except OSError as exc:
         print(f"[WARN] {exc}：照跑檢查，但全綠不記錄，Stop hook 下回合會重跑")
         tree = None

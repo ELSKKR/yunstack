@@ -439,6 +439,35 @@
      ]
     },
     {
+     "path": "verification.stop_hook_frequency",
+     "kind": "choice",
+     "label": {
+      "zh": "每輪檢查頻率",
+      "en": "Stop hook frequency"
+     },
+     "help": {
+      "zh": "每回合結束要跑整套、只跑和這次改動相關的測試，或只在交件時跑。",
+      "en": "Whether end-of-turn checks run the full suite, only related tests, or only at delivery."
+     },
+     "options": [
+      {
+       "value": "related",
+       "zh": "每輪只跑和這次改動檔案相關的測試；找不到對應測試時跑輕量格式與設定檢查（預設）。",
+       "en": "Run only tests related to changed files; fall back to lightweight lint/config checks (default)."
+      },
+      {
+       "value": "full",
+       "zh": "每輪跑完整套非慢速檢查；沒有 slow_checks 時與交件共用全綠紀錄。",
+       "en": "Run all non-slow checks every turn; shares the full-green pass record when no slow checks are excluded."
+      },
+      {
+       "value": "delivery",
+       "zh": "回合結束不跑，整套檢查留到交件、ship 與 CI。",
+       "en": "Skip per-turn checks; run full checks at delivery, ship, and CI."
+      }
+     ]
+    },
+    {
      "path": "verification.checks",
      "kind": "list",
      "label": {

@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from tests.git_repo import make_repo
+from tests.git_repo import TemplateRepoCase, make_repo
 from hooks.stop_checks import decide, should_skip, working_tree_id
 
 MAX_FAILURES = 3
@@ -84,14 +84,12 @@ def _git(repo, *args):
     return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=True).stdout
 
 
-class TestWorkingTreeId(unittest.TestCase):
-    def setUp(self):
-        self._tmp = tempfile.TemporaryDirectory()
-        self.repo = Path(self._tmp.name)
-        make_repo(self.repo, files={".gitignore": "ignored.txt\n", "a.txt": "one\n"})
+class TestWorkingTreeId(TemplateRepoCase):
+    template = {"files": {".gitignore": "ignored.txt\n", "a.txt": "one\n"}}
 
-    def tearDown(self):
-        self._tmp.cleanup()
+    def setUp(self):
+        super().setUp()
+        self.repo = self.root
 
     def test_same_content_same_id(self):
         first = working_tree_id(self.repo)
@@ -124,16 +122,14 @@ FAILING_CHECK = "python -c \"import sys; sys.exit(1)\""
 PASSING_CHECK = "python -c \"import sys; sys.exit(0)\""
 
 
-class TestHookReadsConfig(unittest.TestCase):
+class TestHookReadsConfig(TemplateRepoCase):
+    template = {"files": {".gitignore": ".yunstack/state/\n"}}
+
     def setUp(self):
-        self._tmp = tempfile.TemporaryDirectory()
-        self.repo = Path(self._tmp.name)
-        make_repo(self.repo, files={".gitignore": ".yunstack/state/\n"})
+        super().setUp()
+        self.repo = self.root
 
-    def tearDown(self):
-        self._tmp.cleanup()
-
-    def _end_turn(self, verification_yaml):
+    def _end_turn_subprocess(self, verification_yaml):
         (self.repo / ".yunstack").mkdir(exist_ok=True)
         (self.repo / ".yunstack" / "workflow.yaml").write_text(
             "preset: personal-app\nverification:\n" + verification_yaml, encoding="utf-8"
@@ -144,8 +140,34 @@ class TestHookReadsConfig(unittest.TestCase):
             capture_output=True, text=True, encoding="utf-8",
         )
 
+    def _end_turn(self, verification_yaml):
+        """Run hooks.stop_checks.main() in-process with identical stdin/stdout/stderr/exit-code contract."""
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        from types import SimpleNamespace
+        from unittest import mock
+        from hooks import stop_checks as sc
+
+        (self.repo / ".yunstack").mkdir(exist_ok=True)
+        (self.repo / ".yunstack" / "workflow.yaml").write_text(
+            "preset: personal-app\nverification:\n" + verification_yaml, encoding="utf-8"
+        )
+        out, err = io.StringIO(), io.StringIO()
+        code = 0
+        with (
+            mock.patch.dict(os.environ, {"CLAUDE_PROJECT_DIR": str(self.repo)}),
+            mock.patch.object(sys, "stdin", io.StringIO('{"session_id": "s1"}')),
+            redirect_stdout(out),
+            redirect_stderr(err),
+        ):
+            try:
+                sc.main()
+            except SystemExit as exc:
+                code = exc.code if isinstance(exc.code, int) else 1
+        return SimpleNamespace(returncode=code, stdout=out.getvalue(), stderr=err.getvalue())
+
     def test_failing_check_blocks(self):
-        result = self._end_turn(f"  checks:\n    - '{FAILING_CHECK}'\n")
+        result = self._end_turn_subprocess(f"  checks:\n    - '{FAILING_CHECK}'\n")
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertIn("1/3", result.stderr)
 
@@ -185,6 +207,78 @@ class TestHookReadsConfig(unittest.TestCase):
     def test_no_checks_never_blocks(self):
         result = self._end_turn("  checks: []\n")
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_delivery_frequency_skips_turn_checks(self):
+        result = self._end_turn(f"  stop_hook_frequency: delivery\n  checks:\n    - '{FAILING_CHECK}'\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_related_frequency_runs_only_matching_tests_and_never_records_full_green(self):
+        from tools.run_checks import last_full_green
+        (self.repo / "tools").mkdir()
+        (self.repo / "tests").mkdir()
+        (self.repo / "tools" / "__init__.py").write_text("", encoding="utf-8")
+        (self.repo / "tests" / "__init__.py").write_text("", encoding="utf-8")
+        (self.repo / "tools" / "alpha.py").write_text("VAL = 1\n", encoding="utf-8")
+        (self.repo / "tests" / "test_alpha.py").write_text(
+            "import unittest\nfrom tools.alpha import VAL\n"
+            "class T(unittest.TestCase):\n    def test_ok(self): self.assertEqual(VAL, 1)\n",
+            encoding="utf-8",
+        )
+        (self.repo / "tests" / "test_unrelated.py").write_text(
+            "import unittest\nclass T(unittest.TestCase):\n    def test_boom(self): self.fail('should not run')\n",
+            encoding="utf-8",
+        )
+        _git(self.repo, "add", "-A")
+        _git(self.repo, "commit", "-q", "-m", "initial")
+        # Edit tools/alpha.py -> related mode runs test_alpha (passes), skips test_unrelated (would fail)
+        (self.repo / "tools" / "alpha.py").write_text("VAL = 1  # edited\n", encoding="utf-8")
+        result = self._end_turn(
+            "  stop_hook_frequency: related\n"
+            "  checks:\n"
+            "    - python -m unittest discover -s tests\n"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # Partial/related check pass MUST NOT write full-green pass record
+        self.assertIsNone(last_full_green(self.repo))
+
+    def test_related_frequency_config_change_runs_lightweight_not_full_suite(self):
+        from tools.run_checks import last_full_green
+        (self.repo / "tests").mkdir()
+        (self.repo / "tests" / "__init__.py").write_text("", encoding="utf-8")
+        (self.repo / "tests" / "test_unrelated.py").write_text(
+            "import unittest\nclass T(unittest.TestCase):\n    def test_boom(self): self.fail('full suite must not run')\n",
+            encoding="utf-8",
+        )
+        (self.repo / "tests" / "test_workflow_config.py").write_text(
+            "import unittest\nclass T(unittest.TestCase):\n    def test_cfg(self): self.assertTrue(True)\n",
+            encoding="utf-8",
+        )
+        _git(self.repo, "add", "-A")
+        _git(self.repo, "commit", "-q", "-m", "initial")
+        # Edit only a config file with no matching test -> runs lightweight config validation, NOT full suite
+        (self.repo / "README.md").write_text("# updated\n", encoding="utf-8")
+        result = self._end_turn(
+            "  stop_hook_frequency: related\n"
+            "  checks:\n"
+            "    - python -m unittest discover -s tests\n"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIsNone(last_full_green(self.repo))
+
+    def test_full_frequency_without_slow_checks_shares_full_green_record(self):
+        from tools.run_checks import last_full_green, verification_tree_id
+        result = self._end_turn(f"  stop_hook_frequency: full\n  checks:\n    - '{PASSING_CHECK}'\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(last_full_green(self.repo), verification_tree_id(self.repo))
+
+    def test_full_frequency_with_slow_checks_never_records_full_green(self):
+        from tools.run_checks import last_full_green
+        result = self._end_turn(
+            f"  stop_hook_frequency: full\n  checks:\n    - '{PASSING_CHECK}'\n    - '{FAILING_CHECK}'\n"
+            f"  slow_checks:\n    - '{FAILING_CHECK}'\n"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIsNone(last_full_green(self.repo))
 
 
 class TestHookWithoutGit(unittest.TestCase):

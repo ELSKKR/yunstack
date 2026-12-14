@@ -40,7 +40,7 @@ from typing import Any, Iterator
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from tools.git_cmd import GIT_MISSING, git_missing, run_git, state_path
+from tools.git_cmd import GIT_MISSING, git_missing, has_dot_git, run_git, state_path
 from tools.workflow_config import SAFETY_ACTIONS, SAFETY_MODES, load_workflow_config, rule_modes, safety_blocked_remotes, safety_rules
 
 SHELL_TOOLS = {"Bash": "bash", "PowerShell": "powershell"}
@@ -69,6 +69,15 @@ PUBLISH = {("npm", "publish"), ("pnpm", "publish"), ("yarn", "publish"), ("twine
            ("docker", "push"), ("cargo", "publish"), ("gem", "push")}
 WEB_PS = {"invoke-webrequest", "iwr", "invoke-restmethod", "irm"}
 SAFE_METHODS = {"GET", "HEAD"}
+PIPE_TRUNCATE_SINKS = {"tail", "head", "more", "less"}
+PS_TRUNCATE_SINKS = {"select-object", "select"}
+GROUP_CLOSE = {"(": ")", "{": "}"}
+GROUP_CLOSERS = {")", "}"}
+SAFE_PIPE_PRODUCERS = {
+    "ls", "dir", "cat", "type", "echo", "printf", "find", "grep", "rg", "sort", "uniq",
+    "wc", "cut", "tr", "awk", "sed", "ps", "env", "printenv",
+    "get-childitem", "gci", "get-content", "gc", "select-string", "sls",
+}
 HEREDOC_RE = re.compile(r"<<(-?)\s*(['\"]?)([^\s'\"<>;&|()]+)\2")
 HOME_RE = re.compile(r"\$\{HOME\}|\$HOME\b|\$env:(?:USERPROFILE|HOME)\b|%USERPROFILE%", re.IGNORECASE)
 
@@ -78,15 +87,23 @@ HOW_SLEEP = "先只做本機 commit，把這件事寫進待決定等人醒來；
 
 
 class Op(str):
-    """Lexer operator: ';' (any command separator), '(' and ')', '>' (next word is written), '<' (next word is read)."""
+    """Lexer operator: ';' (any command separator), '(', ')', '{', '}', '>' (next word is written), '<' (next word is read)."""
 
 
 #---------- lexing: text -> words and operators, honouring quotes, escapes, heredocs and $(...) ----------
 
+def _flatten_subs(sub_sites: dict[int, list[Any]], out: list[list[str]]) -> None:
+    for idx in sorted(sub_sites):
+        for sub_toks, child_sites in sub_sites[idx]:
+            out.append(sub_toks)
+            _flatten_subs(child_sites, out)
+
+
 def lex(text: str, shell: str) -> tuple[list[str], list[list[str]]]:
     """Return the top-level tokens and the token lists of every command substitution found inside."""
+    tokens, sub_sites, _ = _lex_tree(text, 0, shell, in_sub=False)
     nested: list[list[str]] = []
-    tokens, _ = _lex(text, 0, shell, nested, in_sub=False)
+    _flatten_subs(sub_sites, nested)
     return tokens, nested
 
 
@@ -102,9 +119,23 @@ def _skip_heredocs(text: str, i: int, docs: list[tuple[str, bool]]) -> int:
     return i
 
 
-def _lex(text: str, i: int, shell: str, nested: list[list[str]], in_sub: bool) -> tuple[list[str], int]:
+def _brace_expansion_end(text: str, i: int) -> int:
+    """Index just past the '}' when text[i] opens a bash brace expansion ({a,b}, {1..3}); 0 otherwise."""
+    # shortcut: nested expansions ({a,{b,c}}) stay on the group path, upgrade if they show up in real use
+    j = i + 1
+    while j < len(text) and text[j] not in " \t\r\n;|&<>()`'\"${":
+        if text[j] == "}":
+            inner = text[i + 1:j]
+            return j + 1 if ("," in inner or ".." in inner) else 0
+        j += 1
+    return 0
+
+
+def _lex_tree(text: str, i: int, shell: str, in_sub: bool) -> tuple[list[str], dict[int, list[Any]], int]:
     tokens: list[str] = []
+    sub_sites: dict[int, list[Any]] = {}
     word: list[str] = []
+    word_subs: list[Any] = []
     started = False
     depth = 0
     heredocs: list[tuple[str, bool]] = []
@@ -112,21 +143,25 @@ def _lex(text: str, i: int, shell: str, nested: list[list[str]], in_sub: bool) -
     n = len(text)
 
     def flush() -> None:
-        nonlocal word, started
+        nonlocal word, started, word_subs
         if started:
+            tok_idx = len(tokens)
             tokens.append("".join(word))
-        word, started = [], False
+            if word_subs:
+                sub_sites[tok_idx] = word_subs
+        word, started, word_subs = [], False, []
 
     def substitute(j: int) -> int:  # text[j:] follows '$(' — lex it as its own command, return where it ends
-        sub, end = _lex(text, j, shell, nested, in_sub=True)
-        nested.append(sub)
+        sub, child_sites, end = _lex_tree(text, j, shell, in_sub=True)
+        word_subs.append((sub, child_sites))
         word.append("$(sub)")  # the value is unknown, so a path built from it never resolves
         return end
 
     def backtick(j: int) -> int:  # text[j:] follows a bash backtick
         end = text.find("`", j)
         end = n if end < 0 else end
-        nested.append(_lex(text[j:end], 0, shell, nested, in_sub=False)[0])
+        sub, child_sites, _ = _lex_tree(text[j:end], 0, shell, in_sub=False)
+        word_subs.append((sub, child_sites))
         word.append("$(sub)")
         return end + 1
 
@@ -190,12 +225,24 @@ def _lex(text: str, i: int, shell: str, nested: list[list[str]], in_sub: bool) -
             flush()
             i += 1
             if in_sub and depth == 0:
-                return tokens, i
+                return tokens, sub_sites, i
             depth -= 1
             tokens.append(Op(")"))
         elif c == "{" and nxt == "}":  # find -exec... {} placeholder
             word.append("{}")
             started, i = True, i + 2
+        elif c == "{" and shell == "bash" and _brace_expansion_end(text, i):
+            end = _brace_expansion_end(text, i)  # {a,b} or {1..3}: one word, not a group
+            word.append(text[i:end])
+            started, i = True, end
+        elif c == "{":
+            flush()
+            tokens.append(Op("{"))
+            i += 1
+        elif c == "}":
+            flush()
+            tokens.append(Op("}"))
+            i += 1
         elif c == ">":
             if started and ("".join(word) == "*" or "".join(word).isdigit()):
                 word, started = [], False  # 2> or *>: a stream number, not an argument
@@ -223,21 +270,35 @@ def _lex(text: str, i: int, shell: str, nested: list[list[str]], in_sub: bool) -
                 while i < n and text[i] == "<":
                     i += 1
                 tokens.append(Op("<"))
-        elif c in ";|&\n{}":
+        elif c in ";|&\n":
             flush()
-            i += 1
-            if c == "&" and nxt == ">":
+            if c == "|" and nxt == "|":
+                i += 2
+                tokens.append(Op(";"))
+            elif c == "|" and nxt == "&" and shell == "bash":
+                i += 2
+                tokens.append(Op("|"))
+            elif c == "|":
+                i += 1
+                tokens.append(Op("|"))
+            elif c == "&" and nxt == "&":
+                i += 2
+                tokens.append(Op("&&"))
+            elif c == "&" and nxt == ">":
+                i += 1
                 continue  # bash &>: the '>' comes next
-            tokens.append(Op(";"))
-            if c == "\n" and heredocs:
-                i = _skip_heredocs(text, i, heredocs)
-                heredocs = []
+            else:
+                i += 1
+                tokens.append(Op(";"))
+                if c == "\n" and heredocs:
+                    i = _skip_heredocs(text, i, heredocs)
+                    heredocs = []
         else:
             word.append(c)
             started = True
             i += 1
     flush()
-    return tokens, i
+    return tokens, sub_sites, i
 
 
 def _commands(tokens: list[str]) -> Iterator[Any]:
@@ -337,7 +398,7 @@ def _git_out(cwd: str | None, *args: str) -> str | None:
 def _toplevel(cwd: str | None) -> str | None:
     """The repository root around cwd. Without git the nearest folder holding .git stands in,
  so a recursive delete of a repository's root stays blocked."""
-    if cwd is None:
+    if cwd is None or not has_dot_git(cwd):
         return None
     try:
         done = run_git(cwd, "rev-parse", "--show-toplevel", timeout=10)
@@ -401,7 +462,10 @@ class Guard:
                           sleepy=False)
 
     def run(self, text: str, shell: str, cwd: str | None) -> None:
-        tokens, nested = lex(text, shell)
+        tokens, sub_sites, _ = _lex_tree(text, 0, shell, in_sub=False)
+        self._check_pipes(tokens, shell, sub_sites=sub_sites)
+        nested: list[list[str]] = []
+        _flatten_subs(sub_sites, nested)
         for toks in (tokens, *nested):
             stack = [cwd]
             for item in _commands(toks):
@@ -412,6 +476,213 @@ class Guard:
                         stack.pop()
                 else:
                     stack[-1] = self._command(item[0], item[1], shell, stack[-1])
+
+    @staticmethod
+    def _is_trunc_sink(words: list[str], shell: str) -> bool:
+        if not words:
+            return False
+        prog = _prog(words[0])
+        return prog in PIPE_TRUNCATE_SINKS or (
+            shell == "powershell"
+            and prog in PS_TRUNCATE_SINKS
+            and any(a.lower().startswith(("-last", "-first")) for a in words[1:])
+        )
+
+    @staticmethod
+    def _update_pipefail(stripped: list[str], pipefail_on: bool) -> bool:
+        if not stripped or _prog(stripped[0]) != "set":
+            return pipefail_on
+        for j, arg in enumerate(stripped[1:]):
+            if arg == "-opipefail":
+                pipefail_on = True
+            elif arg == "+opipefail":
+                pipefail_on = False
+            elif arg == "pipefail" and j > 0 and "o" in stripped[j]:
+                if stripped[j].startswith("-"):
+                    pipefail_on = True
+                elif stripped[j].startswith("+"):
+                    pipefail_on = False
+        return pipefail_on
+
+    @staticmethod
+    def _has_exit_checks(tokens: list[str], shell: str) -> tuple[bool, bool]:
+        has_pipestatus = shell == "bash" and any("PIPESTATUS" in str(t) for t in tokens if not isinstance(t, Op))
+        has_lastexit = shell == "powershell" and any("$lastexitcode" in str(t).lower() for t in tokens if not isinstance(t, Op))
+        return has_pipestatus, has_lastexit
+
+    @staticmethod
+    def _parse_pipe_units(
+        tokens: list[str], sub_sites: dict[int, list[Any]], start: int = 0,
+        close_op: str | None = None, open_closers: frozenset[str] = frozenset(),
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Parse tokens into structured units (simple commands or (...) / {...} groups) with trailing operators."""
+        units: list[dict[str, Any]] = []
+        words: list[str] = []
+        subs: list[Any] = []
+        k = start
+        n = len(tokens)
+
+        def flush_simple(op: str) -> None:
+            nonlocal words, subs
+            if words or subs or op == "|":
+                units.append({"kind": "simple", "words": _strip_wrappers(words), "subs": subs, "op": op})
+            words, subs = [], []
+
+        while k < n:
+            tok = tokens[k]
+            if not isinstance(tok, Op):
+                words.append(tok)
+                if k in sub_sites:
+                    subs.extend(sub_sites[k])
+                k += 1
+            elif tok in ("<", ">"):
+                if k + 1 < n and not isinstance(tokens[k + 1], Op):
+                    if (k + 1) in sub_sites:
+                        subs.extend(sub_sites[k + 1])
+                    k += 2
+                else:
+                    k += 1
+            elif tok in GROUP_CLOSE:
+                if words or subs:
+                    flush_simple("")
+                inner_start = k + 1
+                next_open = open_closers | ({close_op} if close_op else set())
+                inner, k = Guard._parse_pipe_units(
+                    tokens, sub_sites, inner_start, close_op=GROUP_CLOSE[tok], open_closers=next_open,
+                )
+                inner_tokens = tokens[inner_start:k]
+                group_subs: list[Any] = []
+                # Consume any redirections immediately following `)` or `}` before the trailing operator
+                while k < n and isinstance(tokens[k], Op) and tokens[k] in ("<", ">"):
+                    if k + 1 < n and not isinstance(tokens[k + 1], Op):
+                        if (k + 1) in sub_sites:
+                            group_subs.extend(sub_sites[k + 1])
+                        k += 2
+                    else:
+                        k += 1
+                trailing_op = ""
+                if k < n and isinstance(tokens[k], Op) and tokens[k] not in GROUP_CLOSE and tokens[k] not in GROUP_CLOSERS:
+                    trailing_op = str(tokens[k])
+                    k += 1
+                units.append({
+                    "kind": "group",
+                    "scoped": tok == "(",
+                    "items": inner,
+                    "tokens": inner_tokens,
+                    "subs": group_subs,
+                    "op": trailing_op,
+                })
+            elif tok in GROUP_CLOSERS:
+                if words or subs:
+                    flush_simple("")
+                if tok == close_op:
+                    return units, k + 1
+                if tok in open_closers:
+                    return units, k
+                k += 1
+            else:
+                flush_simple(str(tok))
+                k += 1
+        if words or subs:
+            flush_simple("")
+        return units, k
+
+    @staticmethod
+    def _unit_commands(unit: dict[str, Any]) -> list[list[str]]:
+        if unit["kind"] == "simple":
+            return [unit["words"]] if unit["words"] else []
+        cmds: list[list[str]] = []
+        for child in unit["items"]:
+            cmds.extend(Guard._unit_commands(child))
+        return cmds
+
+    def _unit_trunc_sink(self, unit: dict[str, Any], shell: str) -> list[str] | None:
+        for cmd in self._unit_commands(unit):
+            if self._is_trunc_sink(cmd, shell):
+                return cmd
+        return None
+
+    def _check_pipe_units(
+        self, units: list[dict[str, Any]], shell: str, pipefail_on: bool, has_pipestatus: bool, has_lastexit: bool,
+    ) -> bool:
+        def check_unit_nested(unit: dict[str, Any], pf: bool, in_pipeline: bool) -> bool:
+            for sub_toks, child_sites in unit["subs"]:
+                self._check_pipes(sub_toks, shell, initial_pipefail=pf, sub_sites=child_sites)
+            if unit["kind"] == "group":
+                g_ps, g_le = self._has_exit_checks(unit["tokens"], shell)
+                scoped = unit["scoped"] or in_pipeline
+                child_ps = g_ps if scoped else (has_pipestatus or g_ps)
+                child_le = g_le if scoped else (has_lastexit or g_le)
+                new_pf = self._check_pipe_units(unit["items"], shell, pf, child_ps, child_le)
+                return pf if scoped else new_pf
+            return pf
+
+        idx = 0
+        while idx < len(units):
+            unit = units[idx]
+            if unit["op"] != "|":
+                if unit["kind"] == "simple":
+                    pipefail_on = self._update_pipefail(unit["words"], pipefail_on)
+                pipefail_on = check_unit_nested(unit, pipefail_on, in_pipeline=False)
+                idx += 1
+                continue
+
+            pipe_stages: list[dict[str, Any]] = [unit]
+            check_unit_nested(unit, pipefail_on, in_pipeline=True)
+            end_op = unit["op"]
+            while end_op == "|" and idx + 1 < len(units):
+                idx += 1
+                nxt = units[idx]
+                check_unit_nested(nxt, pipefail_on, in_pipeline=True)
+                pipe_stages.append(nxt)
+                end_op = nxt["op"]
+            idx += 1
+
+            if pipefail_on or has_pipestatus or has_lastexit:
+                continue
+
+            for sink_idx in range(1, len(pipe_stages)):
+                right = self._unit_trunc_sink(pipe_stages[sink_idx], shell)
+                if not right:
+                    continue
+                upstream: list[list[str]] = []
+                for st in pipe_stages[:sink_idx]:
+                    upstream.extend(self._unit_commands(st))
+                if not upstream:
+                    continue
+                risky = [st for st in upstream if _prog(st[0]) not in SAFE_PIPE_PRODUCERS]
+                if not risky and end_op != "&&":
+                    continue
+                lead = risky[0] if risky else upstream[0]
+                how = (
+                    "先加上 set -o pipefail（或檢查 ${PIPESTATUS[0]}），"
+                    "或改用工具內建選項（例 python tools/run_checks.py --tail 20 / --summary），"
+                    "不要用未保護的管線吃掉失敗結束碼"
+                    if shell != "powershell"
+                    else "改為先執行指令再檢查 $LASTEXITCODE（例 `... ; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }`），"
+                         "或改用工具內建 --tail / --summary，不要用管線吃掉失敗結束碼"
+                )
+                self._act(
+                    "block",
+                    f"未保護的管線（{lead[0]} ... | {right[0]}）會吃掉前一個指令的失敗結束碼",
+                    "hooks/safety_guard.py（結束碼保護）",
+                    how,
+                    sleepy=False,
+                )
+                break
+        return pipefail_on
+
+    def _check_pipes(
+        self, tokens: list[str], shell: str, *, initial_pipefail: bool = False, sub_sites: dict[int, list[Any]] | None = None,
+    ) -> None:
+        """Block unprotected `| tail` / `| head` / `| Select-Object -Last` pipelines that swallow exit codes."""
+        subs = sub_sites or {}
+        has_pipe = any(isinstance(tok, Op) and tok == "|" for tok in tokens)
+        if not has_pipe and not subs:
+            return
+        has_pipestatus, has_lastexit = self._has_exit_checks(tokens, shell)
+        units, _ = self._parse_pipe_units(tokens, subs)
+        self._check_pipe_units(units, shell, initial_pipefail, has_pipestatus, has_lastexit)
 
     def _resolve(self, word: str, cwd: str | None, shell: str) -> str | None:
         """Absolute, case-normalised path of `word`, or None when a variable or unknown cwd hides it."""

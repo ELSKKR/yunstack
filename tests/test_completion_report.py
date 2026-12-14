@@ -4,9 +4,11 @@ The report is three things: the plain overview (overview.md), report.html, and t
 said OK. On: `state_ctl.py ready` refuses the merge and names what is missing. Off: none of the three is made or
 checked. Unwritten: on. It replaces review.report_overview (false maps to off).
 """
+import atexit
 import contextlib
 import io
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -28,6 +30,43 @@ def _git(root, *args):
     return subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True, text=True).stdout.strip()
 
 
+_READY_TEMPLATES: dict[str, tuple[tempfile.TemporaryDirectory, str]] = {}
+
+
+def _cleanup_ready_templates() -> None:
+    while _READY_TEMPLATES:
+        _READY_TEMPLATES.popitem()[1][0].cleanup()
+
+
+atexit.register(_cleanup_ready_templates)
+
+
+def _ready_template(workflow: str) -> tuple[str, str]:
+    """Build one ready-case template repo per workflow text; copying beats spawning git per test."""
+    if workflow not in _READY_TEMPLATES:
+        folder = tempfile.TemporaryDirectory()
+        root = make_repo(folder.name, files={".yunstack/workflow.yaml": workflow}, feature="feat/003")
+        spec = root / "specs" / "003-report"
+        spec.mkdir(parents=True)
+        (spec / "spec.md").write_text("# 003\n", encoding="utf-8")
+        (spec / "overview.md").write_text("改前：沒有匯出。改後：按一下就匯出。\n", encoding="utf-8")
+        (spec / "report.html").write_text("<html></html>\n", encoding="utf-8")
+        _git(root, "add", "-A")
+        _git(root, "commit", "-q", "-m", "spec")
+        head = _git(root, "rev-parse", "HEAD")
+        state = {
+            "milestone": {"name": "M", "base_commit": "x", "usage_baseline": "y"},
+            "mode": {"name": "default", "wake_at": None},
+            "specs": [{"id": "003-report", "status": "active", "depends_on": [], "approved_commit": head},
+                      {"id": "001-old", "status": "done", "depends_on": []}],
+            "assumptions": [], "sessions": [], "questions": [], "decisions": [], "next_step": "ship",
+        }
+        (root / ".yunstack" / "state.json").write_text(json.dumps(state), encoding="utf-8")
+        _READY_TEMPLATES[workflow] = (folder, head)
+    folder, head = _READY_TEMPLATES[workflow]
+    return folder.name, head
+
+
 class ReadyCase(unittest.TestCase):
     """A repo with on feat/003 (not merged), its state.json entry, and every piece of the report.
  gh is faked: one open PR whose head is the commit, every check green."""
@@ -38,23 +77,10 @@ class ReadyCase(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         workflow = "preset: personal-app\n" + (f"review:\n{self.review}" if self.review else "") + self.extra
-        self.root = make_repo(self._tmp.name, files={".yunstack/workflow.yaml": workflow}, feature="feat/003")
+        tpl_dir, self.head = _ready_template(workflow)
+        self.root = Path(self._tmp.name) / "repo"
+        shutil.copytree(tpl_dir, self.root)
         self.spec = self.root / "specs" / "003-report"
-        self.spec.mkdir(parents=True)
-        (self.spec / "spec.md").write_text("# 003\n", encoding="utf-8")
-        (self.spec / "overview.md").write_text("改前：沒有匯出。改後：按一下就匯出。\n", encoding="utf-8")
-        (self.spec / "report.html").write_text("<html></html>\n", encoding="utf-8")
-        _git(self.root, "add", "-A")
-        _git(self.root, "commit", "-q", "-m", "spec")
-        self.head = _git(self.root, "rev-parse", "HEAD")
-        state = {
-            "milestone": {"name": "M", "base_commit": "x", "usage_baseline": "y"},
-            "mode": {"name": "default", "wake_at": None},
-            "specs": [{"id": "003-report", "status": "active", "depends_on": [], "approved_commit": self.head},
-                      {"id": "001-old", "status": "done", "depends_on": []}],
-            "assumptions": [], "sessions": [], "questions": [], "decisions": [], "next_step": "ship",
-        }
-        (self.root / ".yunstack" / "state.json").write_text(json.dumps(state), encoding="utf-8")
         self.prs = [{"number": 7, "url": "https://example.invalid/pr/7", "headRefOid": self.head, "isDraft": False,
                      "statusCheckRollup": [{"__typename": "CheckRun", "name": "fast-gate", "status": "COMPLETED",
                                             "conclusion": "SUCCESS"}]}]

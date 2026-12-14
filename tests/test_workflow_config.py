@@ -195,6 +195,7 @@ decisions:
 
 VALID_VERIFICATION = {
     "stop_hook": True,
+    "stop_hook_frequency": "related",
     "checks": ["python -m unittest discover -s tests"],
     "check_timeout_seconds": 300,
     "max_failures": 3,
@@ -304,6 +305,15 @@ class TestVerificationSection(unittest.TestCase):
         cfg = load_preset("personal-app")
         cfg["verification"] = ["stop_hook"]
         self.assertTrue(any(e.startswith("verification") for e in validate_config(cfg)))
+
+    def test_stop_hook_frequency_defaults_to_related_and_validates_values_and_types(self):
+        for name in list_presets()["stable"] + list_presets()["beta"]:
+            self.assertEqual(load_preset(name)["verification"]["stop_hook_frequency"], "related", name)
+        for valid in ("full", "related", "delivery"):
+            self.assertEqual(self._errors(stop_hook_frequency=valid), [], valid)
+        for bad in ("always", "off", "", True, False, 1, None, ["related"], {"mode": "full"}):
+            errors = self._errors(stop_hook_frequency=bad)
+            self.assertTrue(any("verification.stop_hook_frequency" in e for e in errors), f"should reject {bad!r}: {errors}")
 
 
 class TestModulesSection(unittest.TestCase):

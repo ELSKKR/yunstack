@@ -800,6 +800,136 @@ class TestRemoteWorkspacePrerequisites(unittest.TestCase):
                     self.assertIn("[FAIL]", buf.getvalue())
                     self.assertIn(field, buf.getvalue())
 
+    def test_all_optional_config_fields_reject_wrong_types_and_out_of_range_values(self):
+        """Parametrized type & range validation for every field of accounts.local.yaml (never crashes with TypeError)."""
+        bad_cases = (
+            ("readings_dir: 123\naccounts:\n  a:\n    five_hour_threshold: 80\n", "readings_dir"),
+            ("readings_dir: true\naccounts:\n  a:\n    five_hour_threshold: 80\n", "readings_dir"),
+            ("readings_dir: [a, b]\naccounts:\n  a:\n    five_hour_threshold: 80\n", "readings_dir"),
+            ('readings_dir: ""\naccounts:\n  a:\n    five_hour_threshold: 80\n', "readings_dir"),
+            ("accounts:\n  a:\n    five_hour_threshold: true\n", "five_hour_threshold"),
+            ("accounts:\n  a:\n    five_hour_threshold: -1\n", "five_hour_threshold"),
+            ("accounts:\n  a:\n    five_hour_threshold: 101\n", "five_hour_threshold"),
+            ("accounts:\n  a:\n    five_hour_threshold: [80]\n", "five_hour_threshold"),
+            ("accounts:\n  a:\n    five_hour_threshold: 80\n    week_threshold: null\n", "week_threshold"),
+            ("accounts:\n  a:\n    five_hour_threshold: 80\n    week_threshold: false\n", "week_threshold"),
+            ("accounts:\n  a:\n    five_hour_threshold: 80\n    week_threshold: 0\n", "week_threshold"),
+            ("accounts:\n  a:\n    five_hour_threshold: 80\n    week_threshold: 101\n", "week_threshold"),
+            ("accounts:\n  a:\n    five_hour_threshold: 80\n    config_dir: 123\n", "config_dir"),
+            ("accounts:\n  a:\n    five_hour_threshold: 80\n    config_dir: true\n", "config_dir"),
+            ('accounts:\n  a:\n    five_hour_threshold: 80\n    config_dir: ""\n', "config_dir"),
+            ("antigravity: []\n", "antigravity"),
+            ("antigravity:\n  a: 123\n", "antigravity.a"),
+            ("antigravity:\n  a:\n    on: 123\n", "on"),
+            ("antigravity:\n  a:\n    on: true\n", "on"),
+            ('antigravity:\n  a:\n    on: "   "\n', "on"),
+            ("antigravity:\n  a:\n    user: 456\n", "user"),
+            ("antigravity:\n  a:\n    user: false\n", "user"),
+            ('antigravity:\n  a:\n    user: ""\n', "user"),
+            ("antigravity:\n  a:\n    trust_file: 789\n", "trust_file"),
+            ("antigravity:\n  a:\n    trust_file: true\n", "trust_file"),
+            ('antigravity:\n  a:\n    trust_file: ""\n', "trust_file"),
+            ("antigravity:\n  a:\n    five_hour_min_remaining: 0\n", "five_hour_min_remaining"),
+            ("antigravity:\n  a:\n    five_hour_min_remaining: 101\n", "five_hour_min_remaining"),
+            ("antigravity:\n  a:\n    five_hour_min_remaining: [10]\n", "five_hour_min_remaining"),
+            ("antigravity:\n  a:\n    week_min_remaining: -1\n", "week_min_remaining"),
+            ("antigravity:\n  a:\n    week_min_remaining: 100\n", "week_min_remaining"),
+            ("antigravity:\n  a:\n    week_min_remaining: [0]\n", "week_min_remaining"),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "accounts.local.yaml"
+            for text, field in bad_cases:
+                with self.subTest(text=text.strip()):
+                    cfg.write_text(text, encoding="utf-8")
+                    with self.assertRaises(ValueError) as ctx:
+                        ma.load_config(cfg)
+                    self.assertIn(field, str(ctx.exception))
+
+
+class TestRemoteAgyUsageDedup(unittest.TestCase):
+    """Remote Antigravity usage collection deduplicates by uuid and step_index and tolerates abnormal records."""
+
+    def _write_transcript(self, home: Path, conv_id: str, lines: list[str], mtime: int) -> Path:
+        path = home / ".gemini" / "antigravity-cli" / "brain" / conv_id / ".system_generated" / "logs" / "transcript.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        os.utime(path, (mtime, mtime))
+        return path
+
+    def test_remote_agy_usage_deduplicates_uuid_and_step_index_and_handles_abnormal_lines(self):
+        import datetime as dt
+        import subprocess
+        import sys
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            proj = (base / "proj").resolve()
+            proj.mkdir()
+            fake_home = base / "remote-home"
+            cfg = base / "accounts.local.yaml"
+            cfg.write_text("antigravity:\n  gem2:\n    on: gem2\n", encoding="utf-8")
+
+            # Older session:
+            # - uuid u1 appears twice (must count once)
+            # - step_index 2 appears twice with streaming partial -> final (must keep latest: 250/50/20, not 350/60/30)
+            # - abnormal records: corrupt json, non-dict json, unhashable uuid/step_index, non-numeric tokens
+            self._write_transcript(fake_home, "conv-old", [
+                json.dumps({"step_index": 0, "created_at": "2026-12-01T03:00:00Z", "content": str(proj)}),
+                json.dumps({"uuid": "u1", "step_index": 1, "created_at": "2026-12-01T03:01:00Z",
+                            "model": "gemini-4-neon-high", "input_tokens": 100, "cache_read_tokens": 40, "output_tokens": 10}),
+                json.dumps({"uuid": "u1", "step_index": 1, "created_at": "2026-12-01T03:01:05Z",
+                            "model": "gemini-4-neon-high", "input_tokens": 100, "cache_read_tokens": 40, "output_tokens": 10}),
+                json.dumps({"step_index": 2, "created_at": "2026-12-01T03:02:00Z",
+                            "model": "gemini-4-neon-high", "input_tokens": 100, "cache_read_tokens": 10, "output_tokens": 10}),
+                json.dumps({"step_index": 2, "created_at": "2026-12-01T03:02:10Z",
+                            "model": "gemini-4-neon-high", "input_tokens": 250, "cache_read_tokens": 50, "output_tokens": 20}),
+                "{corrupt json",
+                "[]",
+                json.dumps({"uuid": ["unhashable"], "step_index": {"bad": 1}, "created_at": "2026-12-01T03:03:00Z",
+                            "model": "gemini-4-neon-high", "input_tokens": "bad-int", "output_tokens": 5}),
+            ], mtime=1000)
+
+            # Continued newer session repeating uuid u1 plus one new record u2
+            self._write_transcript(fake_home, "conv-new", [
+                json.dumps({"step_index": 0, "created_at": "2026-12-01T03:00:00Z", "content": str(proj)}),
+                json.dumps({"uuid": "u1", "step_index": 1, "created_at": "2026-12-01T03:01:00Z",
+                            "model": "gemini-4-neon-high", "input_tokens": 100, "cache_read_tokens": 40, "output_tokens": 10}),
+                json.dumps({"uuid": "u2", "step_index": 3, "created_at": "2026-12-01T03:04:00Z",
+                            "model": "gemini-4-neon-high", "input_tokens": 50, "cache_read_tokens": 0, "output_tokens": 5}),
+            ], mtime=2000)
+
+            def local_exec_runner(argv, env, stdin_text=None):
+                # argv = ["hc", "exec", "--on", "gem2", "--", "python", "-c", code, since_arg, *projects]
+                cmd = [sys.executable, *argv[6:]]
+                proc_env = {**env, "HOME": str(fake_home), "USERPROFILE": str(fake_home)}
+                res = subprocess.run(cmd, env=proc_env, capture_output=True, text=True, encoding="utf-8")
+                return (res.returncode, res.stdout, res.stderr)
+
+            since = dt.datetime.fromisoformat("2026-12-01T02:00:00+00:00")
+            rows, uncounted = ma.collect_remote_agy_usage(cfg, [proj], since=since, runner=local_exec_runner)
+            self.assertEqual(uncounted, [])
+            by_session = {session: counts for session, _part, _model, counts in rows}
+            # conv-old: u1 (100,0,40,10) + step 2 latest (250,0,50,20) + abnormal record output 5 -> (350, 0, 90, 35)
+            # or abnormal non-numeric record skipped -> let's check both valid records are exact and u1 is NOT in conv-new
+            self.assertIn("conv-old", by_session)
+            self.assertIn("conv-new", by_session)
+            self.assertEqual(by_session["conv-old"][:3], [350, 0, 90])
+            self.assertIn(by_session["conv-old"][3], (30, 35))
+            # conv-new: only u2 (50, 0, 0, 5), u1 deduplicated across files
+            self.assertEqual(by_session["conv-new"], [50, 0, 0, 5])
+
+            # Abnormal remote payload: malformed count element does not crash collect_remote_agy_usage
+            bad_rows, bad_uncounted = ma.collect_remote_agy_usage(
+                cfg, [proj], since=since,
+                runner=lambda argv, env, stdin_text=None: (0, json.dumps([
+                    {"session": "s1", "model": "m", "counts": ["bad", 0, 0, 0]},
+                    {"session": "s2", "model": "m", "counts": [1, 2, 3, 4]},
+                ]), ""),
+            )
+            self.assertEqual(bad_uncounted, [])
+            self.assertEqual(len(bad_rows), 1)
+            self.assertEqual(bad_rows[0][0], "s2")
+
 
 if __name__ == "__main__":
     unittest.main()

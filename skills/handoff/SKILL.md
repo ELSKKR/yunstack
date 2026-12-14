@@ -10,7 +10,7 @@ description: 主 session 換手與安全暫停：把進行中的狀態寫進 sta
 ## 何時用
 
 - start-project 開工完成後換手，讓後續派工在乾淨脈絡開始。
-- 每份規格 ship 完（已合併或列進「等你測」）且 `runtime.auto_handoff` 是 `true`；不看上下文用量。`false` 時 dispatch 只提醒，人說換才用。
+- 每份規格 ship 完（已合併或列進「等你測」）且 `runtime.auto_handoff` 是 `true`；不看上下文用量。`false` 時 dispatch 只提醒，人說換才用；但同一主 session 連續交付達 2 份規格後，`state_ctl.py` 會強制提醒換手（`handoff` 執行後計數歸零重新起算）。
 - 額度到門檻要等。
 - 使用者說「我要關機了」。
 

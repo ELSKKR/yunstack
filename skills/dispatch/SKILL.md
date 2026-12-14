@@ -37,14 +37,14 @@ description: 主 session 平常待的地方：照規格先後派工、等回報�
   - 原型或美術換階段（例：v2→v3、版面→美術）：下一階段開新 session 派，不沿用上一輪的 session；任務單與附件不放上一輪的截圖或截圖路徑，要沿用的結論寫成文字，避免舊版視覺細節干擾下一階段。
   - 派工時寫一行「派了誰、用哪個模型、為什麼」，讓使用者與複盤看得出分工依據。
   - 任務單不重貼專案規則檔已有的共用規則，避免和規則檔漂移並省脈絡。
-- **等**：`<平台> wait_any --bg` 一律背景跑，才能在子 session 完成或卡住時叫醒主 session。
+- **等**：`<平台> wait_any --bg` 一律背景跑，才能在子 session 完成或卡住時叫醒主 session。收到 `herdr` 的 `blocked (auth)` 通知（含主動推送）時，先跑 `<平台> triage_auth <位址>` 自動分辨真實認證阻塞、仍在工作中（誤報：續等）或已完成待收件（誤報：直接收件），真實阻塞或畫面無法判讀才人工介入。
 - **被叫醒**：每次都照 state.json 的 `sessions` 巡檢全部子 session（`<平台> read <位址>`），不只看叫醒你的那個，避免漏掉其他同時卡住或完成的幫手。
 - **子 session 的題目**：
   - decision-rules 第 1、2 列：改寫成白話再問人，先說這題在決定什麼、選錯會怎樣，再用 `<平台> send` 回答。
   - 人不在時寫進 state.json 的 `questions`，跳去派不依賴它的規格。
   - 第 3 列「跨規格的程式介面」由主 session 決定並寫明理由；影響 2 份以上規格時，是問顧問的建議時機，但不強制。
 - **收尾**：implement 回報做完就走 ship；若實作者為 Antigravity（`agy`）於 linked worktree 沙盒中無法執行 `git`，或派駐於遠端 Windows 使用者帳號（`--on <遠端機器>`）因沙盒執行 Python 失敗（`-1073741502`）而無法自跑測試，維持 linked worktree 模式，由主 session 於主機在該 worktree 檢視變更、代跑測試（含 TDD 紅／綠燈驗證、`run_checks.py`、`check_spec.py --collect` 與 `--stage post`）並代為 commit，取得 commit hash 後再銜接審查與 ship。遠端 Windows 使用者帳號上的審查任務若同樣無法執行 Python，亦由主 session 在主機代跑重現或驗證指令。子 session 驗收完用 `<平台> archive <位址>` 封存不刪，保留紀錄供日後查證，並從 `sessions` 移除。
-- **換手**：看 `runtime.auto_handoff`。`true`：每份規格 ship 完（已合併或列進「等你測」）就交給 handoff 換主 session，不看上下文用量，讓每份規格都在乾淨脈絡裡協調。`false`：不自動換，ship 完只提醒人「可以換手」，人說換才交給 handoff。額度到門檻要等、人說要關機，不論開關都交給 handoff。
+- **換手**：看 `runtime.auto_handoff`。`true`：每份規格 ship 完（已合併或列進「等你測」）就交給 handoff 換主 session，不看上下文用量，讓每份規格都在乾淨脈絡裡協調。`false`：不自動換，ship 完只提醒人「可以換手」，人說換才交給 handoff；但同一主 session 連續交付達 2 份規格後，`state_ctl.py` 會自動印出換手提醒（不因 `runtime.auto_handoff: false` 靜音，換手後重新起算），避免長對話累積過高快取讀成本。額度到門檻要等、人說要關機，不論開關都交給 handoff。
 - **額度用完**：還有帳號沒到門檻就換帳號派；全部到門檻（`platform_ctl.py spawn` 開了多帳號選配時會回停派、結束碼 2）時停派，把最早的刷新時間寫進 state.json 的叫醒時間，刷新後自動接著派、並叫卡在額度訊息的子 session 繼續，不等人，讓夜間或長時間開發能自動續跑。
 
 ## 零件

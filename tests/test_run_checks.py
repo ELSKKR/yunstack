@@ -143,6 +143,21 @@ class TestCliRecordsGreen(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(last_full_green(self.root), working_tree_id(self.root))
 
+    def test_verification_tree_id_ignores_spec_evidence_files_only(self):
+        from tools.run_checks import verification_tree_id
+        spec_dir = self.root / "specs" / "001-demo"
+        spec_dir.mkdir(parents=True)
+        (spec_dir / "spec.md").write_text("# demo\n", encoding="utf-8")
+        (self.root / "app.py").write_text("x = 1\n", encoding="utf-8")
+        before = verification_tree_id(self.root)
+        # Updating evidence files under specs/<spec>/ must NOT change verification_tree_id
+        for name in ("proof.md", "review.md", "tdd-red.md", "decisions.md"):
+            (spec_dir / name).write_text("evidence updated\n", encoding="utf-8")
+        self.assertEqual(verification_tree_id(self.root), before)
+        # Updating non-evidence files (code, test, or spec.md) MUST invalidate it
+        (self.root / "app.py").write_text("x = 2\n", encoding="utf-8")
+        self.assertNotEqual(verification_tree_id(self.root), before)
+
 
 class TestCliTailAndSummary(unittest.TestCase):
     """--tail N and --summary keep output compact while preserving non-zero exit codes on failure."""

@@ -19,6 +19,7 @@ import fnmatch
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -30,8 +31,8 @@ if __package__ in (None, ""):
 
 from hooks.blackbox_guard import _glob_match
 from hooks.safety_guard import load_mode
-from tools.git_cmd import run_git, state_path
-from tools.run_checks import TAIL_LINES, _argv, last_full_green, working_tree_id
+from tools.git_cmd import fast_git_head, fast_ref_sha, git_missing, has_dot_git, run_git, state_path
+from tools.run_checks import TAIL_LINES, _argv, last_full_green, verification_tree_id, working_tree_id, working_tree_ids
 from tools.workflow_config import load_preset, load_valid_config, safety_rules
 
 LEGACY_CATEGORIES = set("ABCDEFGHI")
@@ -347,6 +348,8 @@ def _merged(spec_path: Path, root: Path, base: str, commit: str | None = None) -
  nothing: spec_writer commits it there before the feature branch starts (fix3).
  commit None: the spec folder is clean, completed (state.json status done, or has delivered proof.md when unlisted),
  and the last commit on HEAD that touched it is already on `base`. No git, no base, no commit = not merged."""
+    if not has_dot_git(root):
+        return False
     if commit is None:
         try:
             own = spec_path.resolve().relative_to(root.resolve()).as_posix()
@@ -495,22 +498,111 @@ def _git(root: Path, *args: str) -> subprocess.CompletedProcess:
     return run_git(root, *args)
 
 
-def _branch_changes(root: Path, base: str) -> list[str] | str | None:
+def _probe_git_head(root: Path, git_ctx: dict[str, Any] | None) -> None:
+    """Populate `in_git`, `head_branch`, and `head_sha` in `git_ctx` with minimal git subprocesses."""
+    if git_ctx is None or "in_git" in git_ctx:
+        return
+    if not has_dot_git(root) or shutil.which("git") is None:
+        git_ctx["in_git"] = False
+        git_ctx["head_branch"] = ""
+        git_ctx["head_sha"] = None
+        return
+    fast = fast_git_head(root)
+    if fast is not None:
+        git_ctx["in_git"] = True
+        git_ctx["head_branch"], git_ctx["head_sha"] = fast
+        return
+    res = _git(root, "rev-parse", "--is-inside-work-tree", "--abbrev-ref", "HEAD", "HEAD")
+    lines = res.stdout.splitlines()
+    if res.returncode == 0 and len(lines) == 3 and lines[0].strip() == "true":
+        git_ctx["in_git"] = True
+        git_ctx["head_branch"] = lines[1].strip()
+        git_ctx["head_sha"] = lines[2].strip()
+        return
+    in_git = _git(root, "rev-parse", "--is-inside-work-tree").returncode == 0
+    git_ctx["in_git"] = in_git
+    if not in_git:
+        git_ctx["head_branch"] = ""
+        git_ctx["head_sha"] = None
+
+
+def _inside_work_tree(root: Path, git_ctx: dict[str, Any] | None = None) -> bool:
+    if git_ctx is not None:
+        _probe_git_head(root, git_ctx)
+        return bool(git_ctx["in_git"])
+    return has_dot_git(root) and shutil.which("git") is not None and _git(root, "rev-parse", "--is-inside-work-tree").returncode == 0
+
+
+def _head_branch(root: Path, git_ctx: dict[str, Any] | None = None) -> str:
+    if git_ctx is not None:
+        _probe_git_head(root, git_ctx)
+        if "head_branch" in git_ctx:
+            return str(git_ctx["head_branch"])
+    branch = _git(root, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+    if git_ctx is not None:
+        git_ctx["head_branch"] = branch
+    return branch
+
+
+def _head_sha(root: Path, git_ctx: dict[str, Any] | None = None) -> str | None:
+    if git_ctx is not None:
+        _probe_git_head(root, git_ctx)
+        if "head_sha" in git_ctx:
+            return git_ctx["head_sha"]
+    res = _git(root, "rev-parse", "--verify", "--quiet", "HEAD")
+    sha = res.stdout.strip() if res.returncode == 0 else None
+    if git_ctx is not None:
+        git_ctx["head_sha"] = sha
+    return sha
+
+
+def _cached_merge_base(root: Path, base: str, git_ctx: dict[str, Any] | None = None) -> subprocess.CompletedProcess:
+    key = ("merge_base", base)
+    if git_ctx is not None and key in git_ctx:
+        return git_ctx[key]
+    head = _head_sha(root, git_ctx)
+    if head and fast_ref_sha(root, base) == head:
+        res = subprocess.CompletedProcess(["git", "merge-base", base, "HEAD"], 0, head + "\n", "")
+    else:
+        res = _git(root, "merge-base", base, "HEAD")
+    if git_ctx is not None:
+        git_ctx[key] = res
+    return res
+
+
+def _untracked_files(root: Path, git_ctx: dict[str, Any] | None = None) -> list[str]:
+    if git_ctx is not None and "untracked" in git_ctx:
+        return list(git_ctx["untracked"])
+    files = _git(root, "ls-files", "--others", "--exclude-standard").stdout.splitlines()
+    if git_ctx is not None:
+        git_ctx["untracked"] = files
+    return files
+
+
+def _branch_changes(root: Path, base: str, git_ctx: dict[str, Any] | None = None) -> list[str] | str | None:
     """Paths the feature branch changed since it left `base` (committed or not, untracked included), relative to
  the project; None outside git or on the base branch itself; a message when the base is not found."""
-
-    def git(*args: str) -> subprocess.CompletedProcess:
-        return _git(root, *args)
-
-    if git("rev-parse", "--is-inside-work-tree").returncode != 0:
+    if not _inside_work_tree(root, git_ctx):
         return None
-    if git("rev-parse", "--abbrev-ref", "HEAD").stdout.strip() == base:
+    if _head_branch(root, git_ctx) == base:
         return None  # working on the base branch itself: there is no feature branch
-    merge_base = git("merge-base", base, "HEAD")
+    merge_base = _cached_merge_base(root, base, git_ctx)
+    if git_missing(merge_base):
+        if git_ctx is not None:
+            git_ctx["in_git"] = False
+        return None
     if merge_base.returncode != 0:
         return f"找不到比對基準 {base}（git.main_branch），查不了功能分支有沒有混進工作流文件"
-    changed = git("diff", "--no-renames", "--name-only", "--relative", merge_base.stdout.strip()).stdout.splitlines()
-    return changed + git("ls-files", "--others", "--exclude-standard").stdout.splitlines()
+    mb = merge_base.stdout.strip()
+    diff_res = _git(root, "diff", "--no-renames", "--name-only", "--relative", mb)
+    if git_missing(diff_res):
+        if git_ctx is not None:
+            git_ctx["in_git"] = False
+        return None
+    changed = diff_res.stdout.splitlines()
+    if git_ctx is not None:
+        git_ctx[("diff_files", mb)] = list(changed)
+    return changed + _untracked_files(root, git_ctx)
 
 
 def _workflow_doc_problems(spec_path: Path, root: Path, changes: list[str] | str | None, docs: list[str]) -> list[str]:
@@ -579,16 +671,24 @@ def _missing_test_problems(root: Path, changes: list[str] | str | None) -> list[
     return ["這些程式檔是這個分支新增或改的，沒有對應的測試檔 tests/test_<同名>.py：" + "、".join(missing)]
 
 
-def _full_checks_problems(config: dict[str, Any], root: Path) -> list[str]:
+def _full_checks_problems(config: dict[str, Any], root: Path, git_ctx: dict[str, Any] | None = None) -> list[str]:
     """locally, these very files passed run_checks.py (every check, untimed).
  CI runs the checks itself, so it is not held; without git there is no tree to compare."""
     if os.environ.get("CI") or not (config.get("verification") or {}).get("checks"):
         return []
+    if not _inside_work_tree(root, git_ctx):
+        return []
+    recorded = last_full_green(root)
+    if recorded is None:
+        if _head_sha(root, git_ctx) is None:
+            return []  # unborn HEAD: working_tree_id cannot read-tree HEAD
+        return ["目前的檔案內容還沒通過完整的 verification.checks："
+                "先跑 python <yunstack>/tools/run_checks.py 全綠，再跑這個檢查"]
     try:
-        tree = working_tree_id(root)
+        full_tree, v_tree = working_tree_ids(root)
     except (OSError, subprocess.CalledProcessError):
         return []
-    if tree == last_full_green(root):
+    if recorded in (v_tree, full_tree):
         return []
     return ["目前的檔案內容還沒通過完整的 verification.checks："
             "先跑 python <yunstack>/tools/run_checks.py 全綠，再跑這個檢查"]
@@ -661,7 +761,9 @@ def collect_proof(spec_dir: Path | str, project_root: Path | str) -> list[tuple[
     return results
 
 
-def _check_lite(spec_path: Path, config: dict[str, Any], stage: str, root: Path) -> list[str]:
+def _check_lite(
+    spec_path: Path, config: dict[str, Any], stage: str, root: Path, git_ctx: dict[str, Any] | None = None,
+) -> list[str]:
     spec = spec_path / "spec.md"
     if not spec.exists():
         return ["缺 spec.md"]
@@ -712,9 +814,15 @@ def _check_lite(spec_path: Path, config: dict[str, Any], stage: str, root: Path)
     if decisions.exists() and bool((config.get("modules") or {}).get("decision-rules", True)):
         problems.extend(_check_lite_decisions(decisions))
 
+    if git_ctx is None:
+        git_ctx = {}
+
+    git_cfg = config["git"]
+    changes = _branch_changes(root, git_cfg["main_branch"], git_ctx)
+
     # Item 5: red-light evidence when the tdd module is on.
     if bool((config.get("modules") or {}).get("tdd", True)):
-        problems.extend(_tdd_red_problems(spec_path, root, (config.get("git") or {}).get("main_branch")))
+        problems.extend(_tdd_red_problems(spec_path, root, git_cfg.get("main_branch"), git_ctx))
 
     # every condition has evidence or 「待人工驗收」.
     if bool((config.get("modules") or {}).get("proof", True)):
@@ -728,11 +836,9 @@ def _check_lite(spec_path: Path, config: dict[str, Any], stage: str, root: Path)
     problems.extend(_review_problems(spec_path, numbers))
 
     # the commits review.md and proof.md cite are still in HEAD's history.
-    problems.extend(_stale_commit_problems(spec_path, root))
+    problems.extend(_stale_commit_problems(spec_path, root, git_ctx))
 
     # the feature branch carries no workflow documents; an empty git.workflow_docs turns this off.
-    git_cfg = config["git"]
-    changes = _branch_changes(root, git_cfg["main_branch"])
     if git_cfg["workflow_docs"]:
         problems.extend(_workflow_doc_problems(spec_path, root, changes, git_cfg["workflow_docs"]))
 
@@ -743,7 +849,7 @@ def _check_lite(spec_path: Path, config: dict[str, Any], stage: str, root: Path)
     problems.extend(_missing_test_problems(root, changes))
 
     # run_checks.py passed on these files before delivery.
-    problems.extend(_full_checks_problems(config, root))
+    problems.extend(_full_checks_problems(config, root, git_ctx))
     return problems
 
 
@@ -757,7 +863,7 @@ def _citing_text(name: str, text: str) -> str:
     return "\n".join([*prose, *(row["處理"] for row in findings)])
 
 
-def _stale_commit_problems(spec_path: Path, root: Path) -> list[str]:
+def _stale_commit_problems(spec_path: Path, root: Path, git_ctx: dict[str, Any] | None = None) -> list[str]:
     """commits cited in review.md and proof.md (outside output blocks) that HEAD's history does not
  hold, e.g. left behind by a rebase. Without git or outside a repository there is nothing to ask."""
     cited: dict[str, list[str]] = {}
@@ -768,11 +874,23 @@ def _stale_commit_problems(spec_path: Path, root: Path) -> list[str]:
                 files = cited.setdefault(token, [])
                 if name not in files:
                     files.append(name)
-    if not cited or _git(root, "rev-parse", "--is-inside-work-tree").returncode != 0:
+    if not cited or not _inside_work_tree(root, git_ctx):
         return []
+    head = _head_sha(root, git_ctx)
+    unresolved = [(tok, files) for tok, files in cited.items() if not (head and head.startswith(tok.lower()))]
+    if not unresolved:
+        return []
+    rev_list = _git(root, "rev-list", "--max-count=501", "HEAD")
+    if git_missing(rev_list) or rev_list.returncode != 0:
+        return []
+    ancestors = rev_list.stdout.splitlines()
+    complete = len(ancestors) <= 500
     problems = []
-    for token, files in cited.items():
-        if _git(root, "merge-base", "--is-ancestor", token.lower(), "HEAD").returncode == 0:
+    for token, files in unresolved:
+        low = token.lower()
+        if any(sha.startswith(low) for sha in ancestors):
+            continue
+        if not complete and _git(root, "merge-base", "--is-ancestor", low, "HEAD").returncode == 0:
             continue
         if token.isdigit() and _git(root, "rev-parse", "--verify", "--quiet", f"{token}^{{commit}}").returncode != 0:
             continue  # a number, not a commit
@@ -886,7 +1004,9 @@ def _is_code_change(rel_path: str) -> bool:
     return Path(norm).suffix.lower() in CODE_SUFFIXES
 
 
-def _tdd_red_problems(spec_path: Path, root: Path | None = None, main_branch: str | None = None) -> list[str]:
+def _tdd_red_problems(
+    spec_path: Path, root: Path | None = None, main_branch: str | None = None, git_ctx: dict[str, Any] | None = None,
+) -> list[str]:
     tdd_red = spec_path / "tdd-red.md"
     if not tdd_red.exists():
         return ["缺 tdd-red.md（每個 user story 第一次失敗的測試輸出最後 20 行；不適用就寫「不適用：理由」）"]
@@ -895,16 +1015,18 @@ def _tdd_red_problems(spec_path: Path, root: Path | None = None, main_branch: st
         return ["缺 tdd-red.md（每個 user story 第一次失敗的測試輸出最後 20 行；不適用就寫「不適用：理由」）"]
     if NA_REASON_RE.search(FENCE_RE.sub("", text)) or root is None or not main_branch:
         return []
-    if _git(root, "rev-parse", "--is-inside-work-tree").returncode != 0:
+    if not _inside_work_tree(root, git_ctx):
         return []
-    if _git(root, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip() == main_branch:
+    if _head_branch(root, git_ctx) == main_branch:
         return []
-    merge_base = _git(root, "merge-base", main_branch, "HEAD")
+    merge_base = _cached_merge_base(root, main_branch, git_ctx)
     if merge_base.returncode != 0:
         return []
     try:
         tdd_rel = tdd_red.resolve().relative_to(root.resolve()).as_posix()
     except ValueError:
+        return []
+    if tdd_rel in _untracked_files(root, git_ctx):
         return []
     dirty_tdd = _git(root, "status", "--porcelain", "--", f"./{tdd_rel}")
     if dirty_tdd.returncode != 0 or dirty_tdd.stdout.strip():
@@ -913,10 +1035,15 @@ def _tdd_red_problems(spec_path: Path, root: Path | None = None, main_branch: st
     tdd_commit = tdd_log.stdout.strip() if tdd_log.returncode == 0 else ""
     if not tdd_commit:
         return []
-    committed_after = _git(root, "diff", "--no-renames", "--name-only", "--relative", f"{tdd_commit}..HEAD").stdout.splitlines()
+    head = _head_sha(root, git_ctx)
+    committed_after = (
+        []
+        if head and tdd_commit == head
+        else _git(root, "diff", "--no-renames", "--name-only", "--relative", f"{tdd_commit}..HEAD").stdout.splitlines()
+    )
     uncommitted = (
         _git(root, "diff", "--no-renames", "--name-only", "--relative", "HEAD").stdout.splitlines()
-        + _git(root, "ls-files", "--others", "--exclude-standard").stdout.splitlines()
+        + _untracked_files(root, git_ctx)
     )
     newer_code = sorted({p for p in (*committed_after, *uncommitted) if _is_code_change(p)})
     if newer_code:
@@ -930,6 +1057,7 @@ def check(
     config: dict[str, Any] | None = None,
     project_root: Path | str | None = None,
     stage: str = "post",
+    _git_ctx: dict[str, Any] | None = None,
 ) -> list[str]:
     """Validate one spec directory according to workflow config."""
     spec_path = Path(spec_dir)
@@ -937,7 +1065,7 @@ def check(
     if config is None:
         config = load_valid_config(project_root=root)
     try:
-        return _check_lite(spec_path, config, stage, root)
+        return _check_lite(spec_path, config, stage, root, _git_ctx)
     except UnreadableFile as exc:
         return [str(exc)]
 

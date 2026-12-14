@@ -21,22 +21,43 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import importlib.util
 import json
 import sys
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from tools.git_cmd import state_path
-from tools.transcripts import (File, add_source_args, agy_files_from_args, default_config_dirs, files_from_args,
-                               parse_time, read_records, unreadable_lines)
+from tools.transcripts import (File, add_source_args, agy_files_from_args, default_config_dirs, expand_projects,
+                               files_from_args, parse_time, read_records, unreadable_lines)
 from tools.workflow_config import load_valid_config, parse_yaml_text, role_choices, validate_roles
 
 FIELDS = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens")
 READABLE_ENGINES = {"claude", "antigravity"}
 Row = tuple[str, str, str, list[int]]  # (session, part, model, counts in FIELDS order)
+MULTI_ACCOUNT = Path(__file__).resolve().parent.parent / "extras" / "multi-account" / "multi_account.py"
+_remote_runner: Callable[..., tuple[int, str, str]] | None = None
+
+
+def collect_remote_usage(
+    root: Path,
+    projects: list[Path],
+    since: dt.datetime | None = None,
+    runner: Callable[..., tuple[int, str, str]] | None = None,
+) -> tuple[list[Row], list[str]]:
+    """Collect remote Antigravity usage via extras/multi-account when .yunstack/accounts.local.yaml exists."""
+    accounts_path = root / ".yunstack" / "accounts.local.yaml"
+    if not accounts_path.is_file() or not MULTI_ACCOUNT.is_file():
+        return [], []
+    spec = importlib.util.spec_from_file_location("multi_account", MULTI_ACCOUNT)
+    if spec is None or spec.loader is None:
+        return [], []
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.collect_remote_agy_usage(accounts_path, projects, since=since, runner=runner or _remote_runner)
 
 
 def make_baseline(now: dt.datetime | None = None, note: str = "") -> str:
@@ -83,8 +104,8 @@ def render(rows: list[Row], uncounted: list[str], since_text: str, estimate: int
     """factor is experiment.stop_factor, the same factor as run-experiment's stop rule."""
     total = sum(sum(counts) for *_, counts in rows)
     sessions = len({row[0] for row in rows})
-    has_agy = any(part == "Antigravity" for _, part, _, _ in rows)
-    has_claude = any(part != "Antigravity" for _, part, _, _ in rows)
+    has_agy = any(part.startswith("Antigravity") for _, part, _, _ in rows)
+    has_claude = any(not part.startswith("Antigravity") for _, part, _, _ in rows)
     if has_claude and has_agy:
         scope = "含 Claude Code、Antigravity"
     elif has_agy:
@@ -100,9 +121,14 @@ def render(rows: list[Row], uncounted: list[str], since_text: str, estimate: int
     for session, part, model, counts in rows:
         numbers = " | ".join(f"{n:,}" for n in counts)
         lines.append(f"| {session} | {part} | {model} | {numbers} | {sum(counts):,} |")
-    lines += [f"| {engine} | — | — | 未計入（讀不到用量） | | | | |" for engine in uncounted]
+    for engine in uncounted:
+        if "：" in engine and "未計入" in engine:
+            label, note = engine.split("：", 1)
+            lines.append(f"| {label} | — | — | {note} | | | | |")
+        else:
+            lines.append(f"| {engine} | — | — | 未計入（讀不到用量） | | | | |")
     if uncounted:
-        lines.append(f"\n[WARN] 以下引擎未計入（讀不到逐字稿或尚未支援）：{'、'.join(uncounted)}")
+        lines.append(f"\n[WARN] 以下引擎或帳號未計入（讀不到逐字稿或尚未支援）：{'、'.join(uncounted)}")
     if estimate:
         ratio = total / estimate
         if ratio >= factor or ratio <= 1 / factor:
@@ -231,12 +257,17 @@ def main(argv: list[str] | None = None) -> int:
     dirs, note = config_dirs(root, args.config_dir)
     args.config_dir = [str(d) for d in dirs]
     unreadable: list[Path] = []
+    projects = expand_projects(root, args.also)
     claude_files = files_from_args(args, unreadable)
     agy_files = agy_files_from_args(args, unreadable)
     files = claude_files + agy_files
+    remote_rows, remote_uncounted = collect_remote_usage(root, projects, since)
     folders_line = "讀了這些 Claude Code 設定資料夾：" + "、".join(str(d) for d in dirs)
-    uncounted, uses_claude = uncounted_engines(cfg, root, has_claude=bool(claude_files), has_agy=bool(agy_files))
-    if not files:
+    uncounted, uses_claude = uncounted_engines(
+        cfg, root, has_claude=bool(claude_files), has_agy=bool(agy_files) or bool(remote_rows)
+    )
+    uncounted = [*uncounted, *remote_uncounted]
+    if not files and not remote_rows:
         if not uses_claude and uncounted:
             print(render([], uncounted, since_text, args.estimate, cfg["experiment"]["stop_factor"]))
             print("\n" + "\n".join([folders_line, *([note] if note else []), *unreadable_lines(unreadable)]))
@@ -244,7 +275,7 @@ def main(argv: list[str] | None = None) -> int:
         print("\n".join([folders_line, *([note] if note else []), *unreadable_lines(unreadable)]))
         print("[FAIL] 找不到逐字稿：檢查 --project、--also、--config-dir 與 --agy-dir")
         return 1
-    rows = milestone_usage(files, since, unreadable)
+    rows = (milestone_usage(files, since, unreadable) if files else []) + remote_rows
     print(render(rows, uncounted, since_text, args.estimate, cfg["experiment"]["stop_factor"]))
     print("\n" + "\n".join([folders_line, *([note] if note else []), *unreadable_lines(unreadable)]))
     return 0

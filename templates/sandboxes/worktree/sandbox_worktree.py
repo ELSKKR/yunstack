@@ -13,9 +13,11 @@ which one is left.
 from __future__ import annotations
 
 import argparse
+import ctypes
 import fnmatch
 import os
 import re
+import shutil
 import socket
 import stat
 import subprocess
@@ -109,15 +111,56 @@ def hide_blackbox_files(worktree: Path, spec: str, patterns: list[str] | None = 
     return removed
 
 
+def _clear_readonly(path: Path, is_dir: bool = False) -> None:
+    """Clear read-only attributes on a file or directory (handles Windows FILE_ATTRIBUTE_READONLY too)."""
+    if os.name == "nt":
+        try:
+            attrs = ctypes.windll.kernel32.GetFileAttributesW(str(path))
+            if attrs != -1 and (attrs & 0x1):  # FILE_ATTRIBUTE_READONLY
+                ctypes.windll.kernel32.SetFileAttributesW(str(path), attrs & ~0x1)
+        except Exception:
+            pass
+        try:
+            os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+        except OSError:
+            pass
+    else:
+        try:
+            os.chmod(path, 0o700 if is_dir else 0o600)
+        except OSError:
+            pass
+
+
 def _make_writable(target: Path) -> None:
-    for folder, _, files in os.walk(target):
+    if not target.exists():
+        return
+    _clear_readonly(target, is_dir=target.is_dir())
+    for folder, dirs, files in os.walk(target, topdown=True):
+        folder_path = Path(folder)
+        _clear_readonly(folder_path, is_dir=True)
+        for name in dirs:
+            _clear_readonly(folder_path / name, is_dir=True)
         for name in files:
-            file = Path(folder) / name
-            try:
-                if not os.access(file, os.W_OK):
-                    os.chmod(file, stat.S_IWRITE | stat.S_IREAD)
-            except OSError:
-                pass
+            _clear_readonly(folder_path / name, is_dir=False)
+
+
+def _force_rmtree(target: Path) -> None:
+    """Delete a directory tree even when Windows read-only bits exist on nested files or folders."""
+    if not target.exists():
+        return
+    _make_writable(target)
+
+    def _on_error(func, raw_path, _exc):
+        p = Path(raw_path)
+        _clear_readonly(p, is_dir=p.is_dir())
+        if p.parent.exists():
+            _clear_readonly(p.parent, is_dir=True)
+        func(raw_path)
+
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(target, onexc=_on_error)
+    else:
+        shutil.rmtree(target, onerror=_on_error)
 
 
 def _cleanup_failed_create(root: Path, path: Path, branch: str) -> None:
@@ -128,6 +171,11 @@ def _cleanup_failed_create(root: Path, path: Path, branch: str) -> None:
             git(root, "worktree", "remove", "--force", str(path))
         except RuntimeError:
             pass
+        if path.exists():
+            try:
+                _force_rmtree(path)
+            except OSError:
+                pass
     try:
         git(root, "worktree", "prune")
     except RuntimeError:
@@ -161,6 +209,21 @@ def _registered(cwd: Path) -> list[Path]:
     return [Path(line[len("worktree "):]).resolve() for line in listed.splitlines() if line.startswith("worktree ")]
 
 
+def _is_locked(cwd: Path, target: Path) -> bool:
+    """True when git worktree list --porcelain marks `target` as locked."""
+    listed = git(cwd, "worktree", "list", "--porcelain")
+    current: Path | None = None
+    for line in listed.splitlines():
+        if line.startswith("worktree "):
+            current = Path(line[len("worktree "):]).resolve()
+        elif line == "locked" or line.startswith("locked "):
+            if current == target:
+                return True
+        elif not line.strip():
+            current = None
+    return False
+
+
 def remove(cwd: Path, path: str) -> list[str]:
     """Remove one linked worktree; returns what is still there (empty = removed). Nothing is touched before the
     target is known to be a linked worktree: run from inside one, --show-toplevel names that worktree, not the
@@ -171,6 +234,7 @@ def remove(cwd: Path, path: str) -> list[str]:
         raise RuntimeError(f"{target} 是主資料夾，不是另開的 worktree：不移除")
     if target not in linked:
         raise RuntimeError(f"{target} 不是這個專案登記的 worktree（git worktree list 看得到的才移除）")
+    locked = _is_locked(main, target)
     _make_writable(target)
     reason = ""
     if target.exists():
@@ -178,6 +242,12 @@ def remove(cwd: Path, path: str) -> list[str]:
             git(main, "worktree", "remove", "--force", str(target))
         except RuntimeError as exc:
             reason = f"（git：{exc}）"
+        if target.exists() and not locked:
+            try:
+                _force_rmtree(target)
+                reason = ""
+            except OSError as exc:
+                reason = f"（刪除殘留目錄失敗：{exc}）"
     if not target.exists():
         git(main, "worktree", "prune")  # folder gone (now or before): drop the entry that points at it
     left = []

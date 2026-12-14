@@ -602,5 +602,31 @@ class TestHerdrAppInstallUrls(unittest.TestCase):
             self.assertNotIn("releases.herdr.dev/core/", info["manual"])
 
 
+class TestBootstrapSkillLoadCheck(unittest.TestCase):
+    """Bootstrap checks whether yunstack Skill/plugin is loaded in installed CLIs and prints install/restart guidance."""
+
+    def test_bootstrap_reports_missing_skill_load_for_installed_claude_and_agy(self):
+        with tempfile.TemporaryDirectory(prefix="yunstack-bs-skill-") as tmp:
+            root = Path(tmp)
+            fake_home = root / "home"
+            fake_home.mkdir()
+            fake_bin = root / "bin"
+            _make_fake_cli(fake_bin, "git", "git version 2.47.0")
+            _make_fake_cli(fake_bin, "claude", "2.0.0")
+            _make_fake_cli(fake_bin, "agy", "0.2.0")
+            project = root / "app"
+            env = _isolated_env(fake_home, fake_bin)
+            res = subprocess.run(
+                [sys.executable, str(BOOTSTRAP_PY), "--project", str(project), "--os", "linux"],
+                cwd=root, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace",
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn("skill-claude", res.stdout)
+            self.assertIn("skill-antigravity", res.stdout)
+            self.assertIn("claude plugin install", res.stdout)
+            self.assertIn("agy plugin install", res.stdout)
+            self.assertIn("重開", res.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -251,3 +251,77 @@ class TestHerdrDesktopAppCheck(unittest.TestCase):
                 detect_herdr_app(target_os="linux", which=lambda name: "/usr/local/bin/herdr-app" if name == "herdr-app" else None, home=home),
                 "/usr/local/bin/herdr-app",
             )
+
+
+class TestHerdrRegisteredMachines(unittest.TestCase):
+    """Doctor lists registered herdr machines when hc is available."""
+
+    def test_level2_lists_registered_herdr_machines(self):
+        import json
+
+        def fake_runner(cmd):
+            if cmd[:3] == ["hc", "machine", "ls"]:
+                return (0, json.dumps([{"name": "local", "status": "online"}, {"name": "gem2", "status": "online"}]), "")
+            if cmd[0] in ("git", "claude", "agy", "hc"):
+                return (0, "1.0.0", "")
+            return (127, "", "not found")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "AGENTS.md").write_text("# rules\n", encoding="utf-8")
+            (root / "CLAUDE.md").write_text("@AGENTS.md\n", encoding="utf-8")
+            report = run_doctor(project_root=root, level=2, runner=fake_runner)
+            checks = [c for c in report["checks"] if c["id"] == "herdr-machines"]
+            self.assertEqual(len(checks), 1, report["checks"])
+            self.assertEqual(checks[0]["status"], "OK")
+            self.assertIn("gem2", checks[0]["summary"])
+
+
+class TestSkillPluginLoadCheck(unittest.TestCase):
+    """Doctor checks whether yunstack Skill/plugin is actually loaded in installed Claude Code and Antigravity CLIs."""
+
+    def test_warns_when_cli_installed_but_yunstack_plugin_not_loaded_and_ok_when_loaded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "proj"
+            fake_home = Path(tmp) / "home"
+            root.mkdir()
+            fake_home.mkdir()
+            (root / "AGENTS.md").write_text("# rules\n", encoding="utf-8")
+            (root / "CLAUDE.md").write_text("@AGENTS.md\n", encoding="utf-8")
+            (root / ".claude").mkdir()
+            (root / ".claude" / "settings.json").write_text('{"hooks": {}}', encoding="utf-8")
+
+            def missing_plugin_runner(cmd):
+                if cmd == ["claude", "--version"]:
+                    return (0, "2.0.0", "")
+                if cmd == ["agy", "--version"]:
+                    return (0, "0.2.0", "")
+                if cmd[:3] == ["claude", "plugin", "list"]:
+                    return (0, "other-plugin@official\n", "")
+                if cmd[:3] == ["agy", "plugin", "list"]:
+                    return (0, "No plugins installed\n", "")
+                if cmd[0] == "git":
+                    return (0, "git version 2.47", "")
+                return (127, "", "not found")
+
+            report = run_doctor(project_root=root, level=1, runner=missing_plugin_runner, home=fake_home)
+            by_id = {c["id"]: c for c in report["checks"]}
+            self.assertIn("skill-claude", by_id, report["checks"])
+            self.assertEqual(by_id["skill-claude"]["status"], "WARN")
+            self.assertIn("claude plugin install", by_id["skill-claude"]["fix"])
+            self.assertIn("重開", by_id["skill-claude"]["fix"])
+            self.assertIn("skill-antigravity", by_id, report["checks"])
+            self.assertEqual(by_id["skill-antigravity"]["status"], "WARN")
+            self.assertIn("agy plugin install", by_id["skill-antigravity"]["fix"])
+
+            def loaded_plugin_runner(cmd):
+                if cmd[:3] == ["claude", "plugin", "list"]:
+                    return (0, "yunstack@yunstack (enabled)\n", "")
+                if cmd[:3] == ["agy", "plugin", "list"]:
+                    return (0, "yunstack 1.0.0\n", "")
+                return missing_plugin_runner(cmd)
+
+            ok_report = run_doctor(project_root=root, level=1, runner=loaded_plugin_runner, home=fake_home)
+            ok_by_id = {c["id"]: c for c in ok_report["checks"]}
+            self.assertEqual(ok_by_id["skill-claude"]["status"], "OK")
+            self.assertEqual(ok_by_id["skill-antigravity"]["status"], "OK")

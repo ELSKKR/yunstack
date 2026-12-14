@@ -515,6 +515,14 @@ def main(argv: list[str] | None = None) -> int:
         f"Level 1 合計：OK {doc_l1['ok_count']}｜WARN {doc_l1['warn_count']}｜FAIL {doc_l1['fail_count']}"
     )
 
+    skill_checks = [c for c in doc_l1["checks"] if c["id"].startswith("skill-")]
+    if skill_checks:
+        print("\n=== Skill／plugin 載入檢查 ===")
+        for item in skill_checks:
+            print(f"  [{item['status']:4}] {item['id']:18} {item['summary']}")
+            if item["fix"]:
+                print(f"         -> 建議：{item['fix']}")
+
     probed = probe_external_tools()
     missing_tools = [probed[spec["name"]]["spec"] for spec in TOOL_SPECS if not probed[spec["name"]]["installed"]]
     if missing_tools:

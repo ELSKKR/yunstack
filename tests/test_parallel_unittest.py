@@ -108,6 +108,59 @@ class TestParallelUnittest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("test_*.py", result.stdout)
 
+    def test_default_jobs_caps_windows_oversubscription(self):
+        from tools.parallel_unittest import default_jobs
+        self.assertEqual(default_jobs(cpu_count=16, is_windows=True), 12)
+        self.assertEqual(default_jobs(cpu_count=4, is_windows=True), 4)
+        self.assertEqual(default_jobs(cpu_count=16, is_windows=False), 16)
+        self.assertEqual(default_jobs(cpu_count=None, is_windows=True), 1)
+
+    def test_large_multi_class_file_shards_in_parallel_and_preserves_counts(self):
+        markers = self.markers()
+        padding = "# " + ("x" * 90) + "\n"
+        body = (
+            "import time, unittest\n"
+            "from pathlib import Path\n"
+            f"D = Path({markers!r})\n"
+            "class FirstCase(unittest.TestCase):\n"
+            "    def test_one(self):\n"
+            "        (D / 'first').touch()\n"
+            "        deadline = time.monotonic() + 30\n"
+            "        while len(list(D.iterdir())) < 2:\n"
+            "            self.assertLess(time.monotonic(), deadline, 'second class never ran in parallel')\n"
+            "            time.sleep(0.05)\n"
+            "    def test_two(self): pass\n"
+            "class SecondCase(unittest.TestCase):\n"
+            "    def test_three(self):\n"
+            "        (D / 'second').touch()\n"
+            "        deadline = time.monotonic() + 30\n"
+            "        while len(list(D.iterdir())) < 2:\n"
+            "            self.assertLess(time.monotonic(), deadline, 'first class never ran in parallel')\n"
+            "            time.sleep(0.05)\n"
+            + (padding * 220)
+        )
+        self.write("test_big.py", body)
+        result = run(self.dir, "--jobs", "2")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("1 個檔", result.stdout)
+        self.assertIn("3 個測試", result.stdout)
+
+    def test_sharded_file_failure_reports_file_name_and_output(self):
+        padding = "# " + ("x" * 90) + "\n"
+        body = (
+            "import unittest\n"
+            "class PassCase(unittest.TestCase):\n"
+            "    def test_ok(self): pass\n"
+            "class FailCase(unittest.TestCase):\n"
+            "    def test_bad(self): self.assertEqual(1, 2, 'shard-boom')\n"
+            + (padding * 220)
+        )
+        self.write("test_big_fail.py", body)
+        result = run(self.dir, "--jobs", "2")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("1/1 個檔失敗：test_big_fail.py", result.stdout)
+        self.assertIn("shard-boom", result.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

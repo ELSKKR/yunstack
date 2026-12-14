@@ -914,5 +914,49 @@ class TestDefaultModeAssumptionReminder(unittest.TestCase):
             self.assertNotIn("questions", out)
 
 
+class TestConsecutiveSpecsHandoffReminder(ReadyCase):
+    """After delivering 2+ specs in one main session, state_ctl warns to handoff even when auto_handoff is false, and resets after handoff."""
+
+    extra = "runtime:\n  auto_handoff: false\n"
+
+    def _run_state(self, *args):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = state_main([*args, "--project", str(self.root)])
+        return code, out.getvalue()
+
+    def test_reminds_handoff_at_two_delivered_specs_even_when_auto_handoff_off_and_resets_after_handoff(self):
+        # 1 done spec: auto_handoff=false stays silent
+        code, out = self.ready()
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("handoff", out)
+
+        # Mark 2 specs delivered in state.json -> both validate and ready print handoff reminder even with auto_handoff: false
+        data = json.loads((self.root / ".yunstack" / "state.json").read_text(encoding="utf-8"))
+        data["specs"].append({"id": "002-second", "status": "done", "depends_on": []})
+        (self.root / ".yunstack" / "state.json").write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+        code_v, out_v = self._run_state("validate")
+        self.assertEqual(code_v, 0, out_v)
+        self.assertIn("handoff", out_v)
+        self.assertIn("2", out_v)
+
+        code_r, out_r = self.ready()
+        self.assertEqual(code_r, 0, out_r)
+        self.assertIn("handoff", out_r)
+
+        # Running handoff resets the counter so subsequent validate/ready stay quiet until 2 more are delivered
+        code_h, out_h = self._run_state("handoff", "--out", str(self.root / "HANDOFF.md"))
+        self.assertEqual(code_h, 0, out_h)
+
+        code_v2, out_v2 = self._run_state("validate")
+        self.assertEqual(code_v2, 0, out_v2)
+        self.assertNotIn("handoff", out_v2)
+
+        code_r2, out_r2 = self.ready()
+        self.assertEqual(code_r2, 0, out_r2)
+        self.assertNotIn("handoff", out_r2)
+
+
 if __name__ == "__main__":
     unittest.main()

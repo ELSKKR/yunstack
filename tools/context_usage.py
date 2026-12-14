@@ -21,6 +21,7 @@ from typing import Any, Iterable
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from tools.git_cmd import state_path
 from tools.lint_context import L0_FILENAMES, discover_default_files
 from tools.transcripts import (add_source_args, agy_files_from_args, files_from_args, parse_time, read_records,
                                unreadable_lines)
@@ -106,6 +107,25 @@ def zero_open(root: Path, records: Iterable[dict[str, Any]]) -> list[str]:
     return sorted(rel for rel in candidates(root) if rel not in opened)
 
 
+def _baseline_since(root: Path) -> tuple[Any, str | None]:
+    """Read milestone.usage_baseline from .yunstack/state.json when --since is not explicitly given."""
+    path = state_path(root)
+    if not path.is_file():
+        return None, None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None, None
+    milestone = data.get("milestone") if isinstance(data, dict) else None
+    if not isinstance(milestone, dict):
+        return None, None
+    raw = str(milestone.get("usage_baseline") or "").strip()
+    if not raw:
+        return None, None
+    parsed = parse_time(raw.split(maxsplit=1)[0])
+    return (parsed, raw) if parsed is not None else (None, None)
+
+
 def main(argv: list[str] | None = None) -> int:
     try:
         sys.stdout.reconfigure(encoding="utf-8")
@@ -114,10 +134,15 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="列出從沒被開過的規則檔、零件、Skill")
     add_source_args(parser)
     args = parser.parse_args(argv)
-    since = parse_time(args.since) if args.since else None
-    if args.since and since is None:
-        print(f"[FAIL] --since 不是 ISO 8601 時間：{args.since}")
-        return 1
+    root = Path(args.project)
+    if args.since:
+        since = parse_time(args.since)
+        since_text = args.since
+        if since is None:
+            print(f"[FAIL] --since 不是 ISO 8601 時間：{args.since}")
+            return 1
+    else:
+        since, since_text = _baseline_since(root)
     unreadable: list[Path] = []
     claude_files = files_from_args(args, unreadable)
     agy_files = agy_files_from_args(args, unreadable)
@@ -126,12 +151,18 @@ def main(argv: list[str] | None = None) -> int:
         print("\n".join(unreadable_lines(unreadable)))
         print("[FAIL] 找不到逐字稿：沒有逐字稿時每份都會是零開啟，不產清單。檢查 --project、--also、--config-dir 與 --agy-dir")
         return 1
-    root = Path(args.project)
     missing = _missing_engines(root, has_claude=bool(claude_files), has_agy=bool(agy_files))
     if missing:
         print(f"[WARN] 統計不完整（未計入引擎：{'、'.join(missing)}；讀不到逐字稿或尚未支援），不可直接作為刪除規則依據")
-    zero = zero_open(root, (record for _, _, record in read_records(files, since, unreadable)))
-    print(f"{len(candidates(root))} 份規則檔，{len(zero)} 份零開啟，掃了 {len(files)} 份逐字稿")
+    active_sessions: set[tuple[str, str]] = set()
+    records: list[dict[str, Any]] = []
+    for session, part, record in read_records(files, since, unreadable):
+        active_sessions.add((session, part))
+        records.append(record)
+    zero = zero_open(root, records)
+    scanned = len(active_sessions) if since is not None else len(files)
+    window_note = f"（基準 {since_text} 之後）" if since_text else ""
+    print(f"{len(candidates(root))} 份規則檔，{len(zero)} 份零開啟，掃了 {scanned} 份逐字稿{window_note}")
     for rel in zero:
         print(f"- {rel}")
     for line in unreadable_lines(unreadable):

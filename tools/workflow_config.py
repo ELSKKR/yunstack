@@ -44,6 +44,8 @@ MODULE_HEADER_RE = re.compile(r"^<!-- yunstack-module: (\S+) sha256=([0-9a-f]+) 
 USER_HOME_ENV = "YUNSTACK_HOME"  # the user's shared folder, default ~/.yunstack; tests point it at a temp folder
 PRESET_INDEX = "_index.json"  # in the user presets folder: {"renamed": {old: new}, "hidden": [built-in names]}
 ALLOWED_LANGUAGES = {"zh-TW", "en"}  # ui.language: the settings panel's language; unwritten follows the browser
+ALLOWED_STOP_HOOK_FREQUENCIES = {"full", "related", "delivery"}
+DEFAULT_STOP_HOOK_FREQUENCY = "related"
 ALLOWED_MATURITIES = {"stable", "beta"}
 ALLOWED_REMOTE_MODES = {"local-only", "pr-workflow", "upstream-fork"}
 ALLOWED_RUNTIME_PLATFORMS = {"subagent", "herdr", "none"}  # none: no helpers, the main session works itself
@@ -918,6 +920,13 @@ def _validate_verification(section: Any) -> list[str]:
     errors: list[str] = []
     if not isinstance(section.get("stop_hook"), bool):
         errors.append(f"verification.stop_hook 必須是 true/false，收到：{section.get('stop_hook')}")
+    if "stop_hook_frequency" in section and not _allowed_str(
+        section.get("stop_hook_frequency"), ALLOWED_STOP_HOOK_FREQUENCIES
+    ):
+        errors.append(
+            f"verification.stop_hook_frequency 必須是 {sorted(ALLOWED_STOP_HOOK_FREQUENCIES)} 之一，"
+            f"收到：{section.get('stop_hook_frequency')!r}"
+        )
     checks = section.get("checks")
     if not isinstance(checks, list) or not all(isinstance(c, str) and c.strip() for c in checks):
         errors.append(f"verification.checks 必須是指令字串清單（可為空 []），收到：{checks}")

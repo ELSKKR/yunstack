@@ -166,5 +166,30 @@ class TestAntigravityCli(unittest.TestCase):
             self.assertIn("| conv-1 | Antigravity | 1 | 2026-12-01T03:30:00Z | 2026-12-01T03:30:00Z |", text_since)
 
 
+class TestDirectCliExecution(unittest.TestCase):
+    def test_transcripts_direct_cli_help_runs_without_pythonpath(self):
+        import re
+        import subprocess
+        import sys
+
+        repo = Path(__file__).resolve().parent.parent
+        env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+        res = subprocess.run(
+            [sys.executable, str(repo / "tools" / "transcripts.py"), "--help"],
+            cwd=repo, capture_output=True, text=True, encoding="utf-8", env=env,
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("--project", res.stdout)
+
+        # Also guard every tools/hooks/release CLI script that imports from tools.*
+        missing = []
+        for folder in ("tools", "hooks", "release"):
+            for py in sorted((repo / folder).glob("*.py")):
+                text = py.read_text(encoding="utf-8")
+                if re.search(r"^\s*(?:from|import)\s+tools\b", text, re.M) and "sys.path" not in text:
+                    missing.append(py.relative_to(repo).as_posix())
+        self.assertEqual(missing, [], f"CLI scripts importing tools.* without sys.path guard: {missing}")
+
+
 if __name__ == "__main__":
     unittest.main()

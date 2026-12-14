@@ -1360,6 +1360,128 @@ class TestAgyMultiAccountSpawn(unittest.TestCase):
         (explicit_argv,) = runs(steps_explicit)
         self.assertEqual(explicit_argv[explicit_argv.index("--cwd") + 1], expected_abs)
 
+    def test_invalid_session_name_fails_before_account_pick_trust_or_remote_prep(self):
+        bad_names = ("", "   ", "BadUpper", "has space", "gem2/sub", "../evil", "-leading", "a" * 33, "dot.name")
+        for bad in bad_names:
+            with self.subTest(name=bad), tempfile.TemporaryDirectory() as tmp:
+                root = self._setup_project(tmp, with_accounts=True)
+                calls = []
+
+                def forbidden_runner(argv, env, stdin=None):
+                    calls.append(argv)
+                    raise AssertionError(f"must not run any command before name validation: {argv}")
+
+                code, out = self._spawn(root, forbidden_runner, "--on", "gem2", f"--name={bad}")
+                self.assertNotEqual(code, 0, out)
+                self.assertEqual(calls, [], f"commands ran despite invalid name {bad!r}: {calls}")
+                self.assertIn("名稱", out)
+
+
+class TestBlockedAuthTriageAndMachines(unittest.TestCase):
+    """Auto-triage herdr blocked (auth) notifications (real block vs working vs completed) and list herdr machines."""
+
+    def _run_cli(self, runner, *args):
+        from contextlib import redirect_stdout
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / ".yunstack").mkdir()
+            (Path(tmp) / ".yunstack" / "workflow.yaml").write_text("preset: personal-app\n", encoding="utf-8")
+            with redirect_stdout(out):
+                code = main(["--project", tmp, "--platform", "herdr", *args], runner=runner)
+        return code, out.getvalue()
+
+    def test_triage_auth_distinguishes_real_block_working_completed_and_unreadable(self):
+        # 1. Working (false positive)
+        def working_runner(argv, env):
+            if argv[:3] == ["hc", "ls", "--all"]:
+                return (0, json.dumps([{"id": "t16", "name": "impl-demo", "state": "live"}]), "")
+            if argv[:2] == ["hc", "read"]:
+                return (0, "Running unittest...\n⠋ Working (esc to interrupt)\n", "")
+            raise AssertionError(argv)
+
+        code, out = self._run_cli(working_runner, "triage_auth", "impl-demo", "--json")
+        self.assertEqual(code, 0, out)
+        data = json.loads(out)
+        self.assertEqual(data[0]["status"], "working")
+        self.assertTrue(data[0]["false_positive"])
+
+        # 2. Completed awaiting collection (false positive)
+        def completed_runner(argv, env):
+            if argv[:3] == ["hc", "ls", "--all"]:
+                return (0, json.dumps([{"id": "t16", "name": "impl-demo", "state": "exited"}]), "")
+            if argv[:2] == ["hc", "read"]:
+                return (0, "Ran 12 tests in 0.5s\n\nOK\n已完成交件回報。\n", "")
+            raise AssertionError(argv)
+
+        code, out = self._run_cli(completed_runner, "triage_auth", "impl-demo", "--json")
+        self.assertEqual(code, 0, out)
+        data = json.loads(out)
+        self.assertEqual(data[0]["status"], "completed")
+        self.assertTrue(data[0]["false_positive"])
+
+        # 3. Real auth block (must NEVER be marked false positive)
+        def real_auth_runner(argv, env):
+            if argv[:3] == ["hc", "ls", "--all"]:
+                return (0, json.dumps([{"id": "t16", "name": "impl-demo", "state": "live"}]), "")
+            if argv[:2] == ["hc", "read"]:
+                return (0, "Error: Authentication required. Please run `claude login`.\n", "")
+            raise AssertionError(argv)
+
+        code, out = self._run_cli(real_auth_runner, "triage_auth", "impl-demo", "--json")
+        self.assertNotEqual(code, 0, out)
+        data = json.loads(out)
+        self.assertEqual(data[0]["status"], "real_auth_block")
+        self.assertFalse(data[0]["false_positive"])
+
+        # 4. Unreadable screen (fail-safe: must NEVER be marked false positive)
+        def fail_read_runner(argv, env):
+            if argv[:3] == ["hc", "ls", "--all"]:
+                return (0, json.dumps([{"id": "t16", "name": "impl-demo", "state": "exited"}]), "")
+            if argv[:2] == ["hc", "read"]:
+                return (1, "", "cannot read terminal")
+            raise AssertionError(argv)
+
+        code, out = self._run_cli(fail_read_runner, "triage_auth", "impl-demo", "--json")
+        self.assertNotEqual(code, 0, out)
+        data = json.loads(out)
+        self.assertEqual(data[0]["status"], "uncertain")
+        self.assertFalse(data[0]["false_positive"])
+
+    def test_wait_any_reports_completed_false_positive_without_swallowing_or_hanging(self):
+        calls = []
+
+        def runner(argv, env):
+            calls.append(argv)
+            if argv[:2] == ["hc", "wait"]:
+                return (0, "t16: blocked (auth)", "")
+            if argv[:3] == ["hc", "read", "t16"]:
+                return (0, "Ran 8 tests in 0.2s\n\nOK\n[OK] specs/001-demo 通過\n已完成回報\n", "")
+            raise AssertionError(argv)
+
+        code, out = self._run_cli(runner, "wait_any", "--bg")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len([c for c in calls if c[:2] == ["hc", "wait"]]), 1)
+        self.assertIn("已完成待收件", out)
+
+    def test_machines_lists_registered_herdr_machines(self):
+        def runner(argv, env):
+            if argv[:3] == ["hc", "machine", "ls"]:
+                return (0, json.dumps([{"name": "local"}, {"name": "gem2"}]), "")
+            raise AssertionError(argv)
+
+        code, out = self._run_cli(runner, "machines")
+        self.assertEqual(code, 0, out)
+        self.assertIn("gem2", out)
+
+    def test_herdr_platform_doc_documents_auth_triage_and_machines_rule(self):
+        herdr_doc = (REPO / "platforms" / "herdr.md").read_text(encoding="utf-8")
+        dispatch_doc = (REPO / "skills" / "dispatch" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("triage_auth", herdr_doc)
+        self.assertIn("已完成待收件", herdr_doc)
+        self.assertIn("runas", herdr_doc)
+        self.assertIn("已註冊機器", herdr_doc)
+        self.assertIn("triage_auth", dispatch_doc)
+
 
 if __name__ == "__main__":
     unittest.main()

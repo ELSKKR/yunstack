@@ -47,7 +47,12 @@ KEEP_BACKUPS = 10
 RECOMMEND_REL = Path(".yunstack") / "recommendations.json"  # written by start-project / setup
 PRESET_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,39}")
 STRICTNESS = {"off": 0, "ask": 1, "block": 2}
-UNWRITTEN = {"review.completion_report": True, "retro.auto_run": False, "verification.slow_checks": []}  # what validate_config assumes
+UNWRITTEN = {
+    "review.completion_report": True,
+    "retro.auto_run": False,
+    "verification.slow_checks": [],
+    "verification.stop_hook_frequency": "related",
+}  # what validate_config assumes
 MAX_BODY = 16 * 1024 * 1024  # the page sends a few KB; this only stops a huge body from filling memory
 DEFAULT_ROLE = {"engine": "claude", "model": "opus", "effort": "medium"}  # setup default for every role (審查第 1 輪使用者定)
 DEFAULT_FROM = {"spec_writer": "implementer", "retro_writer": "retro_scanner"}  # old roles.yaml fallback
@@ -1051,7 +1056,7 @@ def start_server(project: Project, on_ready=lambda: None, on_finish=lambda fille
     token = secrets.token_urlsafe(24)
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), make_handler(project, token, on_ready, on_finish))
     server.daemon_threads = True
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
     return server, f"http://127.0.0.1:{server.server_address[1]}/?t={token}"
 
 

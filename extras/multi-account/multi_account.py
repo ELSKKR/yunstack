@@ -22,6 +22,7 @@ import argparse
 import datetime as dt
 import inspect
 import json
+import math
 import os
 import re
 import subprocess
@@ -89,6 +90,10 @@ def load_config(path: Path) -> dict[str, Any]:
         for key in data
         if key not in ("readings_dir", "accounts", "antigravity")
     ]
+    raw_readings_dir = data.get("readings_dir")
+    if "readings_dir" in data and raw_readings_dir is not None:
+        if not isinstance(raw_readings_dir, str) or not raw_readings_dir.strip():
+            errors.append(f"readings_dir 必須是非空資料夾路徑字串，收到：{raw_readings_dir!r}")
     raw = data.get("accounts")
     raw_agy = data.get("antigravity")
     if "accounts" in data and (not isinstance(raw, dict) or not raw):
@@ -109,13 +114,13 @@ def load_config(path: Path) -> dict[str, Any]:
             continue
         errors += [f"{name} 不認得的欄位 {key}（認得：{'、'.join(ACCOUNT_KEYS)}）" for key in fields if key not in ACCOUNT_KEYS]
         threshold = fields.get("five_hour_threshold")
-        if isinstance(threshold, bool) or not isinstance(threshold, (int, float)) or not 0 < threshold <= 100:
+        if isinstance(threshold, bool) or not isinstance(threshold, (int, float)) or not math.isfinite(threshold) or not 0 < threshold <= 100:
             errors.append(f"{name} 的 five_hour_threshold 必須是 0 到 100 之間的百分比，收到：{threshold!r}")
         week = fields.get("week_threshold", 100)
-        if isinstance(week, bool) or not isinstance(week, (int, float)) or not 0 < week <= 100:
+        if isinstance(week, bool) or not isinstance(week, (int, float)) or not math.isfinite(week) or not 0 < week <= 100:
             errors.append(f"{name} 的 week_threshold 必須是 0 到 100 之間的百分比（選填，預設 100），收到：{week!r}")
         config_dir = fields.get("config_dir")
-        if config_dir is not None and not (isinstance(config_dir, str) and config_dir):
+        if config_dir is not None and not (isinstance(config_dir, str) and config_dir.strip()):
             errors.append(f"{name} 的 config_dir 必須是資料夾路徑，收到：{config_dir!r}")
         accounts.append({"id": str(name), "threshold": threshold, "week_threshold": week,
                          "config_dir": str(Path(config_dir).expanduser()) if isinstance(config_dir, str) and config_dir else None})
@@ -145,11 +150,21 @@ def load_config(path: Path) -> dict[str, Any]:
             if user is not None and not (isinstance(user, str) and user.strip()):
                 errors.append(f"antigravity.{name} 的 user 必須是非空字串，收到：{user!r}")
             five_min = fields.get("five_hour_min_remaining", 10)
-            five_min_valid = not isinstance(five_min, bool) and isinstance(five_min, (int, float)) and 0 < five_min <= 100
+            five_min_valid = (
+                not isinstance(five_min, bool)
+                and isinstance(five_min, (int, float))
+                and math.isfinite(five_min)
+                and 0 < five_min <= 100
+            )
             if not five_min_valid:
                 errors.append(f"antigravity.{name} 的 five_hour_min_remaining 必須是 0 到 100 之間的百分比，收到：{five_min!r}")
             week_min = fields.get("week_min_remaining", 0)
-            week_min_valid = not isinstance(week_min, bool) and isinstance(week_min, (int, float)) and 0 <= week_min < 100
+            week_min_valid = (
+                not isinstance(week_min, bool)
+                and isinstance(week_min, (int, float))
+                and math.isfinite(week_min)
+                and 0 <= week_min < 100
+            )
             if not week_min_valid:
                 errors.append(f"antigravity.{name} 的 week_min_remaining 必須是 0 到 100（不含 100）之間的百分比，收到：{week_min!r}")
             trust_file = fields.get("trust_file")
@@ -388,6 +403,170 @@ def fetch_agy_usage(account: dict[str, Any], runner: Callable[..., tuple[int, st
     argv = ["hc", "exec", "--on", on, "--", "agy", "usage"] if on else ["agy", "usage"]
     code, stdout, _ = _invoke_runner(run, argv, run_env)
     return stdout if code == 0 else None
+
+
+_REMOTE_AGY_USAGE_CODE = """
+import datetime as dt, json, sys
+from pathlib import Path
+
+since_raw = sys.argv[1]
+since = dt.datetime.fromisoformat(since_raw).astimezone() if since_raw else None
+needles = [p.replace("\\\\", "/").rstrip("/").lower() for p in sys.argv[2:] if p]
+cont = set("abcdefghijklmnopqrstuvwxyz0123456789_.-")
+
+def matches(text):
+    nt = text.replace("\\\\\\\\", "/").replace("\\\\", "/").lower()
+    for n in needles:
+        s = 0
+        while True:
+            i = nt.find(n, s)
+            if i == -1:
+                break
+            e = i + len(n)
+            if e == len(nt) or nt[e] not in cont:
+                return True
+            s = i + 1
+    return False
+
+def to_int(val):
+    if val is None or isinstance(val, bool):
+        return 0
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return 0
+
+brain = Path.home() / ".gemini" / "antigravity-cli" / "brain"
+files = []
+if brain.is_dir():
+    for conv in sorted(brain.iterdir()):
+        log = conv / ".system_generated" / "logs" / "transcript.jsonl"
+        try:
+            if not log.is_file():
+                continue
+            stamp = log.stat().st_mtime
+            text = log.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if matches(text):
+            files.append((stamp, str(log), conv.name, text))
+files.sort(key=lambda item: (item[0], item[1]))
+
+seen_uuids = set()
+replies = {}
+seq = 0
+for _stamp, _log_path, session, text in files:
+    for line in text.splitlines():
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        uid = rec.get("uuid")
+        if uid and isinstance(uid, (str, int)) and not isinstance(uid, bool):
+            if uid in seen_uuids:
+                continue
+            seen_uuids.add(uid)
+        if not isinstance(rec.get("model"), str):
+            continue
+        if not any(k in rec for k in ("input_tokens", "cache_read_tokens", "output_tokens")):
+            continue
+        if since is not None:
+            raw_t = rec.get("timestamp") or rec.get("created_at")
+            try:
+                when = dt.datetime.fromisoformat(str(raw_t)).astimezone()
+            except ValueError:
+                continue
+            if when < since:
+                continue
+        step = rec.get("step_index")
+        if step is not None and not isinstance(step, (dict, list)):
+            key = ("step", session, step)
+        else:
+            key = ("seq", session, seq)
+            seq += 1
+        replies[key] = (session, rec["model"] or "?", [
+            to_int(rec.get("input_tokens")),
+            to_int(rec.get("cache_creation_input_tokens") or rec.get("cache_write_tokens")),
+            to_int(rec.get("cache_read_tokens") or rec.get("cache_read_input_tokens")),
+            to_int(rec.get("output_tokens")),
+        ])
+
+totals = {}
+for session, model, vals in replies.values():
+    c = totals.setdefault((session, model), [0, 0, 0, 0])
+    for i in range(4):
+        c[i] += vals[i]
+rows = [{"session": s, "model": m, "counts": c} for (s, m), c in totals.items()]
+print(json.dumps(rows))
+"""
+
+
+def collect_remote_agy_usage(
+    config_path: Path,
+    projects: list[Path],
+    since: dt.datetime | None = None,
+    runner: Callable[..., tuple[int, str, str]] | None = None,
+) -> tuple[list[tuple[str, str, str, list[int]]], list[str]]:
+    """Collect Antigravity token usage from remote accounts in accounts.local.yaml.
+
+    Returns (rows, uncounted_notes). Unreachable remote accounts are never silently skipped:
+    they are returned in `uncounted_notes` with the explicit failure reason.
+    """
+    try:
+        cfg = load_config(config_path)
+    except (OSError, ValueError) as exc:
+        return [], [f"antigravity (遠端帳號)：未計入（無法讀取 {config_path.name}：{exc}）"]
+    remotes = [acct for acct in cfg.get("antigravity", []) if acct.get("on")]
+    if not remotes:
+        return [], []
+
+    run = runner or _default_runner
+    run_env = {**os.environ, "MSYS_NO_PATHCONV": "1"}
+    since_arg = since.isoformat() if since is not None else ""
+    project_args = [str(Path(p).resolve()) for p in projects]
+    rows: list[tuple[str, str, str, list[int]]] = []
+    uncounted: list[str] = []
+
+    for acct in remotes:
+        acct_id = acct["id"]
+        machine = acct["on"]
+        argv = ["hc", "exec", "--on", machine, "--", "python", "-c", _REMOTE_AGY_USAGE_CODE, since_arg, *project_args]
+        try:
+            code, stdout, stderr = _invoke_runner(run, argv, run_env)
+        except Exception as exc:
+            uncounted.append(f"antigravity ({acct_id}@{machine})：未計入（{exc}）")
+            continue
+        if code != 0:
+            reason = (stderr or stdout).strip() or f"結束碼 {code}"
+            uncounted.append(f"antigravity ({acct_id}@{machine})：未計入（{reason}）")
+            continue
+        try:
+            parsed = json.loads(stdout or "[]")
+            if not isinstance(parsed, list):
+                raise ValueError("回傳格式不是清單")
+        except ValueError as exc:
+            uncounted.append(f"antigravity ({acct_id}@{machine})：未計入（輸出解析失敗：{exc}）")
+            continue
+        for item in parsed:
+            if not isinstance(item, dict):
+                continue
+            counts = item.get("counts")
+            if isinstance(counts, list) and len(counts) == 4:
+                try:
+                    if any(isinstance(x, bool) for x in counts):
+                        continue
+                    parsed_counts = [int(x) for x in counts]
+                except (TypeError, ValueError):
+                    continue
+                rows.append((
+                    str(item.get("session") or acct_id),
+                    f"Antigravity ({acct_id}@{machine})",
+                    str(item.get("model") or "?"),
+                    parsed_counts,
+                ))
+    return rows, uncounted
 
 
 def iso_time(timestamp: float) -> str:

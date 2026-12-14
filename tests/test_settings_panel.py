@@ -196,11 +196,55 @@ class TestServer(PanelCase):
             "testing.sandbox_level": wc.ALLOWED_SANDBOX_LEVELS, "cicd.tier": wc.ALLOWED_CICD_TIERS,
             "cicd.trigger": wc.ALLOWED_CICD_TRIGGERS, "git.remote_mode": wc.ALLOWED_REMOTE_MODES,
             "cicd.quality_gate.provider": wc.ALLOWED_QUALITY_PROVIDERS, "ui.language": wc.ALLOWED_LANGUAGES,
+            "verification.stop_hook_frequency": wc.ALLOWED_STOP_HOOK_FREQUENCIES,
         }
         self.serve()
         items = self.items()
         for path, values in allowed.items():
             self.assertEqual({o["value"] for o in items[path]["options"]}, set(values), path)
+
+    def test_stop_hook_frequency_unwritten_default_save_and_abnormal_value_rejection(self):
+        # UNWRITTEN default applies when verification.stop_hook_frequency is absent
+        self.assertEqual(sp.UNWRITTEN["verification.stop_hook_frequency"], "related")
+        self.assertEqual(sp.setting_value({"verification": {}}, "verification.stop_hook_frequency"), "related")
+        self.assertEqual(sp.setting_value({"verification": {"stop_hook_frequency": "full"}}, "verification.stop_hook_frequency"), "full")
+
+        self.serve()
+        self.assertEqual(self.items()["verification.stop_hook_frequency"]["current"], "related")
+
+        # Valid save persists to workflow.yaml
+        status, data = self.save({"verification.stop_hook_frequency": "delivery"})
+        self.assertEqual(status, 200, data)
+        self.assertEqual(self.items()["verification.stop_hook_frequency"]["current"], "delivery")
+
+        # Abnormal inputs (unknown choice / wrong type) rejected with 400 and leave workflow.yaml untouched
+        before = self.workflow()
+        for bad in ("hourly", 123, True):
+            with self.subTest(bad=bad):
+                st, err = self.save({"verification.stop_hook_frequency": bad})
+                self.assertEqual(st, 400)
+                self.assertIn("verification.stop_hook_frequency", err["errors"])
+                self.assertEqual(self.workflow(), before)
+
+    def test_start_server_uses_short_poll_interval(self):
+        project = sp.Project(self.root, setup=False)
+        captured = {}
+
+        class FakeThread:
+            def __init__(self, target=None, kwargs=None, daemon=None):
+                captured["target"] = target
+                captured["kwargs"] = kwargs
+                captured["daemon"] = daemon
+
+            def start(self):
+                captured["started"] = True
+
+        with mock.patch("tools.settings_panel.threading.Thread", FakeThread):
+            server, url = sp.start_server(project)
+        self.addCleanup(server.server_close)
+        self.assertTrue(url.startswith("http://127.0.0.1:"))
+        self.assertTrue(captured.get("started"))
+        self.assertEqual(captured.get("kwargs"), {"poll_interval": 0.01})
 
     def test_module_copy_makes_the_project_version(self):
         self.serve()

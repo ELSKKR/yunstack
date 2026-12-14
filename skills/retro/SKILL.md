@@ -1,6 +1,6 @@
 ---
 name: retro
-description: 里程碑複盤：算這個里程碑花了多少 token、統計 6 類決策、核對品質證據與 sleep 推定、找環境改善候選，寫成 5 節報告並回報 3 個最重要的發現。里程碑全部交付、dispatch 提示跑複盤、或使用者說「複盤」「retro」時使用。
+description: 里程碑複盤：算這個里程碑花了多少 token、拆分開發時間、統計 6 類決策、核對品質證據與 sleep 推定、找環境改善候選，依 A 版範本（正文不超過 100 行加附錄）寫成報告並用格式檢查把關。里程碑全部交付、dispatch 提示跑複盤、或使用者說「複盤」「retro」時使用。
 ---
 
 # retro
@@ -15,7 +15,7 @@ description: 里程碑複盤：算這個里程碑花了多少 token、統計 6 �
 
 ## 目標
 
-由主機端先執行 `python <yunstack>/tools/retro_filter.py <規格> --pack` 收集沙盒或跨帳號讀不到的統計與紀錄並產生資料包與任務單，再經 `<平台> spawn --role retro_writer --task <任務單> --worktree .` 派寫複盤報告崗位產出 5 節報告（若工作區唯讀寫檔被拒，改由 `retro_writer` 印在畫面由主 session 寫入 `docs/retro/spec<編號>_retro<第幾次>.md`）。範圍是這個里程碑的全部 session，含子代理、其他 worktree 與其他帳號，讓花費與品質統計涵蓋實際全貌。
+由主機端先執行 `python <yunstack>/tools/retro_filter.py <規格> --pack` 收集沙盒或跨帳號讀不到的統計與紀錄並產生資料包與任務單，再經 `<平台> spawn --role retro_writer --task <任務單> --worktree .` 派寫複盤報告崗位依 A 版固定範本（`templates/retro/report-A.md.tmpl`，正文不超過 100 行加附錄）產出報告，並以 `python <yunstack>/tools/retro_filter.py --check-report <報告>` 檢查格式通過（若工作區唯讀寫檔被拒，改由 `retro_writer` 印在畫面由主 session 寫入 `docs/retro/spec<編號>_retro<第幾次>.md` 後再跑格式檢查）。範圍是這個里程碑的全部 session，含子代理、其他 worktree 與遠端多帳號，讓花費與品質統計涵蓋實際全貌。
 
 ## 前提
 
@@ -23,27 +23,30 @@ description: 里程碑複盤：算這個里程碑花了多少 token、統計 6 �
 
 ## 完成條件
 
-1. 報告寫進專案的 `docs/retro/spec<編號>_retro<第幾次>.md`：編號是剛合併的規格（例 `spec001_retro1.md`），第幾次是這份規格的第幾份 retro（同編號已有幾份就加 1）；不用日期當檔名，方便依規格追蹤。不屬於任何規格的工作寫進當時那一份，不另開檔。依序 5 節：
+1. 報告寫進專案的 `docs/retro/spec<編號>_retro<第幾次>.md`：編號是剛合併的規格（例 `spec001_retro1.md`），第幾次是這份規格的第幾份 retro（同編號已有幾份就加 1）；不用日期當檔名，方便依規格追蹤。不屬於任何規格的工作寫進當時那一份，不另開檔。依 `templates/retro/report-A.md.tmpl`（正文不超過 100 行，完整明細放 `## 附錄`）寫成 7 節加附錄：
+   - **重點與決定**：第一節須包含「3 個最重要的發現」與「要使用者決定的事」。
+   - **開發時間**：列出本規格從開工到合併的實際經過時間，拆成跑測試、審查、實作、等使用者回覆、等 CI 各花多少時間與占比（%）。
    - **花費**：
-     - 指令：`python <yunstack>/tools/cost.py report --also <每個 worktree> --config-dir <每個帳號的設定資料夾>` 結束碼 0。
+     - 指令：`python <yunstack>/tools/cost.py report --also <每個 worktree> --config-dir <每個帳號的設定資料夾>` 結束碼 0；會自動納入相關 worktree 與多帳號設定中的遠端帳號。
      - 起點讀 state.json 的用量基準；基準是手寫、沒有時間時，用 `--since <里程碑起點>`。
      - 開工時有估算就加 `--estimate <token 數>`，差 `experiment.stop_factor` 倍以上的差距照抄進報告。
-     - 讀不到用量的引擎照工具輸出寫「未計入」，不憑空估算。
-   - **決策分流**：
+     - 讀不到用量的引擎或遠端帳號照工具輸出寫「未計入」與原因，不憑空估算。
+   - **決策**：
      - 指令：`python <yunstack>/tools/retro_filter.py specs/<剛合併的規格>` 結束碼 0；只看這份規格，別份的 `assume` 不佔名額。
      - 寫 6 類各幾條（auto 只計數）。
      - 從要人看的清單判斷：停下來問的題目裡哪些其實不必停，AI 自己決定的裡哪些其實該問。
-   - **品質證據**：每份規格的 `情境：` 結果、TDD 紅燈證據有沒有缺、審查被退回幾次與原因。
+   - **品質**：每份規格的 `情境：` 結果、TDD 紅燈證據有沒有缺、審查被退回幾次與原因。
      - 指令：`python <yunstack>/tools/retro_filter.py specs/ --promote` 結束碼 0：它數各規格 `review.md` 同一類別出現在幾份規格，達 `context_hygiene.promote_min_repeats` 的列出類別、規格與位置；照抄進環境改善候選的「審查規則」類，提議寫進 `REVIEW.md` 或 `AGENTS.md`。
-   - **sleep 推定核對**：有跑 sleep 才寫。推定幾條、事後確認錯幾條、因此返工多少。
-   - **環境改善候選**：依嚴重度排序，每條標 7 類之一：
+   - **sleep 推定**：有跑 sleep 才寫。推定幾條、事後確認錯幾條、因此返工多少。
+   - **改進候選**：依嚴重度排序，每條標 7 類之一：
      - 找檔案：要找很久的資訊，該加索引。
      - 自動檢查：錯誤能被 lint、測試或 `check_spec.py` 抓到。
      - 審查規則：審查漏掉的錯。
      - 規則檔太肥：該搬家或改寫成程式的規則。
      - 工具成本：特別貴的工具呼叫。
-     - 沒作用的規則：寫了但不影響行為；參考 `python <yunstack>/tools/context_usage.py` 的零開啟清單。
+     - 沒作用的規則：寫了但不影響行為；參考 `python <yunstack>/tools/context_usage.py` 僅統計本輪時間範圍的零開啟清單。
      - 缺資訊：agent 拿不到的關鍵資訊。
+   - **格式規則與檢查**：正文不超過 100 行、每節第一句為白話結論、術語第一次出現附白話說明、正文表格每格不超過 15 字（附錄明細表不受限）；寫完後執行 `python <yunstack>/tools/retro_filter.py --check-report <報告路徑>` 結束碼 0 才算完成。
 2. 每條改善候選照 rule-maintenance 判斷放哪層、能否寫成程式、能刪或合併哪一條舊的。
 3. 報告讀回確認後，回報檔案路徑與 3 個最重要的發現。
 

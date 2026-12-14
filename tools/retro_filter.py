@@ -19,6 +19,7 @@ Usage:
  python tools/retro_filter.py specs/ [--max-items 5]
  python tools/retro_filter.py specs/003-workflow-tools [--max-items 5]
  python tools/retro_filter.py specs/005-retro-role-agy --pack [--also DIR...] [--config-dir DIR...] [--since ISO] [--estimate TOKENS]
+ python tools/retro_filter.py --check-report docs/retro/spec001_retro1.md
 """
 from __future__ import annotations
 
@@ -34,10 +35,11 @@ if __package__ in (None, ""):
 
 from tools.check_spec import LITE_DECISION_COLUMNS, REVIEW_FILE, parse_decision_rows, read_text, review_findings, table_rows
 from tools.context_usage import candidates as rule_candidates, zero_open
-from tools.cost import config_dirs as cost_config_dirs, milestone_usage, parse_baseline, render as render_cost, uncounted_engines
+from tools.cost import (collect_remote_usage, config_dirs as cost_config_dirs, milestone_usage, parse_baseline,
+                        render as render_cost, uncounted_engines)
 from tools.git_cmd import git_missing, run_git, state_path
-from tools.transcripts import (agy_transcript_files, default_agy_dirs, parse_time, read_records, transcript_files,
-                               unreadable_lines)
+from tools.transcripts import (agy_transcript_files, default_agy_dirs, expand_projects, parse_time, read_records,
+                               transcript_files, unreadable_lines)
 from tools.workflow_config import load_valid_config
 
 RETRO_PACK_DIR = Path(".yunstack") / "state" / "retro"
@@ -259,13 +261,17 @@ def prepare_retro_pack(
 
     dirs, acct_note = cost_config_dirs(root, list(config_dirs or []))
     resolved_agy = [Path(d).expanduser() for d in agy_dirs] if agy_dirs else default_agy_dirs()
-    projects = [root, *(Path(p) for p in (also or []))]
+    projects = expand_projects(root, list(also or []))
     unreadable: list[Path] = []
     claude_files = transcript_files(dirs, projects, unreadable)
     agy_files = agy_transcript_files(resolved_agy, projects, unreadable)
     files = claude_files + agy_files
-    rows = milestone_usage(files, since_dt, unreadable) if files else []
-    uncounted, _ = uncounted_engines(cfg, root, has_claude=bool(claude_files), has_agy=bool(agy_files))
+    remote_rows, remote_uncounted = collect_remote_usage(root, projects, since_dt)
+    rows = (milestone_usage(files, since_dt, unreadable) if files else []) + remote_rows
+    uncounted, _ = uncounted_engines(
+        cfg, root, has_claude=bool(claude_files), has_agy=bool(agy_files) or bool(remote_rows)
+    )
+    uncounted = [*uncounted, *remote_uncounted]
     cost_text = render_cost(rows, uncounted, since_text, estimate, cfg["experiment"]["stop_factor"])
     if acct_note:
         cost_text += "\n" + acct_note
@@ -281,13 +287,23 @@ def prepare_retro_pack(
         ensure_ascii=False, indent=2,
     )
     if files:
-        zero_list = zero_open(root, (record for _, _, record in read_records(files, since_dt, unreadable)))
-        zero_text = (
-            f"{len(rule_candidates(root))} 份規則檔，{len(zero_list)} 份零開啟，掃了 {len(files)} 份逐字稿\n"
-            + ("\n".join(f"- {rel}" for rel in zero_list) if zero_list else "（無）")
-        )
+        active_sessions: set[tuple[str, str]] = set()
+        window_records: list[dict[str, Any]] = []
+        for session, part, record in read_records(files, since_dt, unreadable):
+            active_sessions.add((session, part))
+            window_records.append(record)
+        zero_list = zero_open(root, window_records)
+        scanned = len(active_sessions) if since_dt is not None else len(files)
+        window_note = f"（基準 {since_text} 之後）" if since_dt is not None else ""
+        zero_lines = [
+            f"{len(rule_candidates(root))} 份規則檔，{len(zero_list)} 份零開啟，掃了 {scanned} 份逐字稿{window_note}",
+            *([f"- {rel}" for rel in zero_list] if zero_list else ["（無）"]),
+        ]
+        if uncounted:
+            zero_lines.append(f"[WARN] 統計不完整（未計入：{'、'.join(uncounted)}），不可直接作為刪除規則依據")
+        zero_text = "\n".join(zero_lines)
     else:
-        zero_text = "（找不到 Claude Code 逐字稿，略過零開啟規則清單）"
+        zero_text = "（找不到逐字稿，略過零開啟規則清單）"
     commits_text = _collect_commits(root, base_commit, since_dt.isoformat() if since_dt else None)
 
     report_rel = next_retro_report_path(root, spec_path.name)
@@ -348,18 +364,21 @@ def prepare_retro_pack(
         f"- 規格與證據：`{spec_rel}/spec.md`、`{spec_rel}/proof.md`、`{spec_rel}/review.md`、`{spec_rel}/decisions.md`、`{spec_rel}/tdd-red.md`（存在者皆讀）",
         "- 規則維護判斷基準：`modules/rule-maintenance.md` 與 `skills/retro/SKILL.md`",
         "",
-        "## 輸出要求",
+        "## 輸出要求（A 版固定範本：正文 ≤ 100 行加附錄）",
         "",
-        f"產出 5 節複盤報告，寫入 `{report_rel.as_posix()}`：",
-        "1. **花費**：照資料包花費表整理，讀不到用量的引擎標「未計入」，估算差距照抄。",
-        "2. **決策分流**：列出 6 類各幾條（auto 只計數），針對清單判斷哪些停太早、哪些該問沒問。",
-        "3. **品質證據**：`情境：` 結果、TDD 紅燈有沒有缺、審查退回次數與原因，並納入跨規格重複審查類別。",
-        "4. **sleep 推定核對**：有跑 sleep 才填；沒有則註明「本次無 sleep 模式」。",
-        "5. **環境改善候選**：依嚴重度排序，每條標 7 類之一（找檔案、自動檢查、審查規則、規則檔太肥、工具成本、沒作用的規則、缺資訊），並依 rule-maintenance 建議層級與去留；只提案，不直接改規則檔。",
+        f"依 `templates/retro/report-A.md.tmpl` 產出複盤報告，寫入 `{report_rel.as_posix()}`：",
+        "1. **重點與決定**：須含「3 個最重要的發現」與「要使用者決定的事」。",
+        "2. **開發時間**：列出本規格從開工到合併的實際經過時間，拆成跑測試、審查、實作、等使用者回覆、等 CI 各花多少時間與占比（%）。",
+        "3. **花費**：照資料包花費表整理，讀不到用量的引擎或遠端帳號標「未計入」與原因，估算差距照抄。",
+        "4. **決策**（決策分流）：列出 6 類各幾條（auto 只計數），針對清單判斷哪些停太早、哪些該問沒問。",
+        "5. **品質**（品質證據）：`情境：` 結果、TDD 紅燈有沒有缺、審查退回次數與原因，並納入跨規格重複審查類別。",
+        "6. **sleep 推定**（sleep 推定核對）：有跑 sleep 才填；沒有則註明「本次無 sleep 模式」。",
+        "7. **改進候選**（環境改善候選）：依嚴重度排序，每條標 7 類之一（找檔案、自動檢查、審查規則、規則檔太肥、工具成本、沒作用的規則、缺資訊），並依 rule-maintenance 建議層級與去留；只提案，不直接改規則檔。",
+        "8. **格式把關**：正文（`## 附錄` 之前）不超過 100 行、每節第一句為白話結論、術語首次出現附白話說明、正文表格每格不超過 15 字（附錄明細表不受限）；寫完後執行 `python tools/retro_filter.py --check-report " + report_rel.as_posix() + "` 驗證通過。",
         "",
         "## 工作區唯讀時的補救做法",
         "",
-        f"- 若工作區唯讀或寫入 `{report_rel.as_posix()}` 被拒（例如另一 Windows 帳號執行 `agy`），**不要卡住**：直接把完整 5 節報告全文印在畫面最後（第一行註明目標路徑 `{report_rel.as_posix()}`），由主 session 讀畫面後寫入該檔。",
+        f"- 若工作區唯讀或寫入 `{report_rel.as_posix()}` 被拒（例如另一 Windows 帳號執行 `agy`），**不要卡住**：直接把完整報告全文印在畫面最後（第一行註明目標路徑 `{report_rel.as_posix()}`），由主 session 讀畫面後寫入該檔。",
         "- 最後附上 3 個最重要的發現。",
         "",
     ])
@@ -370,6 +389,197 @@ def prepare_retro_pack(
         "pack": pack_rel,
         "task": task_rel,
     }
+
+
+BODY_MAX_LINES = 100
+BODY_CELL_MAX_CHARS = 15
+DEV_TIME_BUCKETS = ("跑測試", "審查", "實作", "等使用者回覆", "等 CI")
+JARGON_TERMS = (
+    "PR", "commit", "tokens", "cache", "worktree", "CI", "hook", "TDD",
+    "handoff", "plugin", "repo", "session", "API", "OAuth", "sandbox", "runas",
+)
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+_TABLE_SEP_CELL_RE = re.compile(r"^:?-{2,}:?$")
+_NUMBERED_RE = re.compile(r"^\d+[.)]\s+")
+
+
+def _has_cjk(text: str) -> bool:
+    return bool(_CJK_RE.search(text))
+
+
+def _is_explained_on_line(line: str, match: re.Match[str]) -> bool:
+    """Return True if a jargon term at `match` carries a nearby plain-language Chinese explanation."""
+    after = line[match.end():]
+    before = line[:match.start()]
+    # Pattern 1: term followed within 10 chars by （...CJK...） or (...CJK...)
+    paren_after = re.match(r"[^（(\n]{0,10}[（(]([^）)\n]+)[）)]", after)
+    if paren_after and _has_cjk(paren_after.group(1)):
+        return True
+    # Pattern 2: Chinese phrase immediately followed by （...term...） or (...term...)
+    if re.search(r"[\u4e00-\u9fff][^）)\n]{0,6}[（(][^）)\n]{0,10}$", before):
+        return True
+    # Pattern 3: term followed by 「是/指/即 + CJK」
+    if re.match(r"\s*(?:是|指|即|為)\s*[\u4e00-\u9fff]", after):
+        return True
+    return False
+
+
+def _strip_code_spans(line: str) -> str:
+    return re.sub(r"`[^`]*`", "", line)
+
+
+def _clean_cell_text(cell: str) -> str:
+    text = cell.strip()
+    text = text.replace("**", "").replace("__", "").replace("`", "")
+    return text.strip()
+
+
+def validate_retro_report(text: str) -> list[str]:
+    """Validate a Version A retro report (<= 100-line body + appendix, sections, 開發時間, jargon, <= 15-char body cells)."""
+    lines = text.splitlines()
+    problems: list[str] = []
+
+    appendix_idx: int | None = None
+    in_fence = False
+    for idx, line in enumerate(lines):
+        if line.strip().startswith("```"):
+            in_fence = not in_fence
+            continue
+        if not in_fence and re.match(r"^##\s+附錄\b", line.strip()):
+            appendix_idx = idx
+            break
+
+    if appendix_idx is None:
+        problems.append("缺少「## 附錄」區塊（複盤報告須採正文加附錄結構）")
+        body_lines = lines
+    else:
+        body_lines = lines[:appendix_idx]
+
+    if len(body_lines) > BODY_MAX_LINES:
+        problems.append(f"正文超過 {BODY_MAX_LINES} 行上限（目前 {len(body_lines)} 行，含 ## 附錄 之前）")
+
+    # Parse body ## sections
+    sections: list[tuple[str, int, list[tuple[int, str]]]] = []
+    in_fence = False
+    for lineno, line in enumerate(body_lines, 1):
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+        if not in_fence and stripped.startswith("## "):
+            sections.append((stripped[3:].strip(), lineno, []))
+        elif sections:
+            sections[-1][2].append((lineno, line))
+
+    if not sections:
+        problems.append("正文缺少任何「## 」章節標題")
+    else:
+        first_heading, _, first_body = sections[0]
+        first_text = "\n".join(line for _, line in first_body)
+        if "3 個最重要的發現" not in first_heading and "3 個最重要的發現" not in first_text:
+            problems.append("第一節缺少「3 個最重要的發現」")
+        if not any(k in first_heading or k in first_text for k in ("要使用者決定的事", "要你決定的事")):
+            problems.append("第一節缺少「要使用者決定的事」")
+
+        dev_section = next(((h, b) for h, _, b in sections if "開發時間" in h), None)
+        if dev_section is None:
+            problems.append("正文缺少「開發時間」節")
+        else:
+            dev_text = "\n".join(line for _, line in dev_section[1])
+            missing_buckets = [bucket for bucket in DEV_TIME_BUCKETS if bucket not in dev_text]
+            if missing_buckets:
+                problems.append(f"「開發時間」節缺少拆分項目：{'、'.join(missing_buckets)}")
+            if "%" not in dev_text and "％" not in dev_text:
+                problems.append("「開發時間」節缺少占比（%）")
+
+        headings_joined = "\n".join(h for h, _, _ in sections)
+        for label, aliases in (
+            ("花費", ("花費",)),
+            ("決策", ("決策",)),
+            ("品質", ("品質",)),
+            ("sleep 推定", ("sleep",)),
+            ("改進候選", ("改進候選", "改善候選")),
+        ):
+            if not any(alias in headings_joined for alias in aliases):
+                problems.append(f"正文缺少「{label}」節")
+
+        # Every body section must open with a plain-language conclusion sentence
+        for heading, _, sec_lines in sections:
+            first_non_blank = next((ln.strip() for _, ln in sec_lines if ln.strip()), "")
+            if (
+                not first_non_blank
+                or first_non_blank.startswith(("#", "|", "- ", "* ", "> ", "```"))
+                or _NUMBERED_RE.match(first_non_blank)
+                or not _has_cjk(first_non_blank)
+            ):
+                problems.append(f"章節「{heading}」第一句須為白話結論句（目前開頭非正文結論）")
+
+    # Body table cells <= 15 chars (appendix tables exempt)
+    in_fence = False
+    for lineno, line in enumerate(body_lines, 1):
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence or not (stripped.startswith("|") and stripped.endswith("|")):
+            continue
+        raw_cells = [c.strip() for c in stripped.strip("|").split("|")]
+        if raw_cells and all(_TABLE_SEP_CELL_RE.match(c) for c in raw_cells):
+            continue
+        for cell in raw_cells:
+            cleaned = _clean_cell_text(cell)
+            if len(cleaned) > BODY_CELL_MAX_CHARS:
+                problems.append(
+                    f"正文第 {lineno} 行表格儲存格超過 {BODY_CELL_MAX_CHARS} 字上限（{len(cleaned)} 字）：{cleaned}"
+                )
+
+    # First appearance of technical jargon in body must carry plain-language Chinese explanation
+    seen_jargon: set[str] = set()
+    in_fence = False
+    for lineno, line in enumerate(body_lines, 1):
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence or stripped.startswith("#"):
+            continue
+        scan_line = _strip_code_spans(line)
+        for term in JARGON_TERMS:
+            if term in seen_jargon:
+                continue
+            pattern = re.compile(rf"(?<![A-Za-z0-9_/.]){re.escape(term)}(?![A-Za-z0-9_/.])")
+            hit = pattern.search(scan_line)
+            if hit is None:
+                continue
+            seen_jargon.add(term)
+            if not _is_explained_on_line(scan_line, hit):
+                problems.append(f"正文第 {lineno} 行術語「{term}」首次出現未附白話中文說明")
+
+    return problems
+
+
+def _run_check_report_cli(args: list[str]) -> None:
+    parser = argparse.ArgumentParser(prog="retro_filter.py --check-report <report_md>")
+    parser.add_argument("--check-report", required=True, dest="report_path")
+    parsed = parser.parse_args(args)
+    if not parsed.report_path.strip():
+        print("[FAIL] 找不到複盤報告：（未指定路徑）")
+        sys.exit(1)
+    report = Path(parsed.report_path)
+    if not report.is_file():
+        print(f"[FAIL] 找不到複盤報告：{report}")
+        sys.exit(1)
+    try:
+        text = report.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        print(f"[FAIL] 讀不了複盤報告：{report}（{exc}）")
+        sys.exit(1)
+    problems = validate_retro_report(text)
+    if problems:
+        print(f"[FAIL] 複盤報告格式檢查未通過（{len(problems)} 項違規）：{report}")
+        for item in problems:
+            print(f"- {item}")
+        sys.exit(1)
+    print(f"[OK] 複盤報告符合 A 版格式規範：{report}")
 
 
 def _run_pack_cli(args: list[str]) -> None:
@@ -409,6 +619,9 @@ def main() -> None:
     args = sys.argv[1:]
     if not args or args[0] in ("-h", "--help"):
         print(__doc__.strip())
+        return
+    if any(arg == "--check-report" or arg.startswith("--check-report=") for arg in args):
+        _run_check_report_cli(args)
         return
     if "--pack" in args:
         _run_pack_cli(args)

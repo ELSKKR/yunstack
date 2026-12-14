@@ -495,6 +495,75 @@ class TestAntigravityTranscriptCost(unittest.TestCase):
             self.assertNotIn("gemini-4-neon-high", out2)
             self.assertIn("未計入", out2)
 
+    def test_remote_agy_account_counted_when_readable_and_marked_uncounted_with_reason_when_unreadable(self):
+        import tools.cost as cost_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            project, config = fake_milestone(base)
+            (project / ".yunstack").mkdir(parents=True, exist_ok=True)
+            (project / ".yunstack" / "accounts.local.yaml").write_text(
+                "antigravity:\n  gem2:\n    on: gem2\n", encoding="utf-8"
+            )
+            empty_agy = base / "empty-agy"
+            empty_agy.mkdir()
+
+            # 1. Remote readable via fake runner -> counted in total & table
+            remote_payload = json.dumps([
+                {"session": "rem-01", "model": "gemini-4-neon-high", "counts": [100, 0, 400, 50]}
+            ])
+
+            def ok_runner(argv, env, stdin_text=None):
+                self.assertEqual(argv[:4], ["hc", "exec", "--on", "gem2"])
+                return (0, remote_payload, "")
+
+            with mock.patch.object(cost_mod, "_remote_runner", ok_runner):
+                code, out = self._run_cli([
+                    "report", "--project", str(project),
+                    "--config-dir", str(config), "--agy-dir", str(empty_agy),
+                    "--since", "2026-12-01T10:00:00+08:00",
+                ])
+            self.assertEqual(code, 0, out)
+            self.assertIn("合計 7,015 tokens", out.splitlines()[0])  # 6465 + 550
+            self.assertIn("gem2", out)
+
+            # 2. Remote unreadable -> explicitly marked 未計入 with reason
+            def fail_runner(argv, env, stdin_text=None):
+                return (1, "", "machine gem2 offline")
+
+            with mock.patch.object(cost_mod, "_remote_runner", fail_runner):
+                code2, out2 = self._run_cli([
+                    "report", "--project", str(project),
+                    "--config-dir", str(config), "--agy-dir", str(empty_agy),
+                    "--since", "2026-12-01T10:00:00+08:00",
+                ])
+            self.assertEqual(code2, 0, out2)
+            self.assertIn("未計入", out2)
+            self.assertIn("gem2", out2)
+            self.assertIn("machine gem2 offline", out2)
+
+    def test_local_review_worktree_sessions_auto_discovered_without_manual_also(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            project, config = fake_milestone(base)
+            review_wt = base / f"{project.name}-sandboxes" / "review-bugs"
+            review_wt.mkdir(parents=True)
+            agy_dir = base / "agy-home"
+            self._write_agy_transcript(agy_dir, "rev-local-01", [
+                {"step_index": 0, "type": "PLANNER_RESPONSE", "created_at": "2026-12-01T03:30:00Z",
+                 "model": "gemini-4-neon-high", "content": "Review done",
+                 "input_tokens": 200, "cache_read_tokens": 300, "output_tokens": 35,
+                 "tool_calls": [{"name": "read_file", "args": {"Path": str(review_wt / "app.py")}}]},
+            ])
+            code, out = self._run_cli([
+                "report", "--project", str(project),
+                "--config-dir", str(config), "--agy-dir", str(agy_dir),
+                "--since", "2026-12-01T10:00:00+08:00",
+            ])
+            self.assertEqual(code, 0, out)
+            self.assertIn("合計 7,000 tokens", out.splitlines()[0])  # 6465 + 535
+            self.assertIn("rev-local-01", out)
+
 
 if __name__ == "__main__":
     unittest.main()

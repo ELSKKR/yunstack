@@ -1,5 +1,6 @@
 """tools/change_scope.py: what one change touches, shared by review_plan and ship."""
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -186,6 +187,112 @@ class TestNoGit(ScopeCase):
                 change_scope(self.root, "main")
         self.assertIn("找不到 git", str(caught.exception))
         self.assertNotIn("比對基準", str(caught.exception))  # review round 2: not reported as a missing base branch
+
+
+class TestLinkedWorktreeAndHelpers(ScopeCase):
+    """Linked worktree reads shared main repo info/attributes; unit tests for _has_attr_files & _changed_lines_from_numstat."""
+
+    def test_linked_worktree_reads_main_repo_info_attributes_consistently(self):
+        info_attr = self.root / ".git" / "info" / "attributes"
+        info_attr.parent.mkdir(parents=True, exist_ok=True)
+        info_attr.write_text("*.gen.py linguist-generated\n", encoding="utf-8")
+
+        wt = self.root.parent / "wt"
+        _git(self.root, "worktree", "add", "-q", "-b", "feat/wt", str(wt), "main")
+        self.addCleanup(lambda: subprocess.run(["git", "-C", str(self.root), "worktree", "remove", "--force", str(wt)],
+                                               capture_output=True))
+        self.assertTrue((wt / ".git").is_file())
+
+        self.write("a.gen.py", "x = 1\n")
+        (wt / "a.gen.py").write_text("x = 1\n", encoding="utf-8")
+
+        main_scope = change_scope(self.root, "main")
+        wt_scope = change_scope(wt, "main")
+        self.assertEqual(main_scope["generated"], ["a.gen.py"])
+        self.assertEqual(wt_scope["generated"], ["a.gen.py"])
+        self.assertEqual(main_scope["readable_code"], wt_scope["readable_code"])
+        self.assertNotIn("a.gen.py", wt_scope["readable_code"])
+        self.assertEqual(wt_scope["changed_lines"], 0)
+
+    def test_has_attr_files_covers_normal_comment_only_and_malformed_git_file(self):
+        from tools.change_scope import _has_attr_files
+
+        fake_home = self.root.parent / "empty-home"
+        fake_home.mkdir()
+        with mock.patch("tools.change_scope.Path.home", return_value=fake_home), \
+             mock.patch.dict(os.environ, {}, clear=False):
+            for name in ("GIT_DIR", "GIT_WORK_TREE", "XDG_CONFIG_HOME"):
+                os.environ.pop(name, None)
+            # Clean repo with comment-only info/attributes -> False
+            info_attr = self.root / ".git" / "info" / "attributes"
+            info_attr.parent.mkdir(parents=True, exist_ok=True)
+            info_attr.write_text("# only comment\n\n", encoding="utf-8")
+            self.assertFalse(_has_attr_files(self.root, ["app.py"]))
+
+            # Nested subdir .gitattributes -> True
+            self.write("sub/.gitattributes", "*.gen.py linguist-generated\n")
+            self.assertTrue(_has_attr_files(self.root, ["sub/a.gen.py"]))
+            (self.root / "sub" / ".gitattributes").unlink()
+            self.assertFalse(_has_attr_files(self.root, ["sub/a.gen.py"]))
+
+            # Abnormal input: malformed/broken .git file fails safe (True) instead of crashing
+            bad_wt = self.root.parent / "bad-wt"
+            bad_wt.mkdir()
+            (bad_wt / ".git").write_text("garbage pointer without gitdir prefix\n", encoding="utf-8")
+            self.assertTrue(_has_attr_files(bad_wt, ["a.gen.py"]))
+
+    def test_has_attr_files_resolves_relative_paths_checks_repo_root_and_handles_abnormal_inputs(self):
+        from tools.change_scope import _has_attr_files
+
+        fake_home = self.root.parent / "empty-home-rel"
+        fake_home.mkdir()
+        sub = self.root / "sub" / "deep"
+        sub.mkdir(parents=True)
+        info_attr = self.root / ".git" / "info" / "attributes"
+        info_attr.parent.mkdir(parents=True, exist_ok=True)
+        info_attr.write_text("# comment only\n", encoding="utf-8")
+        self.write(".gitattributes", "*.gen.py linguist-generated\n")
+
+        orig_cwd = os.getcwd()
+        with mock.patch("tools.change_scope.Path.home", return_value=fake_home), \
+             mock.patch.dict(os.environ, {}, clear=False):
+            for name in ("GIT_DIR", "GIT_WORK_TREE", "XDG_CONFIG_HOME"):
+                os.environ.pop(name, None)
+            try:
+                # Relative subdir from repo root must not skip repo root .gitattributes
+                os.chdir(self.root)
+                self.assertTrue(_has_attr_files(Path("sub"), ["a.gen.py"]))
+                self.assertTrue(_has_attr_files(Path("sub/deep"), ["a.gen.py"]))
+
+                # Relative "." from inside subdir must resolve and walk up to repo root .gitattributes
+                os.chdir(sub)
+                self.assertTrue(_has_attr_files(Path("."), ["a.gen.py"]))
+
+                # Abnormal inputs: non-existent subdir inside repo still finds root .gitattributes;
+                # escaping path does not crash; unresolvable path fails safe (True)
+                self.assertTrue(_has_attr_files(Path("no-such-nested"), ["a.gen.py"]))
+
+                # Removing root .gitattributes returns False from subdir "." and escaping rel path
+                (self.root / ".gitattributes").unlink()
+                self.assertFalse(_has_attr_files(Path("."), ["a.gen.py"]))
+                self.assertFalse(_has_attr_files(Path("."), ["../../outside.py"]))
+
+                with mock.patch.object(Path, "resolve", side_effect=OSError("symlink loop")):
+                    self.assertTrue(_has_attr_files(Path("."), ["a.gen.py"]))
+            finally:
+                os.chdir(orig_cwd)
+
+    def test_changed_lines_from_numstat_handles_text_binary_skip_and_abnormal_inputs(self):
+        from tools.change_scope import _changed_lines_from_numstat
+
+        self.write("new.py", "a\nb\nc\n")
+        (self.root / "bin.dat").write_bytes(b"\x00\x01\x02\n")
+        lines = ["3\t2\tapp.py", "10\t0\tgen.py", "-\t-\tlogo.png"]
+        total = _changed_lines_from_numstat(
+            self.root, lines, ["new.py", "bin.dat", "skip_missing.py"], {"gen.py", "skip_missing.py"}
+        )
+        self.assertEqual(total, 8)  # app.py (5) + new.py (3); gen.py, logo.png, bin.dat, skip_missing skipped
+        self.assertEqual(_changed_lines_from_numstat(self.root, [], [], set()), 0)
 
 
 class TestCli(ScopeCase):

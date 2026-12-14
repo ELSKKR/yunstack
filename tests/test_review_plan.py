@@ -658,6 +658,8 @@ class TestReviewTemplateFailureClause(unittest.TestCase):
         section = text.split("## 什麼算失敗", 1)[1].split("## ", 1)[0]
         item2 = next((line for line in section.splitlines() if line.strip().startswith("2.")), "")
         self.assertIn("先寫檔或建資源再驗證輸入致失敗殘留髒狀態，也算", item2)
+        self.assertIn("選配設定檔", item2)
+        self.assertIn("型別與值域", item2)
 
 
 if __name__ == "__main__":

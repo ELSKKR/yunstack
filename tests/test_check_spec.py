@@ -519,6 +519,36 @@ class TestCheckSpecWorkflowDocs(TemplateRepoCase):
         self.assertEqual(len(problems), 1, problems)
         self.assertIn("trunk", problems[0])
 
+    def test_missing_git_on_feature_branch_is_treated_as_not_in_git(self):
+        from tools.check_spec import _branch_changes
+
+        (self.root / "app.py").write_text("print(2)\n", encoding="utf-8")
+        _git(self.root, "commit", "-qam", "ahead of main")
+
+        # 1. git absent from PATH (shutil.which returns None): must not treat repo as in git
+        with mock.patch("shutil.which", return_value=None), \
+             mock.patch("tools.git_cmd.subprocess.run", side_effect=FileNotFoundError("git")):
+            git_ctx: dict = {}
+            self.assertIsNone(_branch_changes(self.root, "main", git_ctx))
+            self.assertFalse(git_ctx.get("in_git"))
+            self.assertEqual(self._post(base="main"), [])
+            self.assertEqual(self._post(base="trunk"), [])
+
+        # 2. git binary fails to execute (FileNotFoundError / PermissionError) during merge-base: must return None
+        for err in (FileNotFoundError("git"), PermissionError("git")):
+            with self.subTest(err=type(err).__name__), \
+                 mock.patch("tools.git_cmd.subprocess.run", side_effect=err):
+                git_ctx2: dict = {}
+                self.assertIsNone(_branch_changes(self.root, "main", git_ctx2))
+                self.assertEqual(self._post(base="main"), [])
+
+        # 3. Abnormal input: corrupted .git/HEAD while git is missing must not crash or misreport
+        (self.root / ".git" / "HEAD").write_text("not a valid head\n", encoding="utf-8")
+        with mock.patch("shutil.which", return_value=None), \
+             mock.patch("tools.git_cmd.subprocess.run", side_effect=FileNotFoundError("git")):
+            self.assertIsNone(_branch_changes(self.root, "main", {}))
+            self.assertEqual(self._post(base="main"), [])
+
 
 class TestStaleCommits(TemplateRepoCase):
     """commits that review.md and proof.md cite must be in HEAD's history (a rebase drops them)."""
@@ -1048,6 +1078,19 @@ class TestFullChecks(TemplateRepoCase):
         record_full_green(self.root, working_tree_id(self.root))
         self.assertEqual(self._post(), [])
         (self.root / "app.py").write_text("print(3)\n", encoding="utf-8")
+        self.assertEqual(len(self._post()), 1)
+
+    def test_post_ignores_evidence_updates_after_full_green(self):
+        from tools.run_checks import verification_tree_id
+        record_full_green(self.root, verification_tree_id(self.root))
+        self.assertEqual(self._post(), [])
+        # Editing proof.md / review.md / tdd-red.md / decisions.md keeps full-green valid
+        (self.spec_dir / "proof.md").write_text(LITE_PROOF + "\n", encoding="utf-8")
+        (self.spec_dir / "tdd-red.md").write_text("## R2\nfail\n", encoding="utf-8")
+        (self.spec_dir / "decisions.md").write_text(LITE_DECISIONS + "\n", encoding="utf-8")
+        self.assertEqual(self._post(), [])
+        # Editing code invalidates full-green
+        (self.root / "app.py").write_text("print(99)\n", encoding="utf-8")
         self.assertEqual(len(self._post()), 1)
 
     def test_ci_is_not_held(self):

@@ -454,6 +454,40 @@ class TestBlackboxHiddenFiles(WorktreeRepoCase):
         self.assertTrue(Path(info["path"]).is_dir())
         self.assertFalse((Path(info["path"]) / "specs" / "005-demo" / "proof.md").exists())
 
+    def test_remove_clears_readonly_directories_and_prunes_when_git_remove_leaves_residue(self):
+        """Remove clears read-only attributes on both files and nested directories and leaves no residue or git entry."""
+        import stat
+        from unittest import mock
+
+        spec = importlib.util.spec_from_file_location("sandbox_worktree_ro", WORKTREE_SCRIPT)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        info = self._created("ro-dir-test")
+        wt = Path(info["path"])
+        nested = wt / "locked_dir" / "sub_dir"
+        nested.mkdir(parents=True)
+        ro_file = nested / "locked.txt"
+        ro_file.write_text("locked\n", encoding="utf-8")
+        os.chmod(ro_file, stat.S_IREAD)
+        os.chmod(nested, stat.S_IREAD)
+        os.chmod(wt / "locked_dir", stat.S_IREAD)
+
+        # Simulate Windows git worktree remove failing to delete a read-only directory
+        real_git = mod.git
+
+        def flaky_git(cwd, *args):
+            if args[:2] == ("worktree", "remove"):
+                raise RuntimeError("failed to delete read-only directory")
+            return real_git(cwd, *args)
+
+        with mock.patch.object(mod, "git", side_effect=flaky_git):
+            left = mod.remove(self.repo, str(wt))
+
+        self.assertEqual(left, [], f"expected clean removal without residue: {left}")
+        self.assertFalse(wt.exists(), "worktree directory must be completely deleted")
+        self.assertFalse(self._worktree_listed(wt), "git worktree registration must be pruned")
+
 
 if __name__ == "__main__":
     unittest.main()
