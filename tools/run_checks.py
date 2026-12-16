@@ -10,6 +10,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import json
 import os
 import shlex
@@ -208,16 +209,29 @@ def main(argv: list[str] | None = None) -> None:
     except subprocess.CalledProcessError:
         tree = None  # not a git repo or no commit yet: nothing to mark
     total = len(checks)
-    for idx, command in enumerate(checks, start=1):
-        passed, tail = run_checks(repo, [command], timeout=verification["check_timeout_seconds"], tail_lines=args.tail)
-        if not passed:
-            if args.summary:
-                print(f"[FAIL] 第 {idx}/{total} 條失敗：{command}\n{tail}")
-            else:
-                print(f"[FAIL] {command}\n{tail}")
-            sys.exit(1)
-        if not args.summary:
-            print(f"[PASS] {command}")
+    started_at = dt.datetime.now().astimezone()
+    all_passed = False
+    try:
+        for idx, command in enumerate(checks, start=1):
+            passed, tail = run_checks(repo, [command], timeout=verification["check_timeout_seconds"], tail_lines=args.tail)
+            if not passed:
+                if args.summary:
+                    print(f"[FAIL] 第 {idx}/{total} 條失敗：{command}\n{tail}")
+                else:
+                    print(f"[FAIL] {command}\n{tail}")
+                sys.exit(1)
+            if not args.summary:
+                print(f"[PASS] {command}")
+        all_passed = True
+    finally:
+        if (repo / ".yunstack").is_dir():
+            from tools.state_ctl import record_timeline_event
+
+            ended_at = dt.datetime.now().astimezone()
+            record_timeline_event(repo, "tests_start", detail=f"run_checks ({total})", at=started_at)
+            record_timeline_event(
+                repo, "tests_end", detail="pass" if all_passed else "fail", at=ended_at,
+            )
     if args.summary:
         print(f"[PASS] {total}/{total} 條檢查全過")
     if tree:

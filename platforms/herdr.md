@@ -6,8 +6,9 @@ herdr 用 `hc` 指令開 terminal 跑 AI CLI，每個 agent 一個 terminal，�
 
 | 動作 | 實際指令 |
 |---|---|
-| spawn | `hc run --bg --outlive-parent --name --cwd -- <引擎指令>` |
+| spawn | `hc run --bg --outlive-parent --name --cwd -- <引擎指令>`（固定要求最後單獨印完成標記） |
 | wait_any | `hc wait --children any`（背景） |
+| wait_done | 輪詢 `hc ls --all --json` 與 `hc read <位址>`，確認目標出現真正完成標記且已結束或閒置完成（不用 `hc wait --output`） |
 | read | `hc read <位址> --lines N` |
 | send | `hc send <位址> <文字>` |
 | broadcast | 對 state.json 每個子 session `hc send` |
@@ -30,7 +31,8 @@ herdr 用 `hc` 指令開 terminal 跑 AI CLI，每個 agent 一個 terminal，�
 | 刪了就看不到子 session 對話 | archive 只停機加標籤，不 `hc rm` |
 | 無頭機器開不了視窗 | `--needs display` 沒給 `--on` 就提醒 |
 | agy 每個新資料夾都問要不要信任 | spawn 前把工作資料夾加進 agy 信任清單，是 worktree 時連主 repo 也加；`--on` 別台只提醒 |
-| agy 在 linked worktree 沙盒無法 `git commit` | 維持 linked worktree 模式；`spawn` 印出提醒，交件後由主 session 在主機該 worktree 檢視變更並代為 commit，再銜接審查與 ship |
+| agy 在 linked worktree 沙盒無法 `git commit` | Antigravity（`agy`）改用獨立完整複本（`sandbox_worktree.py create <名> --engine antigravity` 或 `--mode clone`），讓 `agy` 自行 `git commit`（`.git/index.lock` 一時被占用以 `tools/git_cmd.py commit` 有限次數重試；寫 `.git` 出現 `Permission denied` 時，只對那一條 git 指令改用 agy 執行指令工具的 `BypassSandbox: true` 跳出沙盒重跑（agy 沙盒把 `.git` 設成唯讀，單純重試無效）。`hc`（herdr）與 `gh`（GitHub CLI）在沙盒內被拒絕存取時也照此辦理；只限 `git`、`hc`、`gh` 三種指令，其他指令仍留在沙盒內（使用者 2026-12-15 同意）），完工後以 `sandbox_worktree.py fetch` 帶回變更並 `remove` 清除；Claude 維持 linked worktree。若仍傳入 linked worktree，`spawn` 會印提醒並退回由主 session 在主機代為 commit |
+| 等待子 session 完成被其他子 session、`idle` 或任務原文回顯誤觸發 | `spawn` 固定要求最後單獨印一行完成標記（`--done-marker`），等待用 `wait_done <位址> --marker "<標記>"` 雙重確認畫面尾端出現真正完成標記且目標 session 已結束或閒置完成（不使用僅限一般程式的 `hc wait --output`），遇真實認證阻塞、異常中止、讀畫面失敗或逾時立即非 0 回報 |
 | 遠端 `--on <機器>` session 傳入純名稱時 `hc` 找不到 | `read`、`send`、`broadcast`、`archive`、`takeover` 先查 `hc ls --all --json`（失敗時退回 `state.json`）把名稱解析成 `<機器>/<位址>` 再執行 |
 | 跨 Windows 使用者（`--on`）的 agy 沙盒跑 Python 出現 `-1073741502`（`STATUS_DLL_INIT_FAILED`） | 查無不降安全隔離的可靠解法：派駐於該類遠端 Windows 使用者帳號的實作與審查任務，一律由主 session 在主機代跑測試、驗證與收證 |
 | `hc wait` 或 `herdr` 主動推送通知誤報子 session 為 `blocked (auth)` | `wait_any` 與 `triage_auth <位址>` 會讀畫面並分辨真實認證／授權阻塞、仍在工作中（誤報：續等）或已完成待收件（誤報：直接收件）；真實阻塞或畫面無法判讀一律立即回報、不吞掉 |

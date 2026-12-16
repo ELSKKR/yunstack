@@ -103,7 +103,7 @@ git clone https://github.com/ELSKKR/yunstack.git ~/tools/yunstack
      （會自動把 Claude 格式轉成 agy 格式；`git pull` 更新後重跑同一行。）
    - 其他引擎：直接指示讀取 `~/tools/yunstack/skills/setup/SKILL.md` 與 `~/tools/yunstack/skills/yun-help/SKILL.md`。
 3. **完成專案設定（瀏覽器或無瀏覽器皆可）**：
-   - 開啟本機瀏覽器設定面板完成選值設定：
+   - 開啟本機瀏覽器設定面板完成選值設定（`setup` Skill 與 `start-project` 收尾時也會自動打開；已有的設定會先填好，按「完成」才寫入）：
      ```bash
      python ~/tools/yunstack/tools/settings_panel.py --setup
      ```

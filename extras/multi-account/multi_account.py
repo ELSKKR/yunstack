@@ -406,7 +406,7 @@ def fetch_agy_usage(account: dict[str, Any], runner: Callable[..., tuple[int, st
 
 
 _REMOTE_AGY_USAGE_CODE = """
-import datetime as dt, json, sys
+import datetime as dt, json, os, re, sys, urllib.parse
 from pathlib import Path
 
 since_raw = sys.argv[1]
@@ -436,7 +436,28 @@ def to_int(val):
     except (TypeError, ValueError):
         return 0
 
-brain = Path.home() / ".gemini" / "antigravity-cli" / "brain"
+base = Path.home() / ".gemini" / "antigravity-cli"
+brain = base / "brain"
+# the workspace Antigravity recorded decides (same rule as tools/transcripts.py); the text only when it recorded none
+try:
+    convs = dict(json.loads((base / "cache" / "conversation_metadata.json").read_text(encoding="utf-8"))["conversations"])
+except (OSError, ValueError, KeyError, TypeError):
+    convs = {}
+
+def folders(conv):
+    info = convs.get(conv)
+    summary = info.get("summary") if isinstance(info, dict) else None
+    uris = summary.get("WorkspaceURIs") if isinstance(summary, dict) else None
+    if not isinstance(uris, list):
+        return []
+    return [re.sub("^/(?=[A-Za-z]:)", "", urllib.parse.unquote(u[len("file://"):])).rstrip("/")
+            for u in uris if isinstance(u, str) and u.startswith("file://")]
+
+def ours(folder):
+    low = folder.lower()
+    return any(low == n or low.startswith(n + "/") or (low.startswith(n + "-") and not os.path.exists(folder))
+               for n in needles)
+
 files = []
 if brain.is_dir():
     for conv in sorted(brain.iterdir()):
@@ -448,7 +469,8 @@ if brain.is_dir():
             text = log.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        if matches(text):
+        known = folders(conv.name)
+        if any(ours(f) for f in known) if known else matches(text):
             files.append((stamp, str(log), conv.name, text))
 files.sort(key=lambda item: (item[0], item[1]))
 
@@ -819,6 +841,20 @@ def prepare_remote_workspace(
             detail = (err or out).strip() or f"結束碼 {code}"
             raise ValueError(f"遠端前置補齊失敗（Antigravity 信任資料夾清單）：寫入 {remote_trust} 失敗（{detail}）")
         notes.append(f"遠端前置：已將 {'、'.join(added_trust)} 加入 {machine} 的 Antigravity 信任清單")
+
+    # 4. agy's sandbox cannot start programs for a second Windows user (-1073741502, tried 2026-12-16):
+    # hooks/agy_adapter.py runs that user's commands outside it, in the worktree, after safety_guard.
+    if windows:
+        marker = ".yunstack/agy_force_bypass"  # in that user's own home: inside the project any agent could write it
+        code, out, err = _invoke_runner(run, ["hc", "file", "read", "--on", machine, marker], run_env)
+        if code != 0:
+            if _is_file_not_found(code, err):
+                code, out, err = _invoke_runner(run, ["hc", "file", "write", "--on", machine, marker], run_env,
+                                                stdin_text="written by yunstack, read by hooks/agy_adapter.py\n")
+            if code != 0:
+                detail = (err or out).strip() or f"結束碼 {code}"
+                raise ValueError(f"遠端前置補齊失敗（agy 沙盒標記）：寫入 {marker} 失敗（{detail}）")
+            notes.append(f"遠端前置：{target_user} 的 agy 指令改由 hook 帶出沙盒、在 {wt_resolved} 執行（沙盒內啟動不了程式）")
 
     return notes
 

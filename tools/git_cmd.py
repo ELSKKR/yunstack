@@ -2,9 +2,14 @@
 result says so (exit code 127, GIT_MISSING in stderr) instead of a FileNotFoundError Traceback."""
 from __future__ import annotations
 
+import argparse
 import os
+import re
 import subprocess
+import sys
+import time
 from pathlib import Path
+from typing import Callable
 
 GIT_MISSING = "找不到 git（沒裝或不在 PATH）"
 MISSING_CODE = 127  # what a shell gives for a command it cannot find
@@ -230,3 +235,86 @@ def detect_default_branch(project: Path | str) -> str | None:
                 return branches[0]
         return None
     return _branch_from_dot_git(folder)
+
+
+INDEX_LOCK_RE = re.compile(
+    r"index\.lock.*(?:unable to create|file exists|permission denied|cannot lock|被拒|access is denied)"
+    r"|(?:unable to create|cannot lock).*index\.lock",
+    re.I | re.S,
+)
+
+
+def is_index_lock_error(text: str) -> bool:
+    """True when git stderr/stdout indicates a `.git/index.lock` contention or denial error."""
+    return bool(INDEX_LOCK_RE.search(text or ""))
+
+
+def commit_with_retry(
+    root: Path | str,
+    *commit_args: str,
+    max_retries: int = 3,
+    delay_seconds: float = 0.25,
+    env: dict[str, str] | None = None,
+    runner: Callable[..., subprocess.CompletedProcess] | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> subprocess.CompletedProcess:
+    """Run `git commit` with bounded retries when `.git/index.lock` is transiently rejected.
+
+    Returns immediately on success or non-index.lock errors; after `max_retries` failed retries,
+    returns a non-zero CompletedProcess naming `index.lock` and retry count.
+    """
+    if max_retries < 0:
+        raise ValueError(f"max_retries 必須是 ≥ 0 的整數，收到：{max_retries!r}")
+    if delay_seconds < 0:
+        raise ValueError(f"delay_seconds 必須是 ≥ 0 的數值，收到：{delay_seconds!r}")
+    exec_git = runner or run_git
+    attempts = max_retries + 1
+    last_res: subprocess.CompletedProcess | None = None
+    for attempt in range(attempts):
+        res = exec_git(root, "commit", *commit_args, env=env)
+        last_res = res
+        if res.returncode == 0:
+            return res
+        combined = f"{res.stdout}\n{res.stderr}"
+        if not is_index_lock_error(combined):
+            return res
+        if attempt < max_retries:
+            sleep_fn(delay_seconds)
+    assert last_res is not None
+    detail = (last_res.stderr or last_res.stdout).strip()
+    return subprocess.CompletedProcess(
+        last_res.args,
+        last_res.returncode or 1,
+        last_res.stdout,
+        f"git commit 遭遇 .git/index.lock 失敗，重試 {max_retries} 次仍無法提交：{detail}",
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")
+        sys.stderr.reconfigure(encoding="utf-8")
+    except AttributeError:
+        pass
+    parser = argparse.ArgumentParser(description="git 共用輔助指令（含 index.lock 有限重試提交）")
+    sub = parser.add_subparsers(dest="action", required=True)
+    c = sub.add_parser("commit", help="執行 git commit，遭遇 .git/index.lock 被拒時有限次數自動重試", allow_abbrev=False)
+    c.add_argument("--repo", default=".", help="git 儲存庫資料夾（預設目前目錄）")
+    c.add_argument("--retries", type=int, default=3, help="index.lock 失敗最多重試次數（預設 3）")
+    c.add_argument("--delay", type=float, default=0.25, help="每次重試間隔秒數（預設 0.25）")
+    args, raw_extra = parser.parse_known_args(argv)
+    extra = raw_extra[1:] if raw_extra[:1] == ["--"] else raw_extra
+    try:
+        res = commit_with_retry(args.repo, *extra, max_retries=args.retries, delay_seconds=args.delay)
+    except ValueError as exc:
+        print(f"[FAIL] {exc}", file=sys.stderr)
+        return 1
+    if res.stdout:
+        print(res.stdout.rstrip())
+    if res.stderr:
+        print(res.stderr.rstrip(), file=sys.stderr)
+    return res.returncode
+
+
+if __name__ == "__main__":
+    sys.exit(main())

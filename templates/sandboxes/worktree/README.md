@@ -14,13 +14,16 @@ python <yunstack>/templates/sandboxes/worktree/sandbox_worktree.py create alpha
 path=<專案的上一層>/<專案名>-sandboxes/alpha
 branch=sandbox/alpha
 port=53122
+mode=worktree
 ```
 
+- **引擎對應模式**：Claude 維持 `linked worktree`（預設 `--mode worktree`／`--engine claude`）；Antigravity（`agy`）改用獨立完整複本（`--mode clone` 或 `--engine antigravity`），讓 `agy` 在沙盒內自行執行 `git commit`（`.git/index.lock` 一時被占用可用 `python <yunstack>/tools/git_cmd.py commit -- -m "<訊息>"` 有限次數自動重試；寫 `.git` 出現 `Permission denied` 時，只對那一條 git 指令改用 agy 執行指令工具的 `BypassSandbox: true` 跳出沙盒重跑（agy 沙盒把 `.git` 設成唯讀，單純重試無效）。`hc`（herdr）與 `gh`（GitHub CLI）在沙盒內被拒絕存取時也照此辦理；只限 `git`、`hc`、`gh` 三種指令，其他指令仍留在沙盒內（使用者 2026-12-15 同意））。
+- **帶回完整複本變更**：`python <yunstack>/templates/sandboxes/worktree/sandbox_worktree.py fetch <clone_path>`，把完整複本的分支提交帶回主專案。
 - `path`：派工時交給 `--worktree`，例如 `python <yunstack>/tools/platform_ctl.py spawn --role implementer --task <任務單> --worktree <path>`。
-- `branch`：這個資料夾的分支，從目前的 commit 開出來。
+- `branch`：這個資料夾的分支，從目前的 commit 開出來（可用 `--branch <分支名>` 自訂）。
 - `port`：建立當下沒人用的埠。agent 要開本機伺服器時用它，兩個 agent 同時跑才不會搶同一個埠。只保證建立當下沒人用，不會替你保留。
 - 改前截圖：`create before --base <動工前的 commit>`，在那個資料夾照同一步驟拍。
-- 用完：`python <yunstack>/templates/sandboxes/worktree/sandbox_worktree.py remove <path>`。它先拿掉唯讀屬性（雲端同步資料夾常設成唯讀），資料夾與 git 的 worktree 登記都沒了才印「已移除」；還有哪一樣在，就結束碼 1 並說出是哪一樣。分支 `sandbox/<名稱>` 不會自動刪，合併或確定不要後再自己刪。
+- 用完：`python <yunstack>/templates/sandboxes/worktree/sandbox_worktree.py remove <path>`。會先核對為本專案登記的 worktree 或受管完整複本（絕不刪除主專案或未受管外部目錄），清除 Windows 唯讀屬性後徹底刪除；資料夾與 git 登記都沒了才印「已移除」，殘留時結束碼 1 並明確說明原因。分支 `sandbox/<名稱>` 不會自動刪，合併或確定不要後再自己刪。
 
 ## 接進 `verification.checks`
 

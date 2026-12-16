@@ -30,11 +30,13 @@ import argparse
 import datetime as dt
 import importlib.util
 import json
+import math
 import os
 import re
 import shlex
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any, Callable, TextIO
 
@@ -42,7 +44,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from tools.git_cmd import main_repo as _main_repo, run_git, state_path
-from tools.state_ctl import validate_state
+from tools.state_ctl import read_timeline_events, record_timeline_event, validate_state
 from tools.workflow_config import (
     ALLOWED_RUNTIME_PLATFORMS,
     ENGINES_DIR,
@@ -61,6 +63,7 @@ OPTIONAL_ENGINE_KEYS = ("trust_file", "autocompact_flag", "models", "model_name"
 TRUST_LIST_KEY = "trustedWorkspaces"  # agy's key in its settings.json (exact paths, no parent match)
 UNVERIFIED = "未驗證"
 TAKEOVER_WORD = "已接管"
+DEFAULT_DONE_MARKER = "== 任務完成 =="
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 NO_PLATFORM = "none"  # runtime.platform: none
 NO_PLATFORM_OK = ("rotate", "takeover", "exec")  # actions that need no helper
@@ -162,10 +165,19 @@ def hook_warning(engine: dict[str, Any], role_name: str) -> str | None:
     )
 
 
-def _task_prompt(task: str, platform: str) -> str:
+def workspace_mode_for_engine(engine_name: str) -> str:
+    """Antigravity uses standalone full clone so it can git commit inside its sandbox; Claude keeps linked worktree."""
+    return "clone" if (engine_name or "").strip().lower() == "antigravity" else "worktree"
+
+
+def _task_prompt(task: str, platform: str, done_marker: str | None = None) -> str:
+    marker = (done_marker or DEFAULT_DONE_MARKER).strip() or DEFAULT_DONE_MARKER
     prompt = f"請讀 {task} 這份任務單並照做。做完把回報印在畫面最後。"
     if platform == "herdr":  # built-in messaging cannot reach a main session on another account
-        prompt += "主 session 會用 hc 讀你的畫面；不要用 Claude 內建傳訊或其他方式找主 session。"
+        prompt += (
+            f"全部做完後最後單獨印一行：{marker}。"
+            "主 session 會用 hc 讀你的畫面；不要用 Claude 內建傳訊或其他方式找主 session。"
+        )
     return prompt
 
 
@@ -230,14 +242,15 @@ def check_task_file(task: str, worktree: str) -> None:
 def plan_spawn(platform: str, role_name: str, role: dict[str, Any], engine: dict[str, Any], task: str,
                worktree: str, needs: list[str] = (), name: str | None = None, on: str | None = None,
                account: dict[str, Any] | None = None, autocompact_tokens: int | None = None,
-               auto_trust: bool = True, main_repo: str | None = None) -> list[Step]:
+               auto_trust: bool = True, main_repo: str | None = None,
+               done_marker: str | None = None) -> list[Step]:
     """main_repo: the main repository when `worktree` is a linked git worktree (main_repo()); an engine with a
  trust_file trusts it too, so it reads the main repo's .git (the diff) without asking."""
     needs = list(needs)
     if name is not None:
         validate_session_name(name)
     _check_needs(engine, needs)
-    prompt = _task_prompt(task, platform)
+    prompt = _task_prompt(task, platform, done_marker=done_marker)
     if platform == "subagent":
         if engine["name"] != "claude":
             raise PlatformError(
@@ -284,8 +297,8 @@ def plan_spawn(platform: str, role_name: str, role: dict[str, Any], engine: dict
     if main_repo and engine["name"] == "antigravity":
         steps.append((
             "note",
-            "linked worktree 沙盒中 antigravity 可能無法執行 git commit："
-            "維持 linked worktree 模式，交件後由主 session 在主機該 worktree 檢視變更並代為 commit，再銜接審查與 ship。",
+            "偵測到 antigravity 跑在 linked worktree：建議改用獨立完整複本（sandbox_worktree.py create <名> --engine antigravity）"
+            "讓 agy 自行 git commit（git、hc、gh 被沙盒拒時只對該指令用 BypassSandbox 重跑）；若續用 linked worktree，交件後由主 session 在主機代為 commit。",
         ))
     if "display" in needs and not effective_on:
         steps.append(("note", "這份工作要畫面：目前機器若是無頭機器，改加 --on <有畫面的機器> 重派"))
@@ -330,6 +343,192 @@ COMPLETED_WORK_RE = re.compile(
     r"|Ran\s+\d+\s+tests?\s+in\s+\d+(?:\.\d+)?s",
     re.I,
 )
+
+
+def _clean_screen_lines(screen: str) -> list[str]:
+    return [ANSI_RE.sub("", line).strip() for line in (screen or "").splitlines()]
+
+
+def _strip_reply_bullet(line: str) -> str:
+    text = line.strip()
+    while text and text[0] in REPLY_BULLETS:
+        text = text[1:].lstrip()
+    return text
+
+
+def has_real_done_marker(screen: str, marker: str, baseline_screen: str | None = None) -> bool:
+    """True when `marker` stands alone on a line anywhere on the screen.
+
+    A prompt echo is never standalone (it carries the prompt sign and the rest of the task text). Agent TUIs keep a
+    footer (status line, input box, mode hint) under the reply, so the marker is not at the screen's end; whether the
+    agent is done is judged from its state fields by wait_for_done, not from the marker's position.
+    """
+    target = (marker or "").strip()
+    if not target or not screen:
+        return False
+    if baseline_screen is not None and screen == baseline_screen:
+        return False
+    lines = _clean_screen_lines(screen)
+    hits = [idx for idx, line in enumerate(lines) if _strip_reply_bullet(line) == target]
+    if not hits:
+        return False
+    # Work shown after the last marker (spinner, "Working", file edits) means it was not the final output.
+    return not any(ACTIVE_WORK_RE.search(line) for line in lines[hits[-1] + 1:])
+
+
+def _terminal_activity(entry: dict[str, Any]) -> str | None:
+    """'idle', 'working' or None; agent-level fields (agent_state, activity, idle) outrank process status."""
+
+    def word(key: str) -> str | None:
+        val = entry.get(key)
+        if isinstance(val, str):
+            val = val.strip().lower()
+            if val in ("idle", "waiting", "ready", "done"):
+                return "idle"
+            if val in ("working", "running", "busy", "active", "thinking"):
+                return "working"
+        return None
+
+    for verdict in (word("agent_state"), word("activity")):
+        if verdict:
+            return verdict
+    if entry.get("idle") is True:
+        return "idle"
+    if entry.get("idle") is False:
+        return "working"
+    return word("status")
+
+
+def _is_idle_terminal(entry: dict[str, Any]) -> bool:
+    return _terminal_activity(entry) == "idle"
+
+
+def _is_working_terminal(entry: dict[str, Any]) -> bool:
+    return _terminal_activity(entry) == "working"
+
+
+def _find_terminal_entry(target: str, terminals: list[dict[str, Any]]) -> dict[str, Any] | None:
+    for entry in terminals:
+        if _terminal_address(entry) == target:
+            return entry
+    matches = [entry for entry in terminals if entry.get("name") == target]
+    if not matches:
+        return None
+    live = [entry for entry in matches if _is_live_terminal(entry)]
+    return live[0] if live else matches[0]
+
+
+def _validate_wait_done_args(marker: str, poll_interval: float, timeout: float) -> str | None:
+    if not isinstance(marker, str) or not marker.strip():
+        return "完成標記（--marker）不能為空或純空白"
+    if isinstance(poll_interval, bool) or not isinstance(poll_interval, (int, float)) or not math.isfinite(poll_interval) or poll_interval <= 0:
+        return f"輪詢間隔（--poll-interval）必須大於 0，收到：{poll_interval!r}"
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or math.isnan(timeout) or timeout < 0:
+        return f"逾時秒數（--timeout）必須大於等於 0，收到：{timeout!r}"
+    return None
+
+
+def wait_for_done(
+    target: str,
+    marker: str,
+    *,
+    runner: Runner | None = None,
+    root: Path | None = None,
+    timeout: float = 1800.0,
+    poll_interval: float = 5.0,
+    out: TextIO | None = None,
+    clock: Callable[[], float] = time.monotonic,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> int:
+    """Wait for ONE target herdr session to print a real standalone `marker` AND exit or become idle-completed.
+
+    Never relies on `hc wait --output` (which does not support agents). Never triggered by other parallel
+    sessions, pure `idle` without the marker, or task prompt echo. Fails loudly on auth block, abnormal exit,
+    unreadable screen/status, missing terminal, or timeout.
+    """
+    out = out or sys.stdout
+    err = _validate_wait_done_args(marker, poll_interval, timeout)
+    if err is not None:
+        print(f"[FAIL] {err}", file=out)
+        return 1
+    marker = marker.strip()
+    run = runner or _default_runner
+    env = {**os.environ, "MSYS_NO_PATHCONV": "1"}
+    start = clock()
+    initial_screen: str | None = None
+    last_marker_screen: str | None = None
+    stable_marker_polls = 0
+
+    while True:
+        ls_code, ls_stdout, ls_stderr = run(["hc", "ls", "--all", "--json"], env)
+        if ls_code != 0:
+            print(f"[FAIL] 查詢 herdr 狀態失敗（hc ls）：{(ls_stderr or ls_stdout).strip()}", file=out)
+            return 1
+        terminals = _extract_terminals(ls_stdout)
+        if terminals is None:
+            print(f"[FAIL] hc ls --all --json 回傳非預期格式：{ls_stdout[:200]}", file=out)
+            return 1
+        entry = _find_terminal_entry(target, terminals)
+        if entry is None:
+            fallback = _state_address_fallback(root, target) if "/" not in target else None
+            if fallback:
+                entry = _find_terminal_entry(fallback, terminals)
+        if entry is None:
+            print(f"[FAIL] 找不到目標子 session：{target}（可能已移除或名稱錯誤）", file=out)
+            return 1
+
+        resolved = _terminal_address(entry) or target
+        r_code, screen, r_err = run(["hc", "read", resolved, "--lines", "60"], env)
+        if r_code != 0:
+            print(f"[FAIL] 畫面讀取失敗（hc read {resolved}）：{(r_err or screen).strip()}", file=out)
+            return 1
+        if is_real_auth_block(screen):
+            print(f"[FAIL] 目標子 session {resolved} 遭遇真實認證／授權或信任阻塞，請人工介入", file=out)
+            return 1
+
+        live = _is_live_terminal(entry)
+        # Only state fields decide "working": report text before the marker (e.g. "working copy") is not a signal.
+        # Without fields, the two-identical-polls rule below still keeps a moving screen from completing early.
+        working = _is_working_terminal(entry)
+        if initial_screen is None:
+            # Capture initial echo only when session is live and actively working;
+            # already-exited or already-finished quiet screens are judged directly.
+            if live and working and has_real_done_marker(screen, marker):
+                initial_screen = screen
+            else:
+                initial_screen = ""
+
+        done_seen = has_real_done_marker(screen, marker, baseline_screen=initial_screen or None)
+        if not live:
+            if done_seen:
+                print(f"[OK] {resolved} 已印出完成標記「{marker}」且 session 已結束", file=out)
+                return 0
+            exit_code = entry.get("exit_code")
+            detail = f"（exit_code={exit_code}）" if exit_code is not None else ""
+            print(f"[FAIL] {resolved} 已結束{detail}但畫面未出現完成標記「{marker}」（可能異常中止）", file=out)
+            return 1
+
+        if done_seen and not working:
+            if _is_idle_terminal(entry):
+                print(f"[OK] {resolved} 已印出完成標記「{marker}」且已閒置完成", file=out)
+                return 0
+            if last_marker_screen == screen:
+                stable_marker_polls += 1
+            else:
+                last_marker_screen = screen
+                stable_marker_polls = 1
+            if stable_marker_polls >= 2:
+                print(f"[OK] {resolved} 已印出完成標記「{marker}」且畫面已靜止完成", file=out)
+                return 0
+        else:
+            last_marker_screen = None
+            stable_marker_polls = 0
+
+        elapsed = clock() - start
+        if elapsed >= timeout:
+            print(f"[FAIL] 等待 {resolved} 完成逾時（已等 {int(elapsed)} 秒，未出現完成標記「{marker}」）", file=out)
+            return 1
+        sleep_fn(min(poll_interval, max(0.0, timeout - elapsed)))
 
 
 def _tail_lines(screen: str, count: int = 15) -> list[str]:
@@ -720,6 +919,36 @@ def main_repo(worktree: str) -> str | None:
     return str(found) if found is not None else None
 
 
+def _record_session_start(root: Path, role: str, name: str, spec: str | None) -> None:
+    """Timeline start event of a spawned session, under the spec register_session found for it (--spec or the branch);
+ the first session of a spec also starts the spec."""
+    data, _ = read_state(root)
+    entry = next((s for s in (data or {}).get("sessions") or [] if s.get("address") == name), {})
+    spec = entry.get("spec") or spec
+    if spec and not any(e["event"] == "spec_start" and e.get("spec") == spec for e in read_timeline_events(root)):
+        record_timeline_event(root, "spec_start", spec=spec, detail=name)
+    if role == "implementer":
+        record_timeline_event(root, "implement_start", spec=spec, detail=name)
+    elif role.startswith("reviewer") or role == "blackbox_tester":
+        record_timeline_event(root, "review_start", spec=spec, detail=name)
+
+
+def _record_session_end(root: Path, addresses: set[str], keys: tuple[str, ...]) -> None:
+    """Timeline end event (implement_end / review_end) for each state.json session whose `keys` match `addresses`."""
+    data, _ = read_state(root)
+    for sess in (data or {}).get("sessions") or []:
+        if not isinstance(sess, dict) or not any(sess.get(k) in addresses for k in keys):
+            continue
+        role = str(sess.get("role") or "")
+        if role == "implementer":
+            event = "implement_end"
+        elif role.startswith("reviewer") or role == "blackbox_tester":
+            event = "review_end"
+        else:
+            continue
+        record_timeline_event(root, event, spec=sess.get("spec"), detail=str(sess.get("address")))
+
+
 def read_state(root: Path) -> tuple[dict[str, Any] | None, str]:
     """.yunstack/state.json once validate_state passed it, or (None, why not): every reader of it here goes through
  this, so a field of the wrong type is a message, never a crash."""
@@ -933,10 +1162,17 @@ def main(argv: list[str] | None = None, runner: Runner = _default_runner) -> int
     spawn.add_argument("--on")
     spawn.add_argument("--name")
     spawn.add_argument("--spec", help="這個 session 做哪份規格（state.json 的 specs id）；不給就照工作資料夾的分支名猜")
+    spawn.add_argument("--done-marker", help=f"要求子 session 結束時單獨印在畫面最後的完成標記（預設 {DEFAULT_DONE_MARKER}）")
     spawn.add_argument("--index", type=_positive_int, default=1, help="崗位列了多個模型時用第幾個（從 1 算）")
     wait = sub.add_parser("wait_any")
     wait.add_argument("--bg", action="store_true", help="宣告這個指令已在背景執行")
     wait.add_argument("--timeout", type=int)
+    wdone = sub.add_parser("wait_done", help="等待指定子 session 印出完成標記且已結束或閒置完成（不使用 hc wait --output）")
+    wdone.add_argument("address", help="目標子 session 名稱或位址")
+    wdone.add_argument("--marker", default=DEFAULT_DONE_MARKER, help=f"完成標記文字（預設 {DEFAULT_DONE_MARKER}）")
+    wdone.add_argument("--bg", action="store_true", help="背景執行相容旗標")
+    wdone.add_argument("--timeout", type=float, default=1800.0, help="最長等待秒數（預設 1800）")
+    wdone.add_argument("--poll-interval", type=float, default=5.0, help="輪詢間隔秒數（預設 5）")
     read = sub.add_parser("read")
     read.add_argument("address")
     read.add_argument("--lines", type=int, default=200)
@@ -980,18 +1216,42 @@ def main(argv: list[str] | None = None, runner: Runner = _default_runner) -> int
             name = args.name or _terminal_name(args.role, args.task)
             steps = plan_spawn(platform, args.role, role, engine, args.task, args.worktree, args.needs, name,
                                args.on, account, runtime.get("autocompact_tokens"),
-                               runtime.get("auto_trust_worktree", True), main_repo(args.worktree))
+                               runtime.get("auto_trust_worktree", True), main_repo(args.worktree),
+                               done_marker=args.done_marker)
             captured: list[str] = []
             code = execute(steps, runner=runner, dry_run=args.dry_run, captured=captured)
             if code == 0 and platform == "herdr" and not args.dry_run:
                 hc_addr = _capture_remote_address(captured, effective_on)
                 print(register_session(root, name, args.role, args.worktree, args.spec, account,
                                        machine=effective_on, hc_address=hc_addr))
+                _record_session_start(root, args.role, name, args.spec)
             return code
         elif args.action == "wait_any":
             steps = plan_wait_any(platform, args.bg, args.timeout)
             if platform == "herdr" and not args.dry_run:
                 return wait_herdr(steps[0][1], runner=runner)
+        elif args.action == "wait_done":
+            if platform != "herdr":
+                print(f"[INFO] {platform} 平台不使用 herdr 完成標記輪詢")
+                return 0
+            arg_err = _validate_wait_done_args(args.marker, args.poll_interval, args.timeout)
+            if arg_err is not None:
+                print(f"[FAIL] {arg_err}")
+                return 1
+            if args.dry_run:
+                print(f"輪詢 hc ls --all --json 與 hc read {args.address}，直到出現完成標記「{args.marker.strip()}」且已結束／閒置完成")
+                return 0
+            code = wait_for_done(
+                args.address,
+                args.marker,
+                runner=runner,
+                root=root,
+                timeout=args.timeout,
+                poll_interval=args.poll_interval,
+            )
+            if code == 0:
+                _record_session_end(root, {args.address}, keys=("address", "hc_address"))
+            return code
         elif args.action == "read":
             target = resolve_herdr_addresses([args.address], runner=runner, root=root, dry_run=args.dry_run)[0] if platform == "herdr" else args.address
             steps = plan_read(platform, target, args.lines)
@@ -1006,6 +1266,10 @@ def main(argv: list[str] | None = None, runner: Runner = _default_runner) -> int
         elif args.action == "archive":
             target = resolve_herdr_addresses([args.address], runner=runner, root=root, dry_run=args.dry_run)[0] if platform == "herdr" else args.address
             steps = plan_archive(platform, target)
+            code = execute(steps, runner=runner, dry_run=args.dry_run)
+            if code == 0 and platform == "herdr" and not args.dry_run:
+                _record_session_end(root, {args.address, target}, keys=("address",))
+            return code
         elif args.action == "rotate":
             role, engine = _role(root, "coordinator")
             runtime = load_valid_config(project_root=root)["runtime"]

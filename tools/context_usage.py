@@ -21,6 +21,7 @@ from typing import Any, Iterable
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from tools.cost import config_dirs as cost_config_dirs, parse_baseline
 from tools.git_cmd import state_path
 from tools.lint_context import L0_FILENAMES, discover_default_files
 from tools.transcripts import (add_source_args, agy_files_from_args, files_from_args, parse_time, read_records,
@@ -107,23 +108,28 @@ def zero_open(root: Path, records: Iterable[dict[str, Any]]) -> list[str]:
     return sorted(rel for rel in candidates(root) if rel not in opened)
 
 
-def _baseline_since(root: Path) -> tuple[Any, str | None]:
+def _baseline_since(root: Path) -> tuple[Any, str | None, str | None]:
     """Read milestone.usage_baseline from .yunstack/state.json when --since is not explicitly given."""
     path = state_path(root)
     if not path.is_file():
-        return None, None
+        return None, None, None
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return None, None
+        return None, None, f"[WARN] 讀不了 {path}，無法套用時間窗，以下改掃全歷史逐字稿（請改傳 --since）"
     milestone = data.get("milestone") if isinstance(data, dict) else None
     if not isinstance(milestone, dict):
-        return None, None
+        return None, None, "[WARN] 狀態檔缺少 milestone 設定段，無法套用時間窗，以下改掃全歷史逐字稿（請改傳 --since）"
     raw = str(milestone.get("usage_baseline") or "").strip()
-    if not raw:
-        return None, None
-    parsed = parse_time(raw.split(maxsplit=1)[0])
-    return (parsed, raw) if parsed is not None else (None, None)
+    parsed = parse_baseline(raw)
+    if parsed is not None:
+        return parsed, raw, None
+    return (
+        None,
+        None,
+        f"[WARN] 狀態檔 milestone.usage_baseline 缺少有效 ISO 8601 時間戳（目前：{raw or '未設定'}），"
+        "無法套用時間窗；以下為全歷史統計，請先以 state_ctl.py baseline 更新基準或改傳 --since",
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -135,6 +141,7 @@ def main(argv: list[str] | None = None) -> int:
     add_source_args(parser)
     args = parser.parse_args(argv)
     root = Path(args.project)
+    baseline_warn: str | None = None
     if args.since:
         since = parse_time(args.since)
         since_text = args.since
@@ -142,15 +149,21 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[FAIL] --since 不是 ISO 8601 時間：{args.since}")
             return 1
     else:
-        since, since_text = _baseline_since(root)
+        since, since_text, baseline_warn = _baseline_since(root)
+    dirs, _ = cost_config_dirs(root, list(args.config_dir))
+    args.config_dir = [str(d) for d in dirs]
     unreadable: list[Path] = []
     claude_files = files_from_args(args, unreadable)
     agy_files = agy_files_from_args(args, unreadable)
     files = claude_files + agy_files
     if not files:
+        if baseline_warn:
+            print(baseline_warn)
         print("\n".join(unreadable_lines(unreadable)))
         print("[FAIL] 找不到逐字稿：沒有逐字稿時每份都會是零開啟，不產清單。檢查 --project、--also、--config-dir 與 --agy-dir")
         return 1
+    if baseline_warn:
+        print(baseline_warn)
     missing = _missing_engines(root, has_claude=bool(claude_files), has_agy=bool(agy_files))
     if missing:
         print(f"[WARN] 統計不完整（未計入引擎：{'、'.join(missing)}；讀不到逐字稿或尚未支援），不可直接作為刪除規則依據")

@@ -19,6 +19,8 @@ Usage:
  python tools/state_ctl.py ready <規格> <commit> [--project DIR] # 合併前檢查：PR、等人測、完成報告
  python tools/state_ctl.py open-pr <規格> [--project DIR] # 推分支、開 PR；git.open_as_draft 開草稿
  python tools/state_ctl.py merge <規格> <commit> [--project DIR] # ready 過了才合併；草稿先轉正式
+ python tools/state_ctl.py merge-pr <commit> --review FILE [--project DIR] # 不屬於規格的分支：審過、CI 全綠才合併
+ ready / merge / merge-pr take --user-ok: the user knows the listed code was not reviewed and still agrees.
 """
 from __future__ import annotations
 
@@ -33,12 +35,30 @@ from typing import Any
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from tools.change_scope import sensitive_paths
+from tools.change_scope import GitMissing, PlanError, changed_code_since, sensitive_paths
 from tools.check_spec import POST_MERGE_MARK, PROOF_FILE, _merged, parse_proof, proof_item, table_rows
+from tools.cost import make_baseline, parse_baseline
+from tools.review_plan import _rounds
 from tools.git_cmd import GIT_MISSING, git_missing, run_git, state_path
+from tools.transcripts import parse_time
 from tools.workflow_config import ROLE_NAMES, load_valid_config
 
 STATE_REL = Path(".yunstack") / "state.json"
+TIMELINE_REL = Path(".yunstack") / "state" / "timeline.jsonl"
+TIMELINE_EVENTS = (
+    "spec_start",
+    "implement_start",
+    "implement_end",
+    "review_start",
+    "review_end",
+    "tests_start",
+    "tests_end",
+    "user_wait_start",
+    "user_wait_end",
+    "ci_start",
+    "ci_end",
+    "spec_merged",
+)
 TOP_KEYS = ("milestone", "mode", "specs", "assumptions", "sessions", "questions", "decisions", "next_step")
 MODES = ("default", "sleep", "limit")
 SPEC_STATUSES = ("todo", "active", "shipping", "done")  # shipping: implement done, in review / waiting to merge
@@ -236,7 +256,7 @@ def _question_lines(questions: list[dict[str, Any]]) -> list[str]:
     return lines or ["無"]
 
 
-def render_handoff(data: dict[str, Any]) -> str:
+def render_handoff(data: dict[str, Any], ci: list[str] | None = None) -> str:
     """Markdown handoff, next step first. Decisions marked temporary are left out."""
     ready, reasons = dispatchable(data)
     milestone, mode = data["milestone"], data["mode"]
@@ -281,6 +301,8 @@ def render_handoff(data: dict[str, Any]) -> str:
         else:
             verdict = reasons.get(sid, "—")
         lines.append(f"| {sid} | {spec['status']} | {'、'.join(spec['depends_on']) or '—'} | {verdict} |")
+    if ci is not None:
+        lines += ["", "## PR 與 CI", "", *ci]
     lines += ["", "## 推定", ""]
     if data["assumptions"]:
         lines += ["| 編號 | 內容 | 出自 | 已確認 |", "|---|---|---|---|"]
@@ -370,8 +392,112 @@ def consecutive_handoff_warnings(data: dict[str, Any]) -> list[str]:
     ]
 
 
+def normalize_usage_baseline(raw: str | None = None, now: dt.datetime | None = None) -> str:
+    """Ensure milestone.usage_baseline starts with an ISO 8601 timestamp while keeping any optional note."""
+    text = (raw or "").strip()
+    if text and parse_baseline(text) is not None:
+        return text
+    return make_baseline(now=now, note=text)
+
+
+def usage_baseline_warnings(data: dict[str, Any]) -> list[str]:
+    """Warn when milestone.usage_baseline lacks a valid ISO 8601 timestamp."""
+    milestone = data.get("milestone") if isinstance(data.get("milestone"), dict) else {}
+    raw = str(milestone.get("usage_baseline") or "").strip()
+    if parse_baseline(raw) is not None:
+        return []
+    return [
+        f"[WARN] milestone.usage_baseline 缺少有效 ISO 8601 時間戳（目前：{raw or '未設定'}）："
+        "cost.py 與 retro_filter.py --pack 無法套用時間窗；請執行 python tools/state_ctl.py baseline 更新基準。"
+    ]
+
+
+def timeline_path(root: Path) -> Path:
+    """Path to the project's timeline.jsonl beside state.json."""
+    return state_path(root).parent / "state" / "timeline.jsonl"
+
+
+def record_timeline_event(
+    root: Path,
+    event: str,
+    *,
+    spec: str | None = None,
+    detail: str = "",
+    at: dt.datetime | None = None,
+    strict: bool = False,
+) -> dict[str, Any] | None:
+    """Append one phase timestamp event to `.yunstack/state/timeline.jsonl`."""
+    if event not in TIMELINE_EVENTS:
+        if strict:
+            raise ValueError(f"不認識的時間點事件：{event}（允許：{', '.join(TIMELINE_EVENTS)}）")
+        return None
+    if not root.is_dir():
+        if strict:
+            raise FileNotFoundError(f"找不到專案資料夾：{root}")
+        return None
+    path = timeline_path(root)
+    if not strict and not path.parent.parent.is_dir():
+        return None
+    stamp = (at or dt.datetime.now().astimezone()).isoformat(timespec="seconds")
+    record: dict[str, Any] = {"ts": stamp, "event": event}
+    if spec:
+        record["spec"] = spec
+    if detail:
+        record["detail"] = detail
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except OSError:
+        if strict:
+            raise
+        return None
+    return record
+
+
+def read_timeline_events(
+    root: Path,
+    *,
+    spec: str | None = None,
+    since: dt.datetime | None = None,
+) -> list[dict[str, Any]]:
+    """Read timeline events from `.yunstack/state/timeline.jsonl`, skipping malformed lines."""
+    if not root.is_dir():
+        return []
+    path = timeline_path(root)
+    if not path.is_file():
+        return []
+    events: list[dict[str, Any]] = []
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            item = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(item, dict) or item.get("event") not in TIMELINE_EVENTS:
+            continue
+        when = parse_time(item.get("ts"))
+        if when is None:
+            continue
+        if since is not None and when < since:
+            continue
+        item_spec = item.get("spec")
+        if spec and item_spec and item_spec != spec:
+            continue
+        events.append({**item, "_dt": when})
+    events.sort(key=lambda e: e["_dt"])
+    return events
+
+
 def _print_assumption_warnings(data: dict[str, Any], *, include_handoff: bool = True) -> None:
     for msg in default_mode_assumption_warnings(data):
+        print(msg)
+    for msg in usage_baseline_warnings(data):
         print(msg)
     if include_handoff:
         for msg in consecutive_handoff_warnings(data):
@@ -452,6 +578,7 @@ def _approval(root: Path, data: dict[str, Any], args: argparse.Namespace) -> int
     if args.action == "approve":
         spec["approved_commit"] = commit
         state_path(root).write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        record_timeline_event(root, "user_wait_end", spec=args.spec, detail=f"approve {commit[:12]}")
         print(f"[OK] {args.spec} 核准於 {commit[:12]}")
         return 0
     approved = spec.get("approved_commit")
@@ -465,10 +592,13 @@ def _approval(root: Path, data: dict[str, Any], args: argparse.Namespace) -> int
     return 0
 
 
-def _gh(root: Path, *args: str) -> subprocess.CompletedProcess:
+def _gh(root: Path, *args: str, timeout: float | None = None) -> subprocess.CompletedProcess:
     """One gh command in the project; without gh it fails like a command not found (code 127)."""
     try:
-        return subprocess.run(["gh", *args], cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        return subprocess.run(["gh", *args], cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                              timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(["gh", *args], 124, "", f"gh {timeout} 秒沒回應")
     except OSError as exc:
         return subprocess.CompletedProcess(["gh", *args], 127, "", f"找不到 gh（GitHub CLI）：{exc}")
 
@@ -573,6 +703,78 @@ def pr_problems(root: Path, commit: str, config: dict[str, Any]) -> list[str]:
     return problems
 
 
+def ci_lines(root: Path) -> list[str]:
+    """One handoff line per open PR with its CI result; never raises, so no network never blocks a handoff."""
+    try:
+        remote_mode = load_valid_config(project_root=root)["git"]["remote_mode"]
+    except (OSError, ValueError) as exc:
+        return [f"- 查不到：{exc}"]
+    if remote_mode != "pr-workflow":
+        return [f"- 沒查：git.remote_mode 是 {remote_mode}"]
+    result = _gh(root, "pr", "list", "--state", "open", "--limit", "20",
+                 "--json", "number,title,headRefOid,statusCheckRollup", timeout=30)
+    try:
+        prs = json.loads(result.stdout) if result.returncode == 0 else None
+    except ValueError:
+        prs = None
+    if not isinstance(prs, list) or not all(isinstance(pr, dict) for pr in prs):
+        reason = (result.stderr or result.stdout).strip().split("\n", 1)[0][:200]
+        return [f"- 查不到，接手後先跑 `gh pr checks`（gh 結束碼 {result.returncode}：{reason}）"]
+    lines = []
+    for pr in prs:
+        rollup = pr.get("statusCheckRollup")
+        checks = [c for c in rollup if isinstance(c, dict)] if isinstance(rollup, list) else []
+        running, failed = [], []
+        for check in checks:
+            name, passed = _check_ok(check)
+            if check.get("state") in ("PENDING", "EXPECTED") if "state" in check else check.get("status") != "COMPLETED":
+                running.append(name)
+            elif not passed:
+                failed.append(name)
+        if failed:
+            verdict = "[FAIL] 沒過：" + "、".join(failed)
+        elif running:
+            verdict = "還在跑：" + "、".join(running)
+        else:
+            verdict = "全過" if checks else "還沒有 CI 檢查結果"
+        lines.append(f"- PR #{pr.get('number')} {pr.get('title') or ''}（{str(pr.get('headRefOid'))[:7]}）：{verdict}")
+    return lines or ["- 沒有開啟中的 PR"]
+
+
+def unreviewed_code(root: Path, record: Path, skip_folder: str, commit: str, config: dict[str, Any]) -> list[str]:
+    """Why the branch's code is not all reviewed: no round in `record` (a review.md), or code changed after its last
+ round. Documents, the spec's own folder and code that came in from the main branch do not count."""
+    main_branch = config["git"]["main_branch"]
+
+    def code_between(span: str) -> set[str]:
+        result = run_git(root, "diff", "--no-renames", "--name-only", "--relative", span)
+        if result.returncode != 0:
+            raise PlanError(f"git diff {span} 失敗：{result.stderr.strip() or GIT_MISSING}")
+        return set(changed_code_since(root, "", skip_folder, set(result.stdout.splitlines())))
+
+    try:
+        branch = code_between(f"{main_branch}...{commit}")
+        if not branch:
+            return []
+        rounds = _rounds(record.read_text(encoding="utf-8")) if record.is_file() else []
+        if not rounds:
+            return [f"沒有審查紀錄（{record.as_posix()} 沒有「## 第 N 輪（<commit>）」），但改了程式：" + "、".join(sorted(branch))]
+        last = rounds[-1][1]
+        left = sorted(branch & code_between(f"{last}..{commit}"))
+    except (OSError, ValueError, GitMissing, PlanError) as exc:
+        return [f"查不了有沒有審過：{exc}"]
+    return [f"最後一輪審查（{last}）之後又改了程式，還沒審：" + "、".join(left)] if left else []
+
+
+def _review_gate(problems: list[str], user_ok: bool) -> list[str]:
+    """The problems that still block; with the user's OK they are only printed."""
+    if user_ok and problems:
+        print("[WARN] 使用者知道下列問題仍同意合併（--user-ok）：")
+        print("\n".join(f"  - {item}" for item in problems))
+        return []
+    return problems
+
+
 def _push(root: Path) -> subprocess.CompletedProcess:
     return run_git(root, "push", "-u", "origin", "HEAD")
 
@@ -610,6 +812,7 @@ def _open_pr(root: Path, args: argparse.Namespace) -> int:
         except (ValueError, KeyError, TypeError):
             number = "?"
         print(f"[OK] 這個分支已有 PR #{number}，已推上最新 commit，不再開")
+        record_timeline_event(root, "ci_start", spec=args.spec, detail=f"PR #{number}")
         return 0
     command = ["pr", "create", "--base", config["git"]["main_branch"], "--title", _spec_title(folder),
                "--body", f"規格：specs/{args.spec}/spec.md"]
@@ -621,6 +824,7 @@ def _open_pr(root: Path, args: argparse.Namespace) -> int:
         return 1
     kind = "草稿 PR（git.open_as_draft: true，合併前由 merge 轉正式）" if config["git"]["open_as_draft"] else "PR"
     print(f"[OK] 已開{kind}：{created.stdout.strip()}")
+    record_timeline_event(root, "ci_start", spec=args.spec, detail=created.stdout.strip())
     return 0
 
 
@@ -637,24 +841,61 @@ def _merge(root: Path, args: argparse.Namespace) -> int:
     if config["git"]["remote_mode"] != "pr-workflow":
         print(f"[OK] git.remote_mode 是 {config['git']['remote_mode']}：沒有 PR，照 ship 在本機用 git merge --no-ff 合併")
         return 0
+    number = _merge_open_pr(root, commit)
+    if number is None:
+        return 1
+    record_timeline_event(root, "ci_end", spec=args.spec, detail=f"PR #{number}")
+    record_timeline_event(root, "spec_merged", spec=args.spec, detail=f"PR #{number}")
+    _record_spec_delivery(root)
+    return 0
+
+
+def _merge_pr(root: Path, args: argparse.Namespace) -> int:
+    """merge for a branch that belongs to no spec: reviewed, CI green, and the user's OK when a sensitive file changed."""
+    try:
+        config = load_valid_config(project_root=root)
+        commit = _resolve_commit(root, args.commit)
+    except (OSError, ValueError) as exc:
+        print(f"[FAIL] {exc}")
+        return 1
+    if config["git"]["remote_mode"] != "pr-workflow":
+        print(f"[FAIL] git.remote_mode 是 {config['git']['remote_mode']}：merge-pr 只合併本專案的 PR（pr-workflow）")
+        return 1
+    if commit is None:
+        print(f"[FAIL] {args.commit} 不是這個 repo 的 commit")
+        return 1
+    record = Path(args.review)
+    if not record.is_absolute():
+        record = root / record
+    missing = _review_gate(unreviewed_code(root, record, ".yunstack", commit, config)
+                           + human_test_reasons(root, record.parent, config, commit), args.user_ok)
+    missing += pr_problems(root, commit, config)
+    if missing:
+        print(f"[FAIL] 缺 {len(missing)} 樣，不准合併：")
+        print("\n".join(f"- {item}" for item in missing))
+        return 1
+    return 0 if _merge_open_pr(root, commit) is not None else 1
+
+
+def _merge_open_pr(root: Path, commit: str) -> str | None:
+    """Merge the open PR whose head is the checked commit, a draft marked ready first; its number, or None when it failed."""
     pr, why = find_pr(root, commit)
     if pr is None:
         print(f"[FAIL] {why}")
-        return 1
+        return None
     number = str(pr.get("number"))
     if pr.get("isDraft"):
         marked = _gh(root, "pr", "ready", number)
         if marked.returncode != 0:
             print(f"[FAIL] 草稿 PR #{number} 轉正式失敗（gh pr ready）：{marked.stderr.strip()}")
-            return 1
+            return None
         print(f"[OK] 草稿 PR #{number} 已轉正式")
     merged = _gh(root, "pr", "merge", number, "--merge", "--match-head-commit", commit)
     if merged.returncode != 0:
         print(f"[FAIL] 合併 PR #{number} 失敗（gh pr merge）：{merged.stderr.strip()}")
-        return 1
+        return None
     print(f"[OK] 已合併 PR #{number}（merge commit）")
-    _record_spec_delivery(root)
-    return 0
+    return number
 
 
 def _ready(root: Path, args: argparse.Namespace) -> int:
@@ -665,6 +906,7 @@ def _ready(root: Path, args: argparse.Namespace) -> int:
  runtime.auto_handoff is on; neither blocks.
  - review.human_merge_gate says whether the user tests first; then the commit recorded at the
  user's OK (state_ctl approve) must be the commit being merged. Otherwise no OK is asked for.
+ - every code change was in a review round (unreviewed_code), unless the user agreed anyway (--user-ok).
  - to with review.completion_report on, the plain overview and report.html are there.
  A commit already on the main branch has nothing to merge and is not backfilled (predates these);
  spec.md on the main branch alone is not that (fix3)."""
@@ -725,6 +967,7 @@ def _ready(root: Path, args: argparse.Namespace) -> int:
             missing.append(f"{why}，還沒記下使用者 OK 的 commit（state_ctl.py approve）")
         elif approved != commit:
             missing.append(f"{why}；OK 時記下的是 {approved[:12]}，要合併的是 {commit[:12]}：核准後又有改動，重新列進「等你測」")
+    missing += _review_gate(unreviewed_code(root, folder / "review.md", f"specs/{args.spec}", commit, config), args.user_ok)
     if config["review"]["completion_report"]:
         overview = folder / "overview.md"
         if not overview.is_file() or not overview.read_text(encoding="utf-8", errors="replace").strip():
@@ -750,14 +993,18 @@ def main(argv: list[str] | None = None) -> int:
         pass
     parser = argparse.ArgumentParser(description="狀態檔與交接檔")
     sub = parser.add_subparsers(dest="action", required=True)
-    for name in ("init", "validate", "dispatchable", "handoff", "mode", "approve", "approval", "ready", "open-pr",
-                 "merge"):
+    for name in ("init", "baseline", "mark", "validate", "dispatchable", "handoff", "mode", "approve", "approval",
+                 "ready", "open-pr", "merge", "merge-pr"):
         cmd = sub.add_parser(name)
         cmd.add_argument("--project", default=".")
         if name in ("approve", "approval", "ready", "open-pr", "merge"):
             cmd.add_argument("spec", help="規格編號，例 001-due-dates")
-        if name in ("approve", "approval", "ready", "merge"):
+        if name in ("approve", "approval", "ready", "merge", "merge-pr"):
             cmd.add_argument("commit")
+        if name in ("ready", "merge", "merge-pr"):
+            cmd.add_argument("--user-ok", action="store_true", help="使用者看過列出的未審程式，仍同意合併")
+        if name == "merge-pr":
+            cmd.add_argument("--review", required=True, help="審查紀錄檔，標題格式同 review.md：## 第 N 輪（<commit>）")
         if name == "mode":
             cmd.add_argument("name", choices=MODES)
             cmd.add_argument("--done-when", help="sleep 合約：要做完什麼")
@@ -765,8 +1012,17 @@ def main(argv: list[str] | None = None) -> int:
             cmd.add_argument("--stuck-minutes", type=int, help="sleep 合約：卡住幾分鐘就停")
         if name == "init":
             cmd.add_argument("--milestone", required=True)
-            cmd.add_argument("--usage", required=True, help="當下用量讀數，用 cost.py baseline 取得")
+            cmd.add_argument("--usage", default="", help="選填用量備註或 ISO 8601 基準（未含時間時自動補上目前 ISO 時間戳）")
             cmd.add_argument("--next", default="跑 dispatch：讀狀態檔、巡檢子 session、派可派規格")
+        if name == "baseline":
+            cmd.add_argument("--note", default="", help="選填備註（例：5 小時 20%%、每週 13%%）")
+            cmd.add_argument("--at", help="指定 ISO 8601 時間戳（預設目前本機時間）")
+            cmd.add_argument("--update-commit", action="store_true", help="同時將 milestone.base_commit 更新為目前 HEAD")
+        if name == "mark":
+            cmd.add_argument("event", choices=TIMELINE_EVENTS, help="關鍵步驟時間點事件")
+            cmd.add_argument("--spec", help="規格編號（例 001-demo）")
+            cmd.add_argument("--note", default="", help="選填補充說明")
+            cmd.add_argument("--at", help="指定 ISO 8601 時間戳（預設目前本機時間）")
         if name == "handoff":
             cmd.add_argument("--out")
     args = parser.parse_args(argv)
@@ -781,7 +1037,11 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[FAIL] {path} 已存在，不覆蓋")
             return 1
         data = {
-            "milestone": {"name": args.milestone, "base_commit": _head_commit(root), "usage_baseline": args.usage},
+            "milestone": {
+                "name": args.milestone,
+                "base_commit": _head_commit(root),
+                "usage_baseline": normalize_usage_baseline(args.usage),
+            },
             "mode": {"name": "default", "wake_at": None},
             "specs": [], "assumptions": [], "sessions": [], "questions": [], "decisions": [],
             "next_step": args.next,
@@ -796,15 +1056,56 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[OK] 已建立 {path}")
         return 0
 
+    if args.action == "mark":
+        if not root.is_dir():
+            print(f"[FAIL] 找不到專案資料夾：{root}")
+            return 1
+        at_dt: dt.datetime | None = None
+        if args.at:
+            at_dt = parse_time(args.at)
+            if at_dt is None:
+                print(f"[FAIL] --at 不是有效 ISO 8601 時間：{args.at}")
+                return 1
+        try:
+            rec = record_timeline_event(root, args.event, spec=args.spec, detail=args.note, at=at_dt, strict=True)
+        except (OSError, ValueError) as exc:
+            print(f"[FAIL] 寫入時間點失敗：{exc}")
+            return 1
+        print(f"[OK] 已記錄時間點：{rec['event']} @ {rec['ts']}")
+        return 0
     if args.action == "ready":
         return _ready(root, args)  # the switch comes first: off needs no state.json
     if args.action == "open-pr":
         return _open_pr(root, args)
     if args.action == "merge":
         return _merge(root, args)
+    if args.action == "merge-pr":
+        return _merge_pr(root, args)
     data, errors = _load(root)
     if args.action == "mode" and isinstance(data, dict):
         return _switch_mode(root, data, args)  # rewrites the mode section, so a broken one can be fixed here
+    if args.action == "baseline" and isinstance(data, dict) and isinstance(data.get("milestone"), dict):
+        now_dt: dt.datetime | None = None
+        if args.at:
+            # Keep the offset the user gave; parse_time would shift it to this machine's zone.
+            try:
+                now_dt = dt.datetime.fromisoformat(args.at)
+            except ValueError:
+                print(f"[FAIL] --at 不是有效 ISO 8601 時間：{args.at}")
+                return 1
+            if now_dt.tzinfo is None:
+                now_dt = now_dt.astimezone()
+        data["milestone"]["usage_baseline"] = make_baseline(now=now_dt, note=args.note)
+        if args.update_commit:
+            data["milestone"]["base_commit"] = _head_commit(root)
+        err_after = validate_state(data)
+        if err_after:
+            for err in err_after:
+                print(f"[FAIL] {err}")
+            return 1
+        state_path(root).write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        print(f"[OK] 已更新用量基準：{data['milestone']['usage_baseline']}")
+        return 0
     if errors:
         for err in errors:
             print(f"[FAIL] {err}")
@@ -823,7 +1124,7 @@ def main(argv: list[str] | None = None) -> int:
         _print_assumption_warnings(data)
     else:
         out = Path(args.out) if args.out else root / "HANDOFF.md"
-        out.write_text(render_handoff(data), encoding="utf-8")
+        out.write_text(render_handoff(data, ci_lines(root)), encoding="utf-8")
         _reset_handoff_counter(root, data)
         print(f"[OK] 已寫入 {out}")
         _print_assumption_warnings(data, include_handoff=False)

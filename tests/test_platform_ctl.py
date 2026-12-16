@@ -359,6 +359,14 @@ class TestSpawnRegisters(unittest.TestCase):
         from tools.state_ctl import validate_state
         self.assertEqual(validate_state(json.loads(self.state.read_text(encoding="utf-8"))), [])
 
+    def test_timeline_events_name_the_branchs_spec_and_the_first_spawn_starts_it(self):
+        from tools.state_ctl import read_timeline_events
+        self.spawn("--name", "impl-002")  # no --spec: the branch feat/002-export names it
+        self.spawn("--name", "impl-002b")
+        events = [(e["event"], e.get("spec"), e.get("detail")) for e in read_timeline_events(self.root)]
+        self.assertEqual(events, [("spec_start", "002-export", "impl-002"), ("implement_start", "002-export", "impl-002"),
+                                  ("implement_start", "002-export", "impl-002b")])
+
     def test_failed_spawn_and_dry_run_register_nothing(self):
         self.spawn("--name", "impl-002", code=1)
         self.assertEqual(len(self.sessions()), 1)
@@ -1006,6 +1014,39 @@ class TestRemoteSessionResolution(unittest.TestCase):
         self.assertIn(["hc", "kill", "gem2/t5"], calls)
         self.assertFalse(any("rm" in c for c in calls))
 
+    def test_archive_and_wait_done_record_session_end_on_timeline(self):
+        from tools.state_ctl import read_timeline_events
+
+        def session(role, address):
+            return {"spec": "011-demo", "role": role, "address": address, "branch": "feat/x",
+                    "account": "default", "started_at": "2026-12-14T10:00:00+08:00"}
+
+        state = {"milestone": {"name": "m", "base_commit": "abc", "usage_baseline": "2026-12-14T09:00:00+08:00"},
+                 "mode": {"name": "default", "wake_at": None}, "assumptions": [],
+                 "specs": [{"id": "011-demo", "status": "active", "depends_on": []}],
+                 "sessions": [session("implementer", "impl-1"), session("reviewer_bugs", "rev-1"), session("coordinator", "co-1")],
+                 "questions": [], "decisions": [], "next_step": "x"}
+        ls_payload = json.dumps([{"id": "t1", "name": "impl-1", "state": "live"},
+                                 {"id": "t2", "name": "rev-1", "state": "exited", "exit_code": 0}])
+
+        def runner(argv, env):
+            if argv[:2] == ["hc", "ls"]:
+                return (0, ls_payload, "")
+            if argv[:2] == ["hc", "read"]:
+                return (0, "OK\n== DONE ==\n", "")
+            return (0, "", "")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._project(tmp, state)
+            code, out = self._run(root, ["archive", "impl-1"], runner)
+            self.assertEqual(code, 0, out)
+            code, out = self._run(root, ["wait_done", "rev-1", "--marker", "== DONE =="], runner)
+            self.assertEqual(code, 0, out)
+            code, out = self._run(root, ["archive", "co-1"], runner)
+            self.assertEqual(code, 0, out)
+            events = [(e.get("event"), e.get("detail")) for e in read_timeline_events(root)]
+        self.assertEqual(events, [("implement_end", "impl-1"), ("review_end", "rev-1")])
+
     def test_send_broadcast_and_takeover_resolve_remote_session_names(self):
         from tests.test_state_ctl import VALID
 
@@ -1481,6 +1522,314 @@ class TestBlockedAuthTriageAndMachines(unittest.TestCase):
         self.assertIn("runas", herdr_doc)
         self.assertIn("已註冊機器", herdr_doc)
         self.assertIn("triage_auth", dispatch_doc)
+
+
+class TestDoneMarkerWaitAndCloneWorkspaceMode(unittest.TestCase):
+    """Done-marker based waiting (never hc wait --output), prompt echo immunity, fail-loud errors, and clone workspace docs."""
+
+    def test_spawn_prompt_includes_done_marker_and_workspace_mode_maps_engines(self):
+        from tools.platform_ctl import DEFAULT_DONE_MARKER, workspace_mode_for_engine
+
+        self.assertEqual(workspace_mode_for_engine("antigravity"), "clone")
+        self.assertEqual(workspace_mode_for_engine("claude"), "worktree")
+
+        prompt_default = runs(spawn())[0][-1]
+        self.assertIn(DEFAULT_DONE_MARKER, prompt_default)
+
+        prompt_custom = runs(spawn(done_marker="== 修正完成 =="))[0][-1]
+        self.assertIn("== 修正完成 ==", prompt_custom)
+        self.assertIn("單獨印一行", prompt_custom)
+
+    def test_has_real_done_marker_ignores_task_echo_and_active_work_but_accepts_final_marker(self):
+        from tools.platform_ctl import has_real_done_marker
+
+        marker = "== 修正完成 =="
+        # Task prompt echo inline / numbered file read / followed by active work -> False
+        echo_inline = f"> 請讀 task.md，做完最後單獨印一行：{marker}\nReading files...\n"
+        self.assertFalse(has_real_done_marker(echo_inline, marker))
+
+        echo_numbered = f"16: - 全部做完後最後單獨印一行：`{marker}`\nRunning tests...\n"
+        self.assertFalse(has_real_done_marker(echo_numbered, marker))
+
+        echo_mid_screen = f"{marker}\nRead(tools/platform_ctl.py)\nEditing file...\n⠋ Working\n"
+        self.assertFalse(has_real_done_marker(echo_mid_screen, marker))
+
+        # True standalone marker at end of screen (with or without reply bullet / trailing prompt chrome) -> True
+        real_done = f"Ran 10 tests in 0.1s\nOK\n● {marker}\n❯ \n"
+        self.assertTrue(has_real_done_marker(real_done, marker))
+
+    def test_wait_done_waits_past_other_sessions_idle_and_echo_until_target_finishes_with_marker(self):
+        from tools.platform_ctl import wait_for_done
+
+        marker = "== 實作完成 =="
+        polls = iter([
+            # Poll 1: unrelated session t99 finished, target t10 is live+idle with ONLY task echo -> must NOT trigger
+            (
+                [{"id": "t99", "state": "exited"}, {"id": "t10", "name": "impl-011", "state": "live", "agent_state": "idle"}],
+                f"請讀 task.md，最後單獨印一行：{marker}\n",
+            ),
+            # Poll 2: target is live + working -> must NOT trigger
+            (
+                [{"id": "t10", "name": "impl-011", "state": "live", "agent_state": "working"}],
+                f"請讀 task.md，最後單獨印一行：{marker}\n⠋ Running tests...\n",
+            ),
+            # Poll 3: target printed real marker at end and is idle -> DONE (exit 0)
+            (
+                [{"id": "t10", "name": "impl-011", "state": "live", "agent_state": "idle"}],
+                f"請讀 task.md，最後單獨印一行：{marker}\nRan 5 tests in 0.1s\nOK\n{marker}\n",
+            ),
+        ])
+        current = {"ls": [], "screen": ""}
+        seen_cmds: list[list[str]] = []
+
+        def fake_runner(argv, env):
+            seen_cmds.append(argv)
+            if argv[:2] == ["hc", "ls"]:
+                ls_data, screen = next(polls)
+                current["ls"], current["screen"] = ls_data, screen
+                return (0, json.dumps(ls_data), "")
+            if argv[:2] == ["hc", "read"]:
+                return (0, current["screen"], "")
+            raise AssertionError(f"unexpected command (must never call hc wait --output): {argv}")
+
+        t = [0.0]
+        def fake_sleep(sec):
+            t[0] += sec
+
+        out = io.StringIO()
+        code = wait_for_done(
+            "impl-011", marker, runner=fake_runner, timeout=60, poll_interval=2.0,
+            out=out, clock=lambda: t[0], sleep_fn=fake_sleep,
+        )
+        self.assertEqual(code, 0, out.getvalue())
+        self.assertIn("[OK]", out.getvalue())
+        self.assertFalse(any("--output" in cmd for cmd in seen_cmds))
+
+    def test_wait_done_fails_loudly_on_auth_block_abnormal_exit_read_failure_and_timeout(self):
+        from tools.platform_ctl import wait_for_done
+
+        marker = "== 實作完成 =="
+        # 1. Real auth block -> non-zero immediately
+        def auth_runner(argv, env):
+            if argv[:2] == ["hc", "ls"]:
+                return (0, json.dumps([{"id": "t10", "state": "live"}]), "")
+            return (0, "Error: Authentication required. Please run `claude login`.\n", "")
+
+        out = io.StringIO()
+        self.assertNotEqual(wait_for_done("t10", marker, runner=auth_runner, timeout=30, out=out, clock=lambda: 0.0, sleep_fn=lambda _: None), 0)
+        self.assertIn("[FAIL]", out.getvalue())
+
+        # 2. Abnormal exit without done marker -> non-zero immediately
+        def crash_runner(argv, env):
+            if argv[:2] == ["hc", "ls"]:
+                return (0, json.dumps([{"id": "t10", "state": "exited", "exit_code": 1}]), "")
+            return (0, "Traceback: something broke\n", "")
+
+        out2 = io.StringIO()
+        self.assertNotEqual(wait_for_done("t10", marker, runner=crash_runner, timeout=30, out=out2, clock=lambda: 0.0, sleep_fn=lambda _: None), 0)
+        self.assertIn("[FAIL]", out2.getvalue())
+
+        # 3. Screen read failure -> non-zero immediately
+        def read_fail_runner(argv, env):
+            if argv[:2] == ["hc", "ls"]:
+                return (0, json.dumps([{"id": "t10", "state": "live"}]), "")
+            return (1, "", "read error")
+
+        out3 = io.StringIO()
+        self.assertNotEqual(wait_for_done("t10", marker, runner=read_fail_runner, timeout=30, out=out3, clock=lambda: 0.0, sleep_fn=lambda _: None), 0)
+        self.assertIn("[FAIL]", out3.getvalue())
+
+        # 4. Timeout when idle without marker -> non-zero
+        t = [0.0]
+        def idle_forever_runner(argv, env):
+            if argv[:2] == ["hc", "ls"]:
+                return (0, json.dumps([{"id": "t10", "state": "live", "agent_state": "idle"}]), "")
+            return (0, "Still waiting with no marker\n", "")
+
+        out4 = io.StringIO()
+        self.assertNotEqual(
+            wait_for_done("t10", marker, runner=idle_forever_runner, timeout=10, poll_interval=5.0,
+                          out=out4, clock=lambda: t[0], sleep_fn=lambda s: t.__setitem__(0, t[0] + s)),
+            0,
+        )
+        self.assertIn("逾時", out4.getvalue())
+
+    def test_docs_cover_clone_workspace_and_done_marker_wait(self):
+        herdr_doc = (REPO / "platforms" / "herdr.md").read_text(encoding="utf-8")
+        dispatch_doc = (REPO / "skills" / "dispatch" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("完整複本", herdr_doc)
+        self.assertIn("wait_done", herdr_doc)
+        self.assertIn("index.lock", herdr_doc)
+        self.assertIn("完成標記", dispatch_doc)
+        self.assertIn("完整複本", dispatch_doc)
+
+    def test_wait_done_rejects_invalid_poll_interval_and_blank_marker_immediately(self):
+        from contextlib import redirect_stdout
+        from tools.platform_ctl import wait_for_done
+
+        def forbidden_runner(argv, env):
+            raise AssertionError(f"must validate arguments before calling hc: {argv}")
+
+        for bad_marker in ("", "   "):
+            out = io.StringIO()
+            code = wait_for_done("t10", bad_marker, runner=forbidden_runner, out=out)
+            self.assertNotEqual(code, 0, f"marker={bad_marker!r}")
+            self.assertIn("[FAIL]", out.getvalue())
+
+        for bad_interval in (0, -1.0, float("nan")):
+            out = io.StringIO()
+            code = wait_for_done("t10", "== OK ==", poll_interval=bad_interval, runner=forbidden_runner, out=out)
+            self.assertNotEqual(code, 0, f"poll_interval={bad_interval!r}")
+            self.assertIn("[FAIL]", out.getvalue())
+
+        # CLI wait_done also rejects invalid marker / poll-interval even under --dry-run
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / ".yunstack").mkdir()
+            (Path(tmp) / ".yunstack" / "workflow.yaml").write_text("preset: personal-app\n", encoding="utf-8")
+            for extra in (["--marker", "   "], ["--poll-interval", "-2"]):
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    rc = main(["--project", tmp, "--platform", "herdr", "--dry-run", "wait_done", "t10", *extra],
+                              runner=forbidden_runner)
+                self.assertNotEqual(rc, 0, f"{extra}: {out.getvalue()}")
+                self.assertIn("[FAIL]", out.getvalue())
+
+    def test_wait_done_completes_when_marker_already_printed_without_idle_field_and_still_guards_working_echo(self):
+        from tools.platform_ctl import wait_for_done
+
+        marker = "== 修正完成 =="
+        # 1. Target already finished & printed marker BEFORE wait_for_done started, and `hc ls` has NO idle field
+        already_done_screen = f"Ran 12 tests in 0.4s\nOK\n{marker}\n"
+
+        def already_done_runner(argv, env):
+            if argv[:2] == ["hc", "ls"]:
+                return (0, json.dumps([{"id": "t10", "name": "impl-011", "state": "live"}]), "")
+            if argv[:2] == ["hc", "read"]:
+                return (0, already_done_screen, "")
+            raise AssertionError(argv)
+
+        t1 = [0.0]
+        out1 = io.StringIO()
+        code1 = wait_for_done(
+            "impl-011", marker, runner=already_done_runner, timeout=30.0, poll_interval=2.0,
+            out=out1, clock=lambda: t1[0], sleep_fn=lambda s: t1.__setitem__(0, t1[0] + s),
+        )
+        self.assertEqual(code1, 0, out1.getvalue())
+        self.assertIn("[OK]", out1.getvalue())
+
+        # 2. Target is actively working with standalone echoed marker on poll 1 -> must lock echo baseline and wait
+        echo_screen = f"Task instructions:\n{marker}\n"
+        final_screen = f"Task instructions:\n{marker}\nRan 12 tests in 0.4s\nOK\n{marker}\n"
+        polls = iter([
+            ([{"id": "t10", "name": "impl-011", "state": "live", "agent_state": "working"}], echo_screen),
+            # Poll 2: still same echoed screen (even without agent_state) -> must NOT complete on echo baseline
+            ([{"id": "t10", "name": "impl-011", "state": "live"}], echo_screen),
+            ([{"id": "t10", "name": "impl-011", "state": "live"}], echo_screen),
+            # Poll 4 & 5: agent finishes with new output + real final marker (static across 2 polls) -> DONE
+            ([{"id": "t10", "name": "impl-011", "state": "live"}], final_screen),
+            ([{"id": "t10", "name": "impl-011", "state": "live"}], final_screen),
+        ])
+        cur = {"screen": ""}
+        ls_count = [0]
+
+        def working_echo_runner(argv, env):
+            if argv[:2] == ["hc", "ls"]:
+                ls_count[0] += 1
+                ls_data, screen = next(polls)
+                cur["screen"] = screen
+                return (0, json.dumps(ls_data), "")
+            if argv[:2] == ["hc", "read"]:
+                return (0, cur["screen"], "")
+            raise AssertionError(argv)
+
+        t2 = [0.0]
+        out2 = io.StringIO()
+        code2 = wait_for_done(
+            "impl-011", marker, runner=working_echo_runner, timeout=30.0, poll_interval=2.0,
+            out=out2, clock=lambda: t2[0], sleep_fn=lambda s: t2.__setitem__(0, t2[0] + s),
+        )
+        self.assertEqual(code2, 0, out2.getvalue())
+        self.assertEqual(ls_count[0], 5, "must wait past working echo baseline until new final marker stabilizes")
+
+
+class TestDoneMarkerAboveTuiFooter(unittest.TestCase):
+    """Real agent TUIs keep a footer (status line, input box, mode hint) below the reply; the marker sits above it."""
+
+    CLAUDE_SCREEN = (Path(__file__).parent / "fixtures" / "claude_code_done_screen.txt").read_text(encoding="utf-8")
+    AGY_SCREEN = (
+        "> 請讀 task.md 這份任務單並照做。\n"
+        "  修改檔案清單\n  • tools/a.py\n\n  == 修正完成 ==\n\n"
+        + "─" * 80 + "\n> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n" + "─" * 80
+        + "\n? for shortcuts                                    auto · Gemini 4 Neon · high\n"
+    )
+
+    def test_marker_above_footer_counts(self):
+        from tools.platform_ctl import has_real_done_marker
+
+        self.assertTrue(has_real_done_marker(self.CLAUDE_SCREEN, "== FR9 DONE =="))
+        self.assertTrue(has_real_done_marker(self.AGY_SCREEN, "== 修正完成 =="))
+
+    def test_marker_only_inside_prompt_echo_does_not_count(self):
+        from tools.platform_ctl import has_real_done_marker
+
+        echo_only = "❯ 做完最後單獨一行只印：== FR9 DONE ==\n" + "─" * 80 + "\n❯\n"
+        self.assertFalse(has_real_done_marker(echo_only, "== FR9 DONE =="))
+
+    def test_wait_done_finishes_on_real_claude_code_screen(self):
+        from tools.platform_ctl import wait_for_done
+
+        clock = [0.0]
+        out = io.StringIO()
+
+        def runner(argv, env):
+            if argv[:2] == ["hc", "ls"]:
+                return (0, json.dumps([{"address": "t1r3", "name": "fr9", "state": "live", "status": "done"}]), "")
+            return (0, self.CLAUDE_SCREEN, "")
+
+        rc = wait_for_done("fr9", "== FR9 DONE ==", runner=runner, timeout=30, poll_interval=5, out=out,
+                           clock=lambda: clock[0], sleep_fn=lambda s: clock.__setitem__(0, clock[0] + s))
+        self.assertEqual(rc, 0, out.getvalue())
+
+
+class TestWaitDoneIdlePriority(unittest.TestCase):
+    """Agent idle state outranks process status and screen words when judging completion."""
+
+    def _wait(self, polls, screen):
+        from tools.platform_ctl import wait_for_done
+
+        polls = iter(polls)
+        clock = [0.0]
+        out = io.StringIO()
+
+        def runner(argv, env):
+            if argv[:2] == ["hc", "ls"]:
+                return (0, json.dumps(next(polls)), "")
+            return (0, screen, "")
+
+        rc = wait_for_done("t10", "== DONE ==", runner=runner, timeout=10, poll_interval=2, out=out,
+                           clock=lambda: clock[0], sleep_fn=lambda s: clock.__setitem__(0, clock[0] + s))
+        return rc, out.getvalue()
+
+    def test_agent_idle_wins_over_running_process_status(self):
+        entry = {"id": "t10", "state": "live", "agent_state": "idle", "status": "running"}
+        rc, out = self._wait([[entry]] * 6, "OK\n== DONE ==\n")
+        self.assertEqual(rc, 0, out)
+
+    def test_idle_finished_screen_with_working_word_is_not_locked_as_echo(self):
+        polls = [[{"id": "t10", "state": "live", "agent_state": "idle"}],
+                 [{"id": "t10", "state": "exited", "exit_code": 0}]]
+        rc, out = self._wait(polls, "Fixed working copy bug\nRan 12 tests in 0.4s\nOK\n== DONE ==\n")
+        self.assertEqual(rc, 0, out)
+
+    def test_report_words_before_marker_do_not_count_as_working_without_state_fields(self):
+        polls = [[{"id": "t10", "state": "live"}], [{"id": "t10", "state": "exited", "exit_code": 0}]]
+        rc, out = self._wait(polls, "Fixed working copy bug\nRan 12 tests in 0.4s\nOK\n== DONE ==\n")
+        self.assertEqual(rc, 0, out)
+
+    def test_agent_idle_field_wins_over_process_status(self):
+        entry = {"id": "t10", "state": "live", "status": "running", "idle": True}
+        rc, out = self._wait([[entry]] * 6, "OK\n== DONE ==\n")
+        self.assertEqual(rc, 0, out)
 
 
 if __name__ == "__main__":

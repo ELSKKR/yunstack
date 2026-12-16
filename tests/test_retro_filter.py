@@ -543,5 +543,365 @@ class TestRetroReportVersionAValidator(unittest.TestCase):
                     self.assertIn("[FAIL]", res.stdout + res.stderr)
 
 
+class TestPackBaselineWarningAndAutoScan(unittest.TestCase):
+    """retro_filter --pack warns explicitly on unparseable/missing baseline and auto-scans all ~/.claude* folders."""
+
+    def test_pack_warns_explicitly_when_baseline_lacks_valid_iso_timestamp(self):
+        import os
+        from unittest import mock
+        from tools.retro_filter import prepare_retro_pack
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            fake_home = base / "home"
+            fake_home.mkdir()
+            root = base / "proj"
+            (root / ".yunstack").mkdir(parents=True)
+            (root / ".yunstack" / "workflow.yaml").write_text("preset: personal-app\n", encoding="utf-8")
+            (root / ".yunstack" / "state.json").write_text(json.dumps({
+                "milestone": {"name": "v1", "base_commit": "abc", "usage_baseline": "手寫無時間（2026-12-11 00:45）"},
+                "mode": {"name": "default", "wake_at": None},
+                "specs": [], "assumptions": [], "sessions": [], "questions": [], "decisions": [], "next_step": "ok",
+            }, ensure_ascii=False), encoding="utf-8")
+            spec = root / "specs" / "001-demo"
+            spec.mkdir(parents=True)
+            (spec / "spec.md").write_text("# 001\n", encoding="utf-8")
+            empty_agy = base / "empty-agy"
+            empty_agy.mkdir()
+
+            env = {k: v for k, v in os.environ.items() if k != "CLAUDE_CONFIG_DIR"}
+            env.update({"HOME": str(fake_home), "USERPROFILE": str(fake_home), "ANTIGRAVITY_CONFIG_DIR": str(empty_agy)})
+            with mock.patch.dict(os.environ, env, clear=True):
+                info = prepare_retro_pack(spec, project_root=root, agy_dirs=[str(empty_agy)])
+
+            pack_text = (root / info["pack"]).read_text(encoding="utf-8")
+            self.assertIn("[WARN]", pack_text)
+            self.assertIn("usage_baseline", pack_text)
+            self.assertTrue(any("usage_baseline" in w for w in info.get("warnings", [])))
+
+    def test_pack_auto_scans_all_home_claude_dirs_and_deduplicates(self):
+        import os
+        from unittest import mock
+        from tests.test_cost import assistant, usage, write_jsonl
+        from tools.retro_filter import prepare_retro_pack
+        from tools.transcripts import project_key
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            fake_home = base / "home"
+            root = base / "proj"
+            (root / ".yunstack").mkdir(parents=True)
+            (root / ".yunstack" / "workflow.yaml").write_text("preset: personal-app\n", encoding="utf-8")
+            (root / ".yunstack" / "state.json").write_text(json.dumps({
+                "milestone": {"name": "v1", "base_commit": "abc", "usage_baseline": "2026-12-01T10:00:00+08:00"},
+                "mode": {"name": "default", "wake_at": None},
+                "specs": [], "assumptions": [], "sessions": [], "questions": [], "decisions": [], "next_step": "ok",
+            }, ensure_ascii=False), encoding="utf-8")
+            spec = root / "specs" / "001-demo"
+            spec.mkdir(parents=True)
+            (spec / "spec.md").write_text("# 001\n", encoding="utf-8")
+            empty_agy = base / "empty-agy"
+            empty_agy.mkdir()
+
+            key = project_key(root)
+            dup = assistant("u-dup", "m-dup", "claude-opus-5-5", usage(50, 0, 0, 50))
+            write_jsonl(fake_home / ".claude" / "projects" / key / "s1.jsonl", [dup], mtime=1000)
+            write_jsonl(fake_home / ".claude-acc2" / "projects" / key / "s2.jsonl", [
+                dup,
+                assistant("u-2", "m-2", "claude-opus-5-5", usage(200, 0, 0, 100)),
+            ], mtime=1001)
+
+            env = {k: v for k, v in os.environ.items() if k != "CLAUDE_CONFIG_DIR"}
+            env.update({"HOME": str(fake_home), "USERPROFILE": str(fake_home), "ANTIGRAVITY_CONFIG_DIR": str(empty_agy)})
+            with mock.patch.dict(os.environ, env, clear=True):
+                info = prepare_retro_pack(spec, project_root=root, agy_dirs=[str(empty_agy)])
+
+            pack_text = (root / info["pack"]).read_text(encoding="utf-8")
+            self.assertIn("合計 400 tokens", pack_text)  # 100 + 300, no duplicate
+            self.assertIn("s1", pack_text)
+            self.assertIn("s2", pack_text)
+
+
+class TestPackDevTimeBreakdown(unittest.TestCase):
+    """retro_filter --pack computes 5-stage dev time breakdown from timeline timestamps and labels estimates/gaps."""
+
+    def test_pack_computes_five_buckets_from_timeline_events_and_task_cites_pack(self):
+        import os
+        from unittest import mock
+        from tools.retro_filter import prepare_retro_pack
+        from tools.state_ctl import main as state_main
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            fake_home = base / "home"
+            fake_home.mkdir()
+            root = base / "proj"
+            (root / ".yunstack").mkdir(parents=True)
+            (root / ".yunstack" / "workflow.yaml").write_text("preset: personal-app\n", encoding="utf-8")
+            (root / ".yunstack" / "state.json").write_text(json.dumps({
+                "milestone": {"name": "v1", "base_commit": "abc", "usage_baseline": "2026-12-14T10:00:00+08:00"},
+                "mode": {"name": "default", "wake_at": None},
+                "specs": [{"id": "001-demo", "status": "done", "depends_on": []}],
+                "assumptions": [], "sessions": [], "questions": [], "decisions": [], "next_step": "ok",
+            }, ensure_ascii=False), encoding="utf-8")
+            spec = root / "specs" / "001-demo"
+            spec.mkdir(parents=True)
+            (spec / "spec.md").write_text("# 001\n", encoding="utf-8")
+
+            # Total 100 minutes: 10:00 -> 11:40
+            # 實作: 40 min (10:00-10:40), 跑測試: 10 min (10:40-10:50), 審查: 20 min (10:50-11:10; overlapping parallel reviewer 10:55-11:05 must not double count),
+            # 等使用者回覆: 20 min (11:10-11:30), 等 CI: 10 min (11:30-11:40)
+            events = [
+                ("spec_start", "2026-12-14T10:00:00+08:00"),
+                ("implement_start", "2026-12-14T10:00:00+08:00"),
+                ("implement_end", "2026-12-14T10:40:00+08:00"),
+                ("tests_start", "2026-12-14T10:40:00+08:00"),
+                ("tests_end", "2026-12-14T10:50:00+08:00"),
+                ("review_start", "2026-12-14T10:50:00+08:00"),
+                ("review_start", "2026-12-14T10:55:00+08:00"),
+                ("review_end", "2026-12-14T11:05:00+08:00"),
+                ("review_end", "2026-12-14T11:10:00+08:00"),
+                ("user_wait_start", "2026-12-14T11:10:00+08:00"),
+                ("user_wait_end", "2026-12-14T11:30:00+08:00"),
+                ("ci_start", "2026-12-14T11:30:00+08:00"),
+                ("ci_end", "2026-12-14T11:40:00+08:00"),
+                ("spec_merged", "2026-12-14T11:40:00+08:00"),
+            ]
+            for ev, ts in events:
+                rc = state_main(["mark", ev, "--spec", "001-demo", "--at", ts, "--project", str(root)])
+                self.assertEqual(rc, 0, ev)
+
+            empty_agy = base / "empty-agy"
+            empty_agy.mkdir()
+            env = {k: v for k, v in os.environ.items() if k != "CLAUDE_CONFIG_DIR"}
+            env.update({"HOME": str(fake_home), "USERPROFILE": str(fake_home), "ANTIGRAVITY_CONFIG_DIR": str(empty_agy)})
+            with mock.patch.dict(os.environ, env, clear=True):
+                info = prepare_retro_pack(spec, project_root=root, agy_dirs=[str(empty_agy)])
+
+            pack_text = (root / info["pack"]).read_text(encoding="utf-8")
+            task_text = (root / info["task"]).read_text(encoding="utf-8")
+
+            self.assertIn("開發時間", pack_text)
+            self.assertIn("100.0 分", pack_text)
+            for expected in ("實作", "40.0%", "審查", "20.0%", "跑測試", "10.0%", "等使用者回覆", "等 CI", "實測時間點"):
+                self.assertIn(expected, pack_text, expected)
+            self.assertIn("直接引用資料包", task_text)
+
+    def test_pack_marks_legacy_missing_timestamps_as_estimated_or_insufficient(self):
+        import os
+        from unittest import mock
+        from tests.test_cost import assistant, usage, write_jsonl
+        from tools.retro_filter import prepare_retro_pack
+        from tools.transcripts import project_key
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            fake_home = base / "home"
+            root = base / "proj"
+            (root / ".yunstack").mkdir(parents=True)
+            (root / ".yunstack" / "workflow.yaml").write_text("preset: personal-app\n", encoding="utf-8")
+            (root / ".yunstack" / "state.json").write_text(json.dumps({
+                "milestone": {"name": "v1", "base_commit": "abc", "usage_baseline": "2026-12-14T02:00:00Z"},
+                "mode": {"name": "default", "wake_at": None},
+                "specs": [{"id": "001-legacy", "status": "done", "depends_on": []}],
+                "assumptions": [], "sessions": [], "questions": [], "decisions": [], "next_step": "ok",
+            }, ensure_ascii=False), encoding="utf-8")
+            spec = root / "specs" / "001-legacy"
+            spec.mkdir(parents=True)
+            (spec / "spec.md").write_text("# 001\n", encoding="utf-8")
+
+            # Legacy data: no timeline.jsonl, only a transcript spanning 30 minutes
+            key = project_key(root)
+            write_jsonl(fake_home / ".claude" / "projects" / key / "legacy1.jsonl", [
+                assistant("u1", "m1", "claude-opus-5-5", usage(10, 0, 0, 10), when="2026-12-14T02:00:00Z"),
+                assistant("u2", "m2", "claude-opus-5-5", usage(10, 0, 0, 10), when="2026-12-14T02:30:00Z"),
+            ], mtime=1000)
+
+            empty_agy = base / "empty-agy"
+            empty_agy.mkdir()
+            env = {k: v for k, v in os.environ.items() if k != "CLAUDE_CONFIG_DIR"}
+            env.update({"HOME": str(fake_home), "USERPROFILE": str(fake_home), "ANTIGRAVITY_CONFIG_DIR": str(empty_agy)})
+            with mock.patch.dict(os.environ, env, clear=True):
+                info = prepare_retro_pack(spec, project_root=root, agy_dirs=[str(empty_agy)])
+
+            pack_text = (root / info["pack"]).read_text(encoding="utf-8")
+            self.assertIn("開發時間", pack_text)
+            for bucket in ("實作", "審查", "跑測試", "等使用者回覆", "等 CI"):
+                self.assertIn(bucket, pack_text, bucket)
+            self.assertTrue("資訊不足" in pack_text or "推估" in pack_text, pack_text)
+
+    def test_run_checks_records_tests_start_and_end_timestamps(self):
+        import os
+        from tools.run_checks import main as run_checks_main
+        from tools.state_ctl import TIMELINE_REL
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".yunstack").mkdir()
+            (root / ".yunstack" / "workflow.yaml").write_text(
+                'preset: personal-app\nverification:\n  checks:\n    - python -c "pass"\n',
+                encoding="utf-8",
+            )
+            old_cwd = Path.cwd()
+            try:
+                os.chdir(root)
+                run_checks_main([])
+            finally:
+                os.chdir(old_cwd)
+            timeline = root / TIMELINE_REL
+            self.assertTrue(timeline.is_file(), "run_checks must write tests_start/tests_end to timeline.jsonl")
+            events = [json.loads(line)["event"] for line in timeline.read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertIn("tests_start", events)
+            self.assertIn("tests_end", events)
+
+    def test_pair_events_matches_by_detail_and_ignores_duplicate_end_in_parallel_review(self):
+        from tools.retro_filter import compute_dev_time
+        from tools.state_ctl import main as state_main
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "proj"
+            (root / ".yunstack").mkdir(parents=True)
+            timeline_steps = [
+                ("spec_start", "2026-12-14T10:00:00+08:00", ""),
+                ("review_start", "2026-12-14T10:00:00+08:00", "rev-a"),
+                ("review_start", "2026-12-14T10:00:00+08:00", "rev-b"),
+                ("review_end", "2026-12-14T10:05:00+08:00", "rev-a"),
+                ("review_end", "2026-12-14T10:06:00+08:00", "rev-a"),  # duplicate end from archive
+                ("review_end", "2026-12-14T10:30:00+08:00", "rev-b"),
+                ("review_end", "2026-12-14T10:31:00+08:00", "rev-b"),  # duplicate end from archive
+                ("user_wait_start", "2026-12-14T10:35:00+08:00", ""),
+                ("user_wait_end", "2026-12-14T10:45:00+08:00", "approve abc1234"),
+                ("spec_merged", "2026-12-14T10:50:00+08:00", ""),
+            ]
+            for ev, ts, note in timeline_steps:
+                argv = ["mark", ev, "--spec", "001-demo", "--at", ts, "--project", str(root)]
+                if note:
+                    argv += ["--note", note]
+                self.assertEqual(state_main(argv), 0, (ev, note))
+
+            summary = compute_dev_time(root, "001-demo", [], None)
+            buckets = {b["stage"]: b for b in summary["buckets"]}
+            self.assertEqual(buckets["審查"]["seconds"], 1800.0, buckets["審查"])
+            self.assertEqual(buckets["等使用者回覆"]["seconds"], 600.0, buckets["等使用者回覆"])
+
+    def test_pair_events_pairs_non_session_phases_with_different_details_while_keeping_session_dedup(self):
+        from tools.retro_filter import compute_dev_time
+        from tools.state_ctl import main as state_main
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "proj"
+            (root / ".yunstack").mkdir(parents=True)
+            timeline_steps = [
+                ("spec_start", "2026-12-14T10:00:00+08:00", ""),
+                # run_checks.py writes detail="run_checks (N)" on start and "pass"/"fail" on end
+                ("tests_start", "2026-12-14T10:00:00+08:00", "run_checks (4)"),
+                ("tests_end", "2026-12-14T10:05:00+08:00", "pass"),
+                ("tests_start", "2026-12-14T10:06:00+08:00", "run_checks (4)"),
+                ("tests_end", "2026-12-14T10:08:00+08:00", "fail"),
+                # user_wait_start may carry a manual note while approve writes "approve <sha>"
+                ("user_wait_start", "2026-12-14T10:10:00+08:00", "請使用者驗收 011"),
+                ("user_wait_end", "2026-12-14T10:25:00+08:00", "approve abc123456789"),
+                # open-pr writes PR URL on ci_start while merge writes "PR #N" on ci_end
+                ("ci_start", "2026-12-14T10:25:00+08:00", "https://github.com/example/repo/pull/12"),
+                ("ci_end", "2026-12-14T10:35:00+08:00", "PR #12"),
+                # Session phase still deduplicates by detail so duplicate archive end never steals parallel start
+                ("review_start", "2026-12-14T10:00:00+08:00", "rev-a"),
+                ("review_start", "2026-12-14T10:00:00+08:00", "rev-b"),
+                ("review_end", "2026-12-14T10:05:00+08:00", "rev-a"),
+                ("review_end", "2026-12-14T10:06:00+08:00", "rev-a"),
+                ("review_end", "2026-12-14T10:20:00+08:00", "rev-b"),
+                ("spec_merged", "2026-12-14T10:35:00+08:00", "PR #12"),
+            ]
+            for ev, ts, note in timeline_steps:
+                argv = ["mark", ev, "--spec", "001-demo", "--at", ts, "--project", str(root)]
+                if note:
+                    argv += ["--note", note]
+                self.assertEqual(state_main(argv), 0, (ev, note))
+
+            summary = compute_dev_time(root, "001-demo", [], None)
+            buckets = {b["stage"]: b for b in summary["buckets"]}
+            self.assertEqual(buckets["跑測試"]["seconds"], 420.0, buckets["跑測試"])
+            self.assertEqual(buckets["跑測試"]["source"], "實測時間點")
+            self.assertEqual(buckets["等使用者回覆"]["seconds"], 900.0, buckets["等使用者回覆"])
+            self.assertEqual(buckets["等 CI"]["seconds"], 600.0, buckets["等 CI"])
+            self.assertEqual(buckets["等 CI"]["source"], "實測時間點")
+            self.assertEqual(buckets["審查"]["seconds"], 1200.0, buckets["審查"])
+
+    def test_stage_time_stays_inside_the_spec_window_and_never_passes_100_percent(self):
+        from tests.test_cost import write_jsonl
+        from tools.retro_filter import compute_dev_time
+        from tools.state_ctl import main as state_main
+        from tools.transcripts import project_key, transcript_files
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "proj"
+            (root / ".yunstack").mkdir(parents=True)
+            for ev, ts, note in [("spec_start", "2026-12-14T10:00:00+08:00", ""),
+                                 ("implement_start", "2026-12-14T09:00:00+08:00", "impl"),
+                                 ("implement_end", "2026-12-14T10:30:00+08:00", "impl"),
+                                 ("spec_merged", "2026-12-14T11:00:00+08:00", "")]:
+                argv = ["mark", ev, "--spec", "001-demo", "--at", ts, "--project", str(root)]
+                self.assertEqual(state_main(argv + (["--note", note] if note else [])), 0)
+
+            def user(uid, when, text, parent=None):
+                return {"uuid": uid, "parentUuid": parent, "type": "user", "timestamp": when,
+                        "message": {"role": "user", "content": text}}
+            cfg = base / ".claude"
+            folder = cfg / "projects" / project_key(root)
+            # the reviewer's session outlives the merge by two hours; only 10:40-11:00 belongs to the spec
+            write_jsonl(folder / "rev.jsonl", [user("r1", "2026-12-14T02:40:00Z", "請讀 x/reviewer_bugs-1.md 這份任務單"),
+                                               user("r2", "2026-12-14T05:00:00Z", "ok", "r1")], mtime=1000)
+            # the main session only talks about reviews, so it is nobody's review time
+            write_jsonl(folder / "main.jsonl", [user("m1", "2026-12-14T02:00:00Z", "繼續"),
+                                                user("m2", "2026-12-14T02:01:00Z", "派 reviewer_bugs 審查", "m1"),
+                                                user("m3", "2026-12-14T09:00:00Z", "審查完成", "m2")], mtime=1001)
+            summary = compute_dev_time(root, "001-demo", transcript_files([cfg], [root], []), None)
+            buckets = {b["stage"]: b for b in summary["buckets"]}
+            self.assertEqual(summary["total_seconds"], 3600.0)
+            self.assertEqual(buckets["實作"]["seconds"], 1800.0, buckets["實作"])
+            self.assertEqual(buckets["審查"]["seconds"], 1200.0, buckets["審查"])
+
+    def test_legacy_dev_time_reads_nested_claude_message_content_for_role_hints(self):
+        from tests.test_cost import write_jsonl
+        from tools.retro_filter import compute_dev_time
+        from tools.transcripts import project_key, transcript_files
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            cfg_dir = base / ".claude"
+            root = base / "proj"
+            (root / ".yunstack").mkdir(parents=True)
+            key = project_key(root)
+            write_jsonl(cfg_dir / "projects" / key / "sess-impl.jsonl", [
+                {
+                    "uuid": "u-i1", "type": "user", "timestamp": "2026-12-14T02:00:00Z",
+                    "message": {"role": "user", "content": "你是 implementer 崗位，請完成任務"},
+                },
+                {
+                    "uuid": "u-i2", "type": "assistant", "timestamp": "2026-12-14T02:30:00Z",
+                    "message": {"role": "assistant", "content": [{"type": "text", "text": "已完成"}]},
+                },
+            ], mtime=1000)
+            write_jsonl(cfg_dir / "projects" / key / "sess-rev.jsonl", [
+                {
+                    "uuid": "u-r1", "type": "user", "timestamp": "2026-12-14T02:30:00Z",
+                    "message": {"role": "user", "content": [{"type": "text", "text": "你是 reviewer_bugs 崗位，請審查"}]},
+                },
+                {
+                    "uuid": "u-r2", "type": "assistant", "timestamp": "2026-12-14T02:40:00Z",
+                    "message": {"role": "assistant", "content": [{"type": "text", "text": "審查完成"}]},
+                },
+            ], mtime=1001)
+
+            files = transcript_files([cfg_dir], [root], [])
+            summary = compute_dev_time(root, "001-legacy", files, None)
+            buckets = {b["stage"]: b for b in summary["buckets"]}
+            self.assertEqual(buckets["實作"]["seconds"], 1800.0, buckets["實作"])
+            self.assertIn("推估", buckets["實作"]["source"])
+            self.assertEqual(buckets["審查"]["seconds"], 600.0, buckets["審查"])
+            self.assertIn("推估", buckets["審查"]["source"])
+
+
 if __name__ == "__main__":
     unittest.main()

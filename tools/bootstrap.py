@@ -44,6 +44,7 @@ from tools.workflow_config import (
 
 YUNSTACK_DIR = Path(__file__).resolve().parent.parent
 TEMPLATE_SETTINGS = YUNSTACK_DIR / "templates" / "verification" / "claude-settings.json"
+TEMPLATE_AGY_HOOKS = YUNSTACK_DIR / "templates" / "verification" / "agy-hooks.json"
 DEFAULT_PRESET = "personal-app"
 INSTALLER_ENV = "YUNSTACK_BOOTSTRAP_INSTALLER"
 
@@ -277,6 +278,20 @@ def _merge_hooks(existing: dict[str, Any], yunstack_dir: Path) -> tuple[dict[str
     return after, changed
 
 
+def _merge_agy_hooks(existing: dict[str, Any], yunstack_dir: Path) -> tuple[dict[str, Any], bool]:
+    """Add the yunstack agy hooks (hooks/agy_adapter.py) unless some hook already runs the adapter."""
+    if "agy_adapter.py" in json.dumps(existing):
+        return existing, False
+    rendered = TEMPLATE_AGY_HOOKS.read_text(encoding="utf-8").replace("<yunstack>", yunstack_dir.resolve().as_posix())
+    after = dict(existing)
+    for name, spec in json.loads(rendered).items():
+        key, n = name, 2
+        while key in after:  # keep a hook the user already named this way
+            key, n = f"{name}-{n}", n + 1
+        after[key] = spec
+    return after, True
+
+
 def install_yunstack_config(
     project_root: Path,
     preset: str = DEFAULT_PRESET,
@@ -308,6 +323,8 @@ def install_yunstack_config(
     settings_path = project_root / ".claude" / "settings.json"
     existing_settings = _read_json_object(settings_path)
     merged_settings, hooks_changed = _merge_hooks(existing_settings, yunstack_dir)
+    agy_path = project_root / ".agents" / "hooks.json"
+    merged_agy, agy_changed = _merge_agy_hooks(_read_json_object(agy_path), yunstack_dir)
 
     project_root.mkdir(parents=True, exist_ok=True)
     notes: list[str] = []
@@ -345,6 +362,13 @@ def install_yunstack_config(
         notes.append(f"已接線 hooks：{settings_path}（指向 {yunstack_dir.resolve().as_posix()}）")
     else:
         notes.append(f"hooks 已接線，未重複寫入：{settings_path}")
+
+    if agy_changed:
+        agy_path.parent.mkdir(parents=True, exist_ok=True)
+        agy_path.write_text(json.dumps(merged_agy, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        notes.append(f"已接線 agy hooks：{agy_path}（指向 {yunstack_dir.resolve().as_posix()}）")
+    else:
+        notes.append(f"agy hooks 已接線，未重複寫入：{agy_path}")
 
     if sync_protected_paths(project_root):
         notes.append(f"已同步受保護路徑規則：{settings_path}")

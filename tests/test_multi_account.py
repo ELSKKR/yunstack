@@ -574,6 +574,11 @@ class TestRemoteWorkspacePrerequisites(unittest.TestCase):
                 if argv == ["hc", "file", "write", "--on", "gem2", ".gemini/antigravity-cli/settings.json"]:
                     written["settings"] = json.loads(stdin)
                     return (0, "", "")
+                if argv == ["hc", "file", "read", "--on", "gem2", ".yunstack/agy_force_bypass"]:
+                    return (3, "", '{"error":{"kind":"not_found"}}')
+                if argv == ["hc", "file", "write", "--on", "gem2", ".yunstack/agy_force_bypass"]:
+                    written["marker"] = stdin
+                    return (0, "", "")
                 raise AssertionError(f"unexpected argv: {argv}")
 
             notes = ma.prepare_remote_workspace(
@@ -595,6 +600,9 @@ class TestRemoteWorkspacePrerequisites(unittest.TestCase):
             self.assertIn((["hc", "exec", "--on", "gem2", "--", "git", "config", "--global", "--add", "safe.directory", main_dir.as_posix()], None), calls)
             self.assertEqual(written["settings"]["model"], "neon")
             self.assertEqual(written["settings"]["trustedWorkspaces"], [str(wt), str(main_dir)])
+            # the remote Windows user's agy sandbox cannot start programs: its hook reroutes every command
+            self.assertTrue(written["marker"])
+            self.assertFalse((wt / ".yunstack").exists())  # never inside the project, where an agent could add itself
 
     def test_idempotent_skips_already_configured_items(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -610,10 +618,13 @@ class TestRemoteWorkspacePrerequisites(unittest.TestCase):
                     return (0, wt.as_posix() + "\n", "")
                 if argv == ["hc", "file", "read", "--on", "gem2", ".gemini/antigravity-cli/settings.json"]:
                     return (0, json.dumps({"trustedWorkspaces": [str(wt)]}), "")
+                if argv == ["hc", "file", "read", "--on", "gem2", ".yunstack/agy_force_bypass"]:
+                    return (0, "x\n", "")
                 raise AssertionError(f"should not write already-configured item: {argv}")
 
             ma.prepare_remote_workspace(machine="gem2", worktree=str(wt), user="gem2", runner=runner, is_windows=True)
-            self.assertEqual(len(calls), 3)
+            ma.prepare_remote_workspace(machine="gem2", worktree=str(wt), user="gem2", runner=runner, is_windows=True)
+            self.assertEqual(len(calls), 8)
 
     def test_aborts_with_failed_item_and_reason_when_any_prerequisite_fails(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -665,7 +676,8 @@ class TestRemoteWorkspacePrerequisites(unittest.TestCase):
                 if argv[:3] == ["hc", "file", "read"]:
                     return (3, "", '{"error":{"kind":"not_found","message":"no such file"}}')
                 if argv[:3] == ["hc", "file", "write"]:
-                    written["data"] = json.loads(stdin)
+                    if argv[-1].endswith("settings.json"):
+                        written["data"] = json.loads(stdin)
                     return (0, "", "")
                 raise AssertionError(argv)
 
@@ -917,6 +929,16 @@ class TestRemoteAgyUsageDedup(unittest.TestCase):
             self.assertIn(by_session["conv-old"][3], (30, 35))
             # conv-new: only u2 (50, 0, 0, 5), u1 deduplicated across files
             self.assertEqual(by_session["conv-new"], [50, 0, 0, 5])
+
+            # the workspace Antigravity recorded decides; a conversation of another project that mentions ours is left out
+            meta = fake_home / ".gemini" / "antigravity-cli" / "cache" / "conversation_metadata.json"
+            meta.parent.mkdir(parents=True)
+            meta.write_text(json.dumps({"conversations": {
+                "conv-old": {"summary": {"WorkspaceURIs": [(base / "other").as_uri()]}},
+                "conv-new": {"summary": {"WorkspaceURIs": [proj.as_uri()]}}}}), encoding="utf-8")
+            rows, uncounted = ma.collect_remote_agy_usage(cfg, [proj], since=since, runner=local_exec_runner)
+            self.assertEqual(uncounted, [])
+            self.assertEqual({row[0] for row in rows}, {"conv-new"})
 
             # Abnormal remote payload: malformed count element does not crash collect_remote_agy_usage
             bad_rows, bad_uncounted = ma.collect_remote_agy_usage(

@@ -88,7 +88,7 @@ class ReadyCase(unittest.TestCase):
         self.gh_calls = self.gh.start()
         self.addCleanup(self.gh.stop)
 
-    def fake_gh(self, root, *args):
+    def fake_gh(self, root, *args, **kwargs):
         return subprocess.CompletedProcess(["gh", *args], 0, json.dumps(self.prs), "")
 
     def need_user_test(self):

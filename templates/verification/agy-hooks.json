@@ -1,0 +1,15 @@
+{
+  "yunstack-safety": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {"type": "command", "command": "python \"<yunstack>/hooks/agy_adapter.py\" pre", "timeout": 30}
+        ]
+      }
+    ],
+    "Stop": [
+      {"type": "command", "command": "python \"<yunstack>/hooks/agy_adapter.py\" stop", "timeout": 600}
+    ]
+  }
+}

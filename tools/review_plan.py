@@ -47,7 +47,7 @@ if __package__ in (None, ""):
 from tools.change_scope import (
     GitMissing, PlanError, _git, branch_files, changed_code_since, changed_lines, changed_since, sensitive_paths,
 )
-from tools.check_spec import HANDLED_RE, REVIEW_CATEGORIES, REVIEW_FILE, check, read_text, review_findings
+from tools.check_spec import HANDLED_RE, REVIEW_CATEGORIES, REVIEW_FILE, check, evidence_freshness, read_text, review_findings
 from tools.git_cmd import run_git
 from tools.workflow_config import (
     ANALYZERS_DIR, BY_RISK, load_valid_config, parse_yaml_text, role_choices, validate_roles,
@@ -191,7 +191,8 @@ def review_plan(root: Path | str, base: str | None = None, high_risk: bool = Fal
         stop = _open_importants_at_limit(spec_path, review["max_rounds"])
         if stop:
             raise PlanError(stop)
-        problems = check(spec_path, config=config, project_root=root, stage="post", _git_ctx=git_ctx)  # reports unreadable files itself
+        _, problems = evidence_freshness(spec_path, root)  # reruns stale command evidence before the check reads it
+        problems += check(spec_path, config=config, project_root=root, stage="post", _git_ctx=git_ctx)  # reports unreadable files itself
         if problems:
             raise PlanError("check_spec --stage post 沒過，先修好再送審：\n" + "\n".join("- " + p for p in problems))
     # change_scope's pieces, not all of it: a plan needs the sensitive files, and the line count only for by-risk

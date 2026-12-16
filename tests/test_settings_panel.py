@@ -2,6 +2,8 @@
 
 Every test works in a temp project and a temp YUNSTACK_HOME, never the real ~/.yunstack.
 """
+import contextlib
+import io
 import json
 import os
 import re
@@ -840,6 +842,84 @@ class TestSetup(PanelCase):
     def test_finish_report_may_come_after_the_response(self):
         """the server answers /api/finish, then calls on_finish on its own thread."""
         self.test_setup_writes_only_after_done(finish_delay=0.3)
+
+
+class TestSetupWithExistingConfig(PanelCase):
+    """bootstrap already writes workflow.yaml, so setup must still open the panel as a setup: prefilled, and Done ends it."""
+
+    def test_done_keeps_untouched_settings_and_writes_the_chosen_one(self):
+        before = self.workflow()
+        project = self.serve(setup=True)
+        state = self.state()
+        self.assertTrue(state["setup"])
+        self.assertFalse(state["fresh"])
+        status, data = self.save({"retro.max_human_items": 4})
+        self.assertEqual(status, 200, data)
+        self.assertEqual(self.workflow(), before)  # nothing written before Done
+        status, data = self.call("/api/finish", {})
+        self.assertEqual(status, 200, data)
+        self.assertTrue(self.finish_seen.wait(10), "on_finish never ran")
+        after = wc.parse_yaml_text(self.workflow())
+        self.assertEqual(after["retro"]["max_human_items"], 4)
+        del after["retro"]["max_human_items"]
+        old = wc.parse_yaml_text(before)
+        old.setdefault("retro", {}).pop("max_human_items", None)
+        after_rest = {k: v for k, v in after.items() if v}
+        self.assertEqual(after_rest, {k: v for k, v in old.items() if v})
+        self.assertFalse(project.setup)
+        self.assertEqual(len(list((self.root / sp.BACKUP_REL).glob("*/workflow.yaml"))), 1)
+
+    def test_done_without_changes_leaves_the_file_as_it_was(self):
+        before = self.workflow()
+        self.serve(setup=True)
+        status, data = self.call("/api/finish", {})
+        self.assertEqual(status, 200, data)
+        self.assertEqual(self.workflow(), before)
+
+    def test_recommendations_are_offered(self):
+        (self.root / ".yunstack" / "recommendations.json").write_text(
+            json.dumps({"retro.max_human_items": {"value": 4, "reason": "要看多一點"}}), encoding="utf-8")
+        self.serve(setup=True)
+        self.assertEqual(self.state()["recommendations"]["retro.max_human_items"]["value"], 4)
+
+    def test_looser_safety_rule_still_asks(self):
+        self.serve(setup=True)
+        rule = self.items()["safety_hooks.rules.push_main"]["current"]
+        loose = {mode: "off" for mode in rule}
+        status, data = self.save({"safety_hooks.rules.push_main": loose})
+        self.assertEqual(status, 409, data)
+        self.assertTrue(data["loosen"])
+
+    def test_file_changed_while_the_panel_is_open_is_not_overwritten(self):
+        self.serve(setup=True)
+        path = self.root / ".yunstack" / "workflow.yaml"
+        changed = self.workflow() + "# someone else\n"
+        path.write_text(changed, encoding="utf-8")
+        status, data = self.call("/api/finish", {})
+        self.assertEqual(status, 400, data)
+        self.assertIn("workflow.yaml", data["error"])
+        self.assertEqual(self.workflow(), changed)
+
+    def test_unreadable_settings_file_fails_with_the_reason_not_a_traceback(self):
+        (self.root / ".yunstack" / "workflow.yaml").write_bytes(b"\xff\xfe")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code = sp.main(["--setup", "--no-browser", "--project", str(self.root)])
+        self.assertEqual(code, 1)
+        self.assertIn("[FAIL]", err.getvalue())
+
+    def test_finish_outside_setup_writes_nothing(self):
+        before = self.workflow()
+        self.serve()
+        status, data = self.call("/api/finish", {})
+        self.assertEqual(status, 400, data)
+        self.assertEqual(self.workflow(), before)
+
+    def test_skills_open_the_panel_every_time(self):
+        setup = (REPO / "skills" / "setup" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertNotIn("專案還沒有 `.yunstack/workflow.yaml` 時跑", setup)
+        start = (REPO / "skills" / "start-project" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("settings_panel.py --setup", start)
 
 
 class TestDocs(unittest.TestCase):

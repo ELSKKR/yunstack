@@ -631,6 +631,17 @@ class TestPipeExitCodeGuard(unittest.TestCase):
                 with self.subTest(abnormal=cmd):
                     check(cmd, "bash", proj, proj, STRICT)
 
+    def test_pipe_guard_known_limitations_and_parser_boundary_are_documented(self):
+        repo = Path(__file__).resolve().parent.parent
+        doc = (repo / "templates" / "verification" / "README.md").read_text(encoding="utf-8")
+        guard_src = (repo / "hooks" / "safety_guard.py").read_text(encoding="utf-8")
+        for text, label in ((doc, "templates/verification/README.md"), (guard_src, "hooks/safety_guard.py")):
+            self.assertIn("已知限制", text, label)
+            self.assertIn(">(", text, label)
+            self.assertIn("PowerShell", text, label)
+            self.assertIn("{ }", text, label)
+            self.assertIn("剖析器", text, label)
+
 
 if __name__ == "__main__":
     unittest.main()

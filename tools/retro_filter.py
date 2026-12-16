@@ -38,6 +38,7 @@ from tools.context_usage import candidates as rule_candidates, zero_open
 from tools.cost import (collect_remote_usage, config_dirs as cost_config_dirs, milestone_usage, parse_baseline,
                         render as render_cost, uncounted_engines)
 from tools.git_cmd import git_missing, run_git, state_path
+from tools.state_ctl import read_timeline_events
 from tools.transcripts import (agy_transcript_files, default_agy_dirs, expand_projects, parse_time, read_records,
                                transcript_files, unreadable_lines)
 from tools.workflow_config import load_valid_config
@@ -230,6 +231,322 @@ def _rel_posix(path: Path, root: Path) -> str:
         return path.as_posix()
 
 
+_PHASE_PAIRS = (
+    ("實作", "implement_start", "implement_end"),
+    ("審查", "review_start", "review_end"),
+    ("跑測試", "tests_start", "tests_end"),
+    ("等使用者回覆", "user_wait_start", "user_wait_end"),
+    ("等 CI", "ci_start", "ci_end"),
+)
+_SESSION_START_EVENTS = frozenset({"implement_start", "review_start"})
+
+
+def _merge_intervals(intervals: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    valid = sorted((s, e) for s, e in intervals if e > s)
+    if not valid:
+        return []
+    merged = [valid[0]]
+    for start, end in valid[1:]:
+        prev_s, prev_e = merged[-1]
+        if start <= prev_e:
+            merged[-1] = (prev_s, max(prev_e, end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _clip_intervals(intervals: list[tuple[float, float]], start: float | None,
+                    end: float | None) -> list[tuple[float, float]]:
+    """The parts inside the spec's own start-end window, so no stage can pass 100%."""
+    lo = float("-inf") if start is None else start
+    hi = float("inf") if end is None else end
+    return [(max(s, lo), min(e, hi)) for s, e in intervals if min(e, hi) > max(s, lo)]
+
+
+def _pop_earliest_start(
+    open_by_detail: dict[str, list[float]],
+    anon_starts: list[float],
+    closed_details: set[str] | None = None,
+) -> float | None:
+    best_ts: float | None = anon_starts[0] if anon_starts else None
+    best_key: str | None = None
+    for key, queue in open_by_detail.items():
+        if queue and (best_ts is None or queue[0] < best_ts):
+            best_ts = queue[0]
+            best_key = key
+    if best_ts is None:
+        return None
+    if best_key is None:
+        return anon_starts.pop(0)
+    queue = open_by_detail[best_key]
+    s_ts = queue.pop(0)
+    if not queue:
+        del open_by_detail[best_key]
+        if closed_details is not None:
+            closed_details.add(best_key)
+    return s_ts
+
+
+def _pair_events(
+    events: list[dict[str, Any]],
+    start_ev: str,
+    end_ev: str,
+    *,
+    match_by_detail: bool | None = None,
+) -> list[tuple[float, float]]:
+    """Pair start/end timeline events into wall-clock intervals.
+
+    Session phases (`implement_*`, `review_*`) match and deduplicate strictly by `detail` (session address)
+    so duplicate end events (`wait_done` + `archive`) never steal another parallel session's start.
+    Other phases (`tests_*`, `user_wait_*`, `ci_*`) use `detail` as free-form notes/metadata and fall back
+    to the earliest unpaired start when start/end details differ.
+    """
+    strict_detail = (start_ev in _SESSION_START_EVENTS) if match_by_detail is None else match_by_detail
+    open_by_detail: dict[str, list[float]] = {}
+    anon_starts: list[float] = []
+    closed_details: set[str] = set()
+    intervals: list[tuple[float, float]] = []
+    for item in events:
+        ev = item.get("event")
+        ts = item["_dt"].timestamp()
+        detail = str(item.get("detail") or "").strip()
+        if ev == start_ev:
+            if detail:
+                if strict_detail:
+                    closed_details.discard(detail)
+                open_by_detail.setdefault(detail, []).append(ts)
+            else:
+                anon_starts.append(ts)
+        elif ev == end_ev:
+            s_ts: float | None = None
+            if strict_detail:
+                if detail:
+                    queue = open_by_detail.get(detail)
+                    if queue:
+                        s_ts = queue.pop(0)
+                        if not queue:
+                            del open_by_detail[detail]
+                            closed_details.add(detail)
+                    elif detail in closed_details:
+                        continue
+                    elif anon_starts:
+                        s_ts = anon_starts.pop(0)
+                else:
+                    if anon_starts:
+                        s_ts = anon_starts.pop(0)
+                    else:
+                        s_ts = _pop_earliest_start(open_by_detail, anon_starts, closed_details)
+            else:
+                if detail and detail in open_by_detail:
+                    queue = open_by_detail[detail]
+                    s_ts = queue.pop(0)
+                    if not queue:
+                        del open_by_detail[detail]
+                else:
+                    s_ts = _pop_earliest_start(open_by_detail, anon_starts)
+            if s_ts is not None and ts >= s_ts:
+                intervals.append((s_ts, ts))
+    return _merge_intervals(intervals)
+
+
+def _extract_content_text(value: Any) -> str:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        parts: list[str] = []
+        for item in value:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                for key in ("text", "content"):
+                    val = item.get(key)
+                    if isinstance(val, str):
+                        parts.append(val)
+        return "\n".join(parts)
+    if isinstance(value, dict):
+        for key in ("text", "content"):
+            val = value.get(key)
+            if isinstance(val, str):
+                return val
+    return ""
+
+
+def _record_text(record: dict[str, Any]) -> str:
+    """Extract text from top-level `content` and Claude Code's nested `message.content`."""
+    parts: list[str] = []
+    top = _extract_content_text(record.get("content"))
+    if top:
+        parts.append(top)
+    msg = record.get("message")
+    if isinstance(msg, dict):
+        nested = _extract_content_text(msg.get("content"))
+        if nested:
+            parts.append(nested)
+    return "\n".join(parts)
+
+
+_OPENING_CHARS = 300  # the task sentence; a later mention of a role is talk about it, not the session's own role
+
+
+def _opens_session(record: dict[str, Any]) -> bool:
+    """True for the message that opened a session: Claude Code's has no parent, Antigravity's is step 0."""
+    return record.get("type") in ("user", "USER_INPUT") and not record.get("parentUuid") and not record.get("step_index")
+
+
+def _format_minutes(seconds: float | None) -> str:
+    if seconds is None:
+        return "—"
+    mins = seconds / 60.0
+    if mins >= 60.0:
+        hours = int(mins // 60)
+        rem = mins - hours * 60
+        return f"{mins:.1f} 分（{hours} 小時 {rem:.0f} 分）"
+    return f"{mins:.1f} 分"
+
+
+def compute_dev_time(
+    root: Path,
+    spec_name: str,
+    files: list[Any],
+    since_dt: Any,
+    unreadable: list[Path] | None = None,
+) -> dict[str, Any]:
+    """Compute spec total elapsed time and 5-stage breakdown from timeline events with legacy fallback."""
+    events = read_timeline_events(root, spec=spec_name, since=since_dt)
+
+    # Collect transcript session spans for legacy fallback & total window estimation
+    session_spans: dict[tuple[str, str], list[float]] = {}
+    session_roles: dict[str, str] = {}
+    st_file = state_path(root)
+    if st_file.is_file():
+        try:
+            st_data = json.loads(st_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            st_data = {}
+        if isinstance(st_data, dict):
+            for s in st_data.get("sessions") or []:
+                if isinstance(s, dict) and isinstance(s.get("address"), str) and isinstance(s.get("role"), str):
+                    session_roles[s["address"]] = s["role"]
+
+    transcript_role_hints: dict[str, str] = {}
+    if files:
+        for session, part, record in read_records(files, since_dt, unreadable):
+            when = parse_time(record.get("timestamp") or record.get("created_at"))
+            if when is not None:
+                ts = when.timestamp()
+                span = session_spans.setdefault((session, part), [ts, ts])
+                span[0] = min(span[0], ts)
+                span[1] = max(span[1], ts)
+            if session not in transcript_role_hints and _opens_session(record):
+                opening = _record_text(record)[:_OPENING_CHARS]
+                if "reviewer_" in opening:
+                    transcript_role_hints[session] = "review"
+                elif "implementer" in opening:
+                    transcript_role_hints[session] = "implement"
+
+    # Determine start & end timestamps of spec
+    start_candidates: list[float] = []
+    end_candidates: list[float] = []
+    for item in events:
+        ts = item["_dt"].timestamp()
+        if item["event"] == "spec_start":
+            start_candidates.append(ts)
+        elif item["event"] == "spec_merged":
+            end_candidates.append(ts)
+    if events:
+        if not start_candidates:
+            start_candidates.append(events[0]["_dt"].timestamp())
+        if not end_candidates:
+            end_candidates.append(events[-1]["_dt"].timestamp())
+    if not start_candidates and session_spans:
+        start_candidates.append(min(s for s, _ in session_spans.values()))
+    if not end_candidates and session_spans:
+        end_candidates.append(max(e for _, e in session_spans.values()))
+    if not start_candidates and since_dt is not None:
+        start_candidates.append(since_dt.timestamp())
+
+    start_ts = min(start_candidates) if start_candidates else None
+    end_ts = max(end_candidates) if end_candidates else None
+    total_seconds = (end_ts - start_ts) if (start_ts is not None and end_ts is not None and end_ts > start_ts) else None
+
+    # Compute each of the 5 required buckets
+    buckets: list[dict[str, Any]] = []
+    known_total = 0.0
+    for label, start_ev, end_ev in _PHASE_PAIRS:
+        intervals = _clip_intervals(_pair_events(events, start_ev, end_ev), start_ts, end_ts)
+        if intervals:
+            sec = sum(e - s for s, e in intervals)
+            known_total += sec
+            buckets.append({
+                "stage": label,
+                "seconds": sec,
+                "percent": round(sec / total_seconds * 100.0, 1) if total_seconds else None,
+                "source": "實測時間點",
+            })
+            continue
+        # Legacy fallback for 實作 / 審查 from transcript spans when timeline events are absent
+        if label in ("實作", "審查") and session_spans:
+            want = "implement" if label == "實作" else "review"
+            matched: list[tuple[float, float]] = []
+            for (sid, _), (s_ts, e_ts) in session_spans.items():
+                role = session_roles.get(sid, "")
+                hint = transcript_role_hints.get(sid, "")
+                is_rev = role.startswith("reviewer") or role == "blackbox_tester" or hint == "review"
+                is_impl = role == "implementer" or hint == "implement"
+                if (want == "review" and is_rev) or (want == "implement" and is_impl):
+                    matched.append((s_ts, e_ts))
+            merged = _clip_intervals(_merge_intervals(matched), start_ts, end_ts)
+            if merged:
+                sec = sum(e - s for s, e in merged)
+                known_total += sec
+                buckets.append({
+                    "stage": label,
+                    "seconds": sec,
+                    "percent": round(sec / total_seconds * 100.0, 1) if total_seconds else None,
+                    "source": "推估（依逐字稿起訖時間）",
+                })
+                continue
+        buckets.append({
+            "stage": label,
+            "seconds": None,
+            "percent": None,
+            "source": "資訊不足（舊資料未記時間點）",
+        })
+
+    return {
+        "start_ts": start_ts,
+        "end_ts": end_ts,
+        "total_seconds": total_seconds,
+        "known_seconds": known_total,
+        "buckets": buckets,
+    }
+
+
+def render_dev_time(summary: dict[str, Any]) -> str:
+    total = summary.get("total_seconds")
+    if total is not None and total > 0:
+        header = f"總經過時間：{_format_minutes(total)}"
+    else:
+        header = "總經過時間：資訊不足（尚未記錄開工與合併時間點，亦無可用逐字稿時間窗）"
+    lines = [
+        header,
+        "",
+        "| 階段 | 耗時 | 占比 | 資料來源／推估依據 |",
+        "|---|---:|---:|---|",
+    ]
+    for item in summary["buckets"]:
+        dur = _format_minutes(item["seconds"])
+        pct = f"{item['percent']:.1f}%" if item["percent"] is not None else "—"
+        lines.append(f"| {item['stage']} | {dur} | {pct} | {item['source']} |")
+    if total is not None and total > 0:
+        unallocated = max(0.0, total - float(summary.get("known_seconds") or 0.0))
+        if unallocated >= 60.0 and any(b["seconds"] is None for b in summary["buckets"]):
+            lines.append(
+                f"\n（未分配空檔約 {_format_minutes(unallocated)}，因部分區段資訊不足／舊資料未記時間點而未強行拆分）"
+            )
+    return "\n".join(lines)
+
+
 def prepare_retro_pack(
     spec_dir: Path | str,
     project_root: Path | str | None = None,
@@ -250,6 +567,7 @@ def prepare_retro_pack(
     cfg = load_valid_config(project_root=root)
 
     base_commit, baseline_text = _read_state_milestone(root)
+    warnings: list[str] = []
     if since:
         since_dt = parse_time(since)
         if since_dt is None:
@@ -258,6 +576,11 @@ def prepare_retro_pack(
     else:
         since_dt = parse_baseline(baseline_text or "")
         since_text = baseline_text or "未指定"
+        if since_dt is None:
+            warnings.append(
+                f"[WARN] 狀態檔 milestone.usage_baseline 缺少有效 ISO 8601 時間戳（目前：{baseline_text or '未設定'}），"
+                "無法套用時間窗；以下花費與零開啟統計可能混入歷史舊對話，請先以 state_ctl.py baseline 更新基準或改傳 --since <ISO 時間>"
+            )
 
     dirs, acct_note = cost_config_dirs(root, list(config_dirs or []))
     resolved_agy = [Path(d).expanduser() for d in agy_dirs] if agy_dirs else default_agy_dirs()
@@ -273,6 +596,8 @@ def prepare_retro_pack(
     )
     uncounted = [*uncounted, *remote_uncounted]
     cost_text = render_cost(rows, uncounted, since_text, estimate, cfg["experiment"]["stop_factor"])
+    if warnings:
+        cost_text = "\n".join(warnings) + "\n\n" + cost_text
     if acct_note:
         cost_text += "\n" + acct_note
     if unreadable:
@@ -301,10 +626,14 @@ def prepare_retro_pack(
         ]
         if uncounted:
             zero_lines.append(f"[WARN] 統計不完整（未計入：{'、'.join(uncounted)}），不可直接作為刪除規則依據")
+        if warnings:
+            zero_lines.extend(warnings)
         zero_text = "\n".join(zero_lines)
     else:
         zero_text = "（找不到逐字稿，略過零開啟規則清單）"
     commits_text = _collect_commits(root, base_commit, since_dt.isoformat() if since_dt else None)
+    dev_time_summary = compute_dev_time(root, spec_path.name, files, since_dt, unreadable)
+    dev_time_text = render_dev_time(dev_time_summary)
 
     report_rel = next_retro_report_path(root, spec_path.name)
     pack_dir = Path(out_dir) if out_dir else root / RETRO_PACK_DIR / spec_path.name
@@ -350,6 +679,10 @@ def prepare_retro_pack(
         commits_text,
         "```",
         "",
+        "## 7. 開發時間統計（自動計算）",
+        "",
+        dev_time_text,
+        "",
     ])
     pack_file.write_text(pack_content, encoding="utf-8")
 
@@ -360,7 +693,7 @@ def prepare_retro_pack(
         "",
         "## 輸入檔案（不需執行 `git`，也不需讀逐字稿原文）",
         "",
-        f"- 主機端已收集的 6 項統計與紀錄：`{pack_rel}`",
+        f"- 主機端已收集的 7 項統計與紀錄：`{pack_rel}`",
         f"- 規格與證據：`{spec_rel}/spec.md`、`{spec_rel}/proof.md`、`{spec_rel}/review.md`、`{spec_rel}/decisions.md`、`{spec_rel}/tdd-red.md`（存在者皆讀）",
         "- 規則維護判斷基準：`modules/rule-maintenance.md` 與 `skills/retro/SKILL.md`",
         "",
@@ -368,7 +701,7 @@ def prepare_retro_pack(
         "",
         f"依 `templates/retro/report-A.md.tmpl` 產出複盤報告，寫入 `{report_rel.as_posix()}`：",
         "1. **重點與決定**：須含「3 個最重要的發現」與「要使用者決定的事」。",
-        "2. **開發時間**：列出本規格從開工到合併的實際經過時間，拆成跑測試、審查、實作、等使用者回覆、等 CI 各花多少時間與占比（%）。",
+        "2. **開發時間**：直接引用資料包第 7 節「開發時間統計」的總經過時間與五階段（實作、審查、跑測試、等使用者回覆、等 CI）耗時、占比（%）及推估／資訊不足依據，不自行重算或猜測。",
         "3. **花費**：照資料包花費表整理，讀不到用量的引擎或遠端帳號標「未計入」與原因，估算差距照抄。",
         "4. **決策**（決策分流）：列出 6 類各幾條（auto 只計數），針對清單判斷哪些停太早、哪些該問沒問。",
         "5. **品質**（品質證據）：`情境：` 結果、TDD 紅燈有沒有缺、審查退回次數與原因，並納入跨規格重複審查類別。",
@@ -388,6 +721,7 @@ def prepare_retro_pack(
         "report_path": report_rel.as_posix(),
         "pack": pack_rel,
         "task": task_rel,
+        "warnings": warnings,
     }
 
 
@@ -608,6 +942,8 @@ def _run_pack_cli(args: list[str]) -> None:
     except (OSError, ValueError) as exc:
         print(f"[FAIL] {exc}")
         sys.exit(1)
+    for warn in info.get("warnings") or []:
+        print(warn, file=sys.stderr)
     print(json.dumps(info, ensure_ascii=False, indent=2))
 
 

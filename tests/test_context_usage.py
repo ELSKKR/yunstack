@@ -255,6 +255,61 @@ class TestAntigravityContextUsage(unittest.TestCase):
             self.assertNotIn("- skills/implement/SKILL.md", out)
             self.assertIn("掃了 1 份", out)  # only the 1 in-window transcript, not the 0-record old file
 
+    def test_auto_scans_all_home_claude_dirs_and_warns_on_invalid_state_baseline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            fake_home = base / "home"
+            root = base / "proj"
+            for rel in ("skills/ship/SKILL.md", "skills/implement/SKILL.md", "skills/retro/SKILL.md"):
+                (root / rel).parent.mkdir(parents=True, exist_ok=True)
+                (root / rel).write_text("# doc\n", encoding="utf-8")
+            (root / ".yunstack").mkdir()
+            (root / ".yunstack" / "state.json").write_text(json.dumps({
+                "milestone": {"name": "cur", "base_commit": "abc", "usage_baseline": "手寫無時間基準"},
+                "mode": {"name": "default", "wake_at": None},
+                "specs": [], "assumptions": [], "sessions": [], "questions": [], "decisions": [], "next_step": "ok",
+            }, ensure_ascii=False), encoding="utf-8")
+
+            key = project_key(root)
+            for folder_name, sid, rel in (
+                (".claude", "s1", "skills/ship/SKILL.md"),
+                (".claude-acc2", "s2", "skills/implement/SKILL.md"),
+            ):
+                p = fake_home / folder_name / "projects" / key / f"{sid}.jsonl"
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(json.dumps({
+                    "uuid": f"u-{sid}", "timestamp": "2026-12-14T10:00:00+08:00",
+                    "message": {"content": [{"type": "tool_use", "name": "Read", "input": {"file_path": str(root / rel)}}]},
+                }) + "\n", encoding="utf-8")
+
+            empty_agy = base / "empty-agy"
+            empty_agy.mkdir()
+            env = {k: v for k, v in os.environ.items() if k != "CLAUDE_CONFIG_DIR"}
+            env.update({"HOME": str(fake_home), "USERPROFILE": str(fake_home), "ANTIGRAVITY_CONFIG_DIR": str(empty_agy)})
+
+            out = io.StringIO()
+            with mock.patch.dict(os.environ, env, clear=True), contextlib.redirect_stdout(out):
+                code = main(["--project", str(root), "--agy-dir", str(empty_agy)])
+            text = out.getvalue()
+            self.assertEqual(code, 0, text)
+            self.assertIn("[WARN]", text)
+            self.assertIn("usage_baseline", text)
+            self.assertNotIn("- skills/ship/SKILL.md", text)
+            self.assertNotIn("- skills/implement/SKILL.md", text)
+            self.assertIn("- skills/retro/SKILL.md", text)
+
+            # Explicit --config-dir scans only the requested directory
+            out2 = io.StringIO()
+            with mock.patch.dict(os.environ, env, clear=True), contextlib.redirect_stdout(out2):
+                code2 = main([
+                    "--project", str(root), "--config-dir", str(fake_home / ".claude"),
+                    "--agy-dir", str(empty_agy), "--since", "2026-12-10T00:00:00+08:00",
+                ])
+            text2 = out2.getvalue()
+            self.assertEqual(code2, 0, text2)
+            self.assertNotIn("- skills/ship/SKILL.md", text2)
+            self.assertIn("- skills/implement/SKILL.md", text2)
+
 
 if __name__ == "__main__":
     unittest.main()

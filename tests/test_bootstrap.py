@@ -628,5 +628,51 @@ class TestBootstrapSkillLoadCheck(unittest.TestCase):
             self.assertIn("重開", res.stdout)
 
 
+class TestBootstrapAgyHooks(unittest.TestCase):
+    """bootstrap wires .agents/hooks.json so agy commands also go through safety_guard (user decision 2026-12-15)."""
+
+    def _run(self, root: Path, project: Path) -> subprocess.CompletedProcess:
+        fake_home = root / "home"
+        fake_home.mkdir(exist_ok=True)
+        fake_bin = root / "bin"
+        _make_fake_cli(fake_bin, "git", "git version 2.47.0")
+        return subprocess.run(
+            [sys.executable, str(BOOTSTRAP_PY), "--project", str(project), "--os", "linux"],
+            cwd=root, env=_isolated_env(fake_home, fake_bin), capture_output=True, text=True,
+            encoding="utf-8", errors="replace",
+        )
+
+    def test_agy_hooks_wired_with_absolute_path_and_rerun_is_idempotent(self):
+        with tempfile.TemporaryDirectory(prefix="yunstack-bs-agy-") as tmp:
+            root = Path(tmp)
+            project = root / "proj"
+            (project / ".agents").mkdir(parents=True)
+            (project / ".agents" / "hooks.json").write_text(json.dumps({"mine": {"PreInvocation": []}}), encoding="utf-8")
+            for _ in range(2):
+                res = self._run(root, project)
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            hooks = json.loads((project / ".agents" / "hooks.json").read_text(encoding="utf-8"))
+            self.assertIn("mine", hooks, "既有的 agy hook 要保留")
+            text = json.dumps(hooks)
+            commands = [h["command"] for g in hooks["yunstack-safety"]["PreToolUse"] for h in g["hooks"]]
+            self.assertEqual(len(commands), 1, "重複執行不可重複加入")
+            self.assertIn(REPO.resolve().as_posix(), commands[0])
+            self.assertNotIn("<yunstack>", text)
+            self.assertIn("agy_adapter.py", hooks["yunstack-safety"]["Stop"][0]["command"])
+
+    def test_corrupt_agy_hooks_fail_cleanly_before_writing(self):
+        with tempfile.TemporaryDirectory(prefix="yunstack-bs-agy-bad-") as tmp:
+            root = Path(tmp)
+            project = root / "proj"
+            (project / ".agents").mkdir(parents=True)
+            (project / ".agents" / "hooks.json").write_text("{not json", encoding="utf-8")
+            res = self._run(root, project)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("[FAIL]", res.stderr)
+            self.assertIn("hooks.json", res.stderr)
+            self.assertNotIn("Traceback", res.stdout + res.stderr)
+            self.assertFalse((project / ".yunstack" / "workflow.yaml").exists())
+
+
 if __name__ == "__main__":
     unittest.main()

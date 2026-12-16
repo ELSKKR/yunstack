@@ -311,6 +311,24 @@ class TestBlackboxWarnings(unittest.TestCase):
                 spec_dir = self.spec(tmp, LITE_SPEC.replace("## 限制", condition))
                 self.assertEqual(warnings(spec_dir, stage="pre"), [])
 
+    PARSE = "- FR-003：在使用者輸入指令時，解析管線語法並判斷結束碼（使用者定）。\n  指令：`python -m unittest tests.test_pipe`\n\n## 限制"
+
+    def test_parsing_condition_without_unsupported_list_warns(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            found = warnings(self.spec(tmp, LITE_SPEC.replace("## 限制", self.PARSE)), stage="pre")
+            self.assertEqual(len(found), 1, found)
+            self.assertIn("FR-003", found[0])
+            self.assertIn("不支援", found[0])
+
+    def test_parsing_condition_with_known_limits_does_not_warn(self):
+        for limits in ("- CON-002：系統 MUST NOT 解析程序替換，因為不支援（使用者定）\n",
+                       "- CON-002：系統 MUST 把少見語法列為已知限制，因為不追加剖析器（使用者定）\n"):
+            with self.subTest(limits), tempfile.TemporaryDirectory() as tmp:
+                text = LITE_SPEC.replace("## 限制", self.PARSE) + limits
+                self.assertEqual(warnings(self.spec(tmp, text), stage="pre"), [])
+            with tempfile.TemporaryDirectory() as tmp:  # the post stage never repeats pre reminders
+                self.assertEqual(warnings(self.spec(tmp, LITE_SPEC.replace("## 限制", self.PARSE)), stage="post"), [])
+
     def test_numbers_and_commands_are_not_files(self):
         text = LITE_SPEC.replace("## 限制", "- FR-003：在 0.3 秒內回應 v2.1 版（使用者定）。\n  情境：連按 3 次，等 1.5 秒\n\n## 限制")
         with tempfile.TemporaryDirectory() as tmp:
@@ -1540,6 +1558,110 @@ class TestStaleTddRed(TemplateRepoCase):
         _git(self.root, "commit", "-q", "-m", "follow-up code fix without updating tdd-red")
         problems = self._post(spec)
         self.assertTrue(any("tdd-red.md" in p for p in problems), problems)
+
+
+class TestEvidenceVersionStamp(TemplateRepoCase):
+    """Evidence carries the code version it ran on; changed code reruns command evidence and blocks stale manual
+    evidence before review (user decision 2026-12-16: rerun all commands, block stale scenarios)."""
+    template = {"files": {".gitignore": ".yunstack/state/\n", "app.py": "VAL = 1\n"}}
+    SPEC = ("## 目標\n示範\n\n## 完成條件\n"
+            "- FR-001：會打招呼（使用者定）。\n  指令：`python -c \"print('hello')\"`\n"
+            "- FR-002：畫面看到 hello（使用者定）。\n  情境：開啟 App → 看到 hello\n"
+            "- FR-003：真機震動（使用者定）。\n  情境：按下按鈕\n\n## 限制\n")
+    MANUAL = "# 證據\n\n## FR-002 畫面\n- 實測：看到 hello\n\n## FR-003 震動\n- 待人工驗收：要真機\n"
+
+    def setUp(self):
+        super().setUp()
+        self.spec_dir = make_lite_spec(self.root, {"spec.md": self.SPEC, "proof.md": self.MANUAL, "after.png": None})
+        os.environ.pop("CI", None)
+
+    def stamp_of(self, number):
+        from tools.check_spec import parse_proof, proof_item
+        _, entries = parse_proof((self.spec_dir / "proof.md").read_text(encoding="utf-8"))
+        return proof_item(entries[number][1], "程式版本")
+
+    def test_collect_stamps_commands_and_new_manual_evidence_but_not_exempt_ones(self):
+        from tools.run_checks import verification_tree_id
+        collect_proof(self.spec_dir, self.root)
+        tree = verification_tree_id(self.root)
+        self.assertEqual(self.stamp_of("FR-001"), tree)
+        self.assertEqual(self.stamp_of("FR-002"), tree)
+        self.assertIsNone(self.stamp_of("FR-003"))
+
+    def test_changed_code_reruns_commands_and_blocks_stale_manual_evidence(self):
+        from tools.check_spec import evidence_freshness
+        from tools.run_checks import verification_tree_id
+        collect_proof(self.spec_dir, self.root)
+        self.assertEqual(evidence_freshness(self.spec_dir, self.root), ([], []))
+        (self.root / "app.py").write_text("VAL = 2\n", encoding="utf-8")
+        refreshed, problems = evidence_freshness(self.spec_dir, self.root)
+        self.assertEqual(refreshed, ["FR-001"])
+        self.assertEqual(self.stamp_of("FR-001"), verification_tree_id(self.root))
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("FR-002", problems[0])
+        self.assertIn("重做", problems[0])
+
+    def test_manual_evidence_added_after_collect_is_blocked_until_stamped(self):
+        from tools.check_spec import evidence_freshness
+        (self.spec_dir / "proof.md").write_text("# 證據\n\n## FR-003 震動\n- 待人工驗收：要真機\n", encoding="utf-8")
+        collect_proof(self.spec_dir, self.root)
+        with (self.spec_dir / "proof.md").open("a", encoding="utf-8") as f:
+            f.write("\n## FR-002 畫面\n- 實測：看到 hello\n")
+        refreshed, problems = evidence_freshness(self.spec_dir, self.root)
+        self.assertEqual(refreshed, [])
+        self.assertTrue(any("FR-002" in p and "--collect" in p for p in problems), problems)
+
+    def test_stamp_is_not_read_as_a_cited_commit(self):
+        collect_proof(self.spec_dir, self.root)
+        problems = check(self.spec_dir, config=load_preset("personal-app"), project_root=self.root, stage="post")
+        self.assertFalse([p for p in problems if "HEAD 的歷史" in p], problems)
+
+    def test_unreadable_or_unnumbered_spec_is_left_to_check(self):
+        from tools.check_spec import evidence_freshness
+        collect_proof(self.spec_dir, self.root)
+        (self.root / "app.py").write_text("VAL = 9\n", encoding="utf-8")
+        spec = (self.spec_dir / "spec.md").read_text(encoding="utf-8")
+        (self.spec_dir / "spec.md").write_text(spec.replace("- FR-001：", "- "), encoding="utf-8")
+        self.assertEqual(evidence_freshness(self.spec_dir, self.root), ([], []))
+        (self.spec_dir / "proof.md").write_bytes(b"\xff\xfe")
+        self.assertEqual(evidence_freshness(self.spec_dir, self.root), ([], []))
+
+    def test_proof_that_cannot_be_written_is_a_problem_not_a_crash(self):
+        from tools.check_spec import evidence_freshness
+        collect_proof(self.spec_dir, self.root)
+        (self.root / "app.py").write_text("VAL = 9\n", encoding="utf-8")
+        with mock.patch("tools.check_spec.collect_proof", side_effect=PermissionError(13, "Permission denied", "proof.md")):
+            refreshed, problems = evidence_freshness(self.spec_dir, self.root)
+        self.assertEqual(refreshed, [])
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("proof.md", problems[0])
+
+    def test_proof_without_any_stamp_is_old_format_and_left_alone(self):
+        from tools.check_spec import evidence_freshness
+        self.assertEqual(evidence_freshness(self.spec_dir, self.root), ([], []))
+
+    def test_ci_and_non_git_folders_are_left_alone(self):
+        from tools.check_spec import evidence_freshness
+        os.environ["CI"] = "1"
+        self.addCleanup(os.environ.pop, "CI", None)
+        self.assertEqual(evidence_freshness(self.spec_dir, self.root), ([], []))
+        os.environ.pop("CI")
+        with tempfile.TemporaryDirectory() as tmp:
+            spec_dir = make_lite_spec(Path(tmp), {"spec.md": self.SPEC, "proof.md": self.MANUAL, "after.png": None})
+            self.assertEqual(evidence_freshness(spec_dir, Path(tmp)), ([], []))
+
+    def test_post_cli_reruns_stale_command_evidence(self):
+        collect_proof(self.spec_dir, self.root)
+        (self.root / "app.py").write_text("VAL = 3\n", encoding="utf-8")
+        out = io.StringIO()
+        with mock.patch.object(sys, "argv", ["check_spec.py", str(self.spec_dir), "--stage", "post"]), \
+                redirect_stdout(out), redirect_stderr(io.StringIO()):
+            try:
+                main()
+            except SystemExit:
+                pass
+        self.assertIn("已自動重跑", out.getvalue())
+        self.assertIn("FR-002", out.getvalue())
 
 
 if __name__ == "__main__":

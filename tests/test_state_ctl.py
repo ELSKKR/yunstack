@@ -630,6 +630,157 @@ class TestPrOpenAsDraft(ReadyCase):
 
 
 
+class TestUnreviewedCode(ReadyCase):
+    """ready / merge / merge-pr refuse code nobody reviewed: no review at all, or a commit after the last round."""
+
+    def commit(self, path, text="x = 1\n"):
+        target = self.root / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+        _git(self.root, "add", path)
+        _git(self.root, "commit", "-q", "-m", path)
+        self.head = _git(self.root, "rev-parse", "HEAD")
+        self.prs[0]["headRefOid"] = self.head
+        return self.head
+
+    def review_md(self, *commits, path=None):
+        target = path or self.spec / "review.md"
+        target.write_text("# 審查\n" + "".join(f"\n## 第 {n} 輪（{c[:7]}）\n審查等級：lite\n"
+                                              for n, c in enumerate(commits, 1)), encoding="utf-8")
+        return target
+
+    def run_state(self, *args):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            code = state_main([*args, "--project", str(self.root)])
+        return code, out.getvalue()
+
+    def merged(self):
+        return [c.args[1:] for c in self.gh_calls.call_args_list if c.args[1:3] == ("pr", "merge")]
+
+    def test_code_without_any_review_blocks(self):
+        self.commit("tools/a.py")
+        code, out = self.ready()
+        self.assertEqual(code, 1, out)
+        self.assertIn("沒有審查紀錄", out)
+        self.assertIn("tools/a.py", out)
+
+    def test_code_after_the_last_round_blocks_until_a_round_covers_it(self):
+        first = self.commit("tools/a.py")
+        self.review_md(first)
+        self.assertEqual(self.ready()[0], 0)
+        second = self.commit("hooks/b.py")
+        code, out = self.run_state("merge", "003-report", second)
+        self.assertEqual(code, 1, out)
+        self.assertIn("hooks/b.py", out)
+        self.assertNotIn("tools/a.py", out)
+        self.assertEqual(self.merged(), [])
+        self.review_md(first, second)
+        code, out = self.run_state("merge", "003-report", second)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len(self.merged()), 1)
+
+    def test_documents_and_code_merged_in_from_main_need_no_review(self):
+        first = self.commit("tools/a.py")
+        self.review_md(first)
+        self.commit("docs/note.md", "hi\n")
+        _git(self.root, "checkout", "-q", "main")
+        self.commit("tools/from_main.py")
+        _git(self.root, "checkout", "-q", "feat/003")
+        _git(self.root, "merge", "-q", "--no-edit", "main")
+        self.head = _git(self.root, "rev-parse", "HEAD")
+        self.prs[0]["headRefOid"] = self.head
+        code, out = self.ready()
+        self.assertEqual(code, 0, out)
+
+    def test_user_ok_passes_but_still_names_the_files(self):
+        self.commit("tools/a.py")
+        code, out = self.run_state("ready", "003-report", self.head, "--user-ok")
+        self.assertEqual(code, 0, out)
+        self.assertIn("[WARN]", out)
+        self.assertIn("tools/a.py", out)
+
+    def test_bad_round_heading_or_unknown_commit_blocks_with_the_reason(self):
+        self.commit("tools/a.py")
+        for text, word in (("## 第 1 輪\n", "標題沒有 commit"), ("## 第 1 輪（deadbee）\n", "deadbee")):
+            (self.spec / "review.md").write_text(text, encoding="utf-8")
+            code, out = self.ready()
+            self.assertEqual(code, 1, out)
+            self.assertIn(word, out)
+            self.assertNotIn("Traceback", out)
+
+    def test_merge_pr_covers_a_branch_without_a_spec(self):
+        head = self.commit("hooks/b.py")
+        record = self.root / "review-of-fix.md"
+        code, out = self.run_state("merge-pr", head, "--review", str(record))
+        self.assertEqual(code, 1, out)
+        self.assertIn("沒有審查紀錄", out)
+        self.assertEqual(self.merged(), [])
+        self.review_md(head, path=record)
+        code, out = self.run_state("merge-pr", head, "--review", str(record))
+        self.assertEqual(code, 0, out)
+        self.assertIn(head, self.merged()[0])
+
+    def test_merge_pr_waits_for_green_ci_and_for_the_user_on_sensitive_files(self):
+        head = self.commit("bootstrap.py")
+        record = self.review_md(head, path=self.root / "review-of-fix.md")
+        code, out = self.run_state("merge-pr", head, "--review", str(record))
+        self.assertEqual(code, 1, out)
+        self.assertIn("bootstrap.py", out)
+        self.prs[0]["statusCheckRollup"][0]["conclusion"] = "FAILURE"
+        code, out = self.run_state("merge-pr", head, "--review", str(record), "--user-ok")
+        self.assertEqual(code, 1, out)  # the user's OK never covers a red CI
+        self.assertIn("fast-gate", out)
+        self.prs[0]["statusCheckRollup"][0]["conclusion"] = "SUCCESS"
+        code, out = self.run_state("merge-pr", head, "--review", str(record), "--user-ok")
+        self.assertEqual(code, 0, out)
+
+
+class TestHandoffCi(ReadyCase):
+    """The handoff looks up every open PR's CI itself, so a red one cannot go unmentioned."""
+
+    def handoff(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            code = state_main(["handoff", "--project", str(self.root)])
+        self.assertEqual(code, 0, out.getvalue())
+        return (self.root / "HANDOFF.md").read_text(encoding="utf-8")
+
+    def test_green_red_running_and_missing_checks(self):
+        def pr(number, *checks):
+            return {"number": number, "title": f"t{number}", "headRefOid": self.head, "statusCheckRollup": [
+                {"name": name, "status": status, "conclusion": conclusion} for name, status, conclusion in checks]}
+        self.prs = [pr(1, ("fast", "COMPLETED", "SUCCESS")),
+                    pr(2, ("fast", "COMPLETED", "FAILURE"), ("slow", "IN_PROGRESS", "")),
+                    pr(3, ("slow", "IN_PROGRESS", "")), pr(4),
+                    pr(5, ("same", "COMPLETED", "FAILURE"), ("same", "IN_PROGRESS", "")),
+                    {"number": 6, "headRefOid": self.head, "statusCheckRollup": 3}]
+        text = self.handoff()
+        self.assertIn("[FAIL]", next(l for l in text.splitlines() if l.startswith("- PR #5")))
+        self.assertIn("還沒有", next(l for l in text.splitlines() if l.startswith("- PR #6")))
+        lines = {n: next(l for l in text.splitlines() if l.startswith(f"- PR #{n}")) for n in (1, 2, 3, 4)}
+        self.assertIn("全過", lines[1])
+        self.assertIn("[FAIL]", lines[2])
+        self.assertIn("fast", lines[2])
+        self.assertIn("還在跑", lines[3])
+        self.assertNotIn("[FAIL]", lines[3])
+        self.assertIn("還沒有", lines[4])
+
+    def test_no_pr_no_gh_or_odd_output_still_writes_the_handoff(self):
+        self.prs = []
+        self.assertIn("沒有開啟中的 PR", self.handoff())
+        for result in ((127, "", "找不到 gh"), (0, "{not json", ""), (0, "[3]", "")):
+            self.gh_calls.side_effect = lambda root, *args, _r=result, **kw: subprocess.CompletedProcess(["gh"], *_r)
+            text = self.handoff()
+            self.assertIn("## PR 與 CI", text)
+            self.assertNotIn("全過", text)
+
+    def test_local_only_never_calls_gh(self):
+        self.write_workflow("", extra="git:\n  remote_mode: local-only\n")
+        self.handoff()
+        self.assertFalse(self.gh_calls.called)
+
+
 class TestMergeAlreadyOnMain(ReadyCase):
     """: merge on a spec already on the main branch has nothing to merge, whatever the commit."""
 
@@ -956,6 +1107,105 @@ class TestConsecutiveSpecsHandoffReminder(ReadyCase):
         code_r2, out_r2 = self.ready()
         self.assertEqual(code_r2, 0, out_r2)
         self.assertNotIn("handoff", out_r2)
+
+
+class TestUsageBaselineIso(unittest.TestCase):
+    """state_ctl init and baseline always store an ISO 8601 timestamp (keeping optional note), and validate warns on invalid baseline."""
+
+    def run_cli(self, *args):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = state_main(list(args))
+        return code, out.getvalue()
+
+    def test_init_auto_prepends_iso_timestamp_and_preserves_note(self):
+        from tools.cost import parse_baseline
+
+        with tempfile.TemporaryDirectory() as tmp:
+            code, out = self.run_cli("init", "--project", tmp, "--milestone", "v1", "--usage", "5 小時 20%")
+            self.assertEqual(code, 0, out)
+            saved = json.loads((Path(tmp) / ".yunstack" / "state.json").read_text(encoding="utf-8"))
+            baseline = saved["milestone"]["usage_baseline"]
+            self.assertIsNotNone(parse_baseline(baseline), baseline)
+            self.assertIn("5 小時 20%", baseline)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            code, out = self.run_cli("init", "--project", tmp, "--milestone", "v1")
+            self.assertEqual(code, 0, out)
+            saved = json.loads((Path(tmp) / ".yunstack" / "state.json").read_text(encoding="utf-8"))
+            self.assertIsNotNone(parse_baseline(saved["milestone"]["usage_baseline"]))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            given = "2026-12-01T10:00:00+08:00 既有備註"
+            code, out = self.run_cli("init", "--project", tmp, "--milestone", "v1", "--usage", given)
+            self.assertEqual(code, 0, out)
+            saved = json.loads((Path(tmp) / ".yunstack" / "state.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved["milestone"]["usage_baseline"], given)
+
+    def test_baseline_subcommand_updates_iso_timestamp_and_validate_warns_on_legacy(self):
+        from tools.cost import parse_baseline
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".yunstack").mkdir()
+            legacy = state(milestone={"name": "v2", "base_commit": "abc1234", "usage_baseline": "手寫舊基準"})
+            (root / ".yunstack" / "state.json").write_text(json.dumps(legacy, ensure_ascii=False), encoding="utf-8")
+
+            code_v, out_v = self.run_cli("validate", "--project", str(root))
+            self.assertEqual(code_v, 0, out_v)
+            self.assertIn("[WARN]", out_v)
+            self.assertIn("usage_baseline", out_v)
+
+            code_bad, out_bad = self.run_cli("baseline", "--project", str(root), "--at", "not-a-time")
+            self.assertEqual(code_bad, 1, out_bad)
+            self.assertIn("[FAIL]", out_bad)
+
+            code_b, out_b = self.run_cli(
+                "baseline", "--project", str(root), "--at", "2026-12-14T12:00:00+08:00", "--note", "新里程碑",
+            )
+            self.assertEqual(code_b, 0, out_b)
+            updated = json.loads((root / ".yunstack" / "state.json").read_text(encoding="utf-8"))
+            self.assertEqual(updated["milestone"]["usage_baseline"], "2026-12-14T12:00:00+08:00 新里程碑")
+            self.assertIsNotNone(parse_baseline(updated["milestone"]["usage_baseline"]))
+
+            code_v2, out_v2 = self.run_cli("validate", "--project", str(root))
+            self.assertEqual(code_v2, 0, out_v2)
+            self.assertNotIn("usage_baseline", out_v2)
+
+    def test_baseline_can_repair_empty_or_missing_usage_baseline(self):
+        for broken in ("", None):
+            with self.subTest(usage_baseline=broken), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / ".yunstack").mkdir()
+                ms = {"name": "v2", "base_commit": "abc1234"}
+                if broken is not None:
+                    ms["usage_baseline"] = broken
+                data = state(milestone=ms)
+                (root / ".yunstack" / "state.json").write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+                code, out = self.run_cli(
+                    "baseline", "--project", str(root), "--at", "2026-12-14T15:00:00+08:00", "--note", "repaired",
+                )
+                self.assertEqual(code, 0, out)
+                self.assertIn("[OK]", out)
+                saved = json.loads((root / ".yunstack" / "state.json").read_text(encoding="utf-8"))
+                self.assertEqual(saved["milestone"]["usage_baseline"], "2026-12-14T15:00:00+08:00 repaired")
+
+    def test_mark_rejects_nonexistent_project_without_creating_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ghost = Path(tmp) / "does-not-exist" / "nested"
+            code, out = self.run_cli("mark", "spec_start", "--project", str(ghost))
+            self.assertEqual(code, 1, out)
+            self.assertIn("[FAIL]", out)
+            self.assertFalse(ghost.exists(), "mark must not create a missing --project directory")
+
+    def test_read_timeline_events_returns_empty_list_for_missing_project(self):
+        from tools.state_ctl import read_timeline_events
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ghost = Path(tmp) / "missing-project"
+            self.assertEqual(read_timeline_events(ghost), [])
+            self.assertFalse(ghost.exists())
 
 
 if __name__ == "__main__":

@@ -66,7 +66,13 @@ def make_baseline(now: dt.datetime | None = None, note: str = "") -> str:
 
 
 def parse_baseline(text: str) -> dt.datetime | None:
-    return parse_time(text.split(maxsplit=1)[0]) if text.strip() else None
+    stripped = (text or "").strip()
+    if not stripped:
+        return None
+    token = stripped.split(maxsplit=1)[0]
+    if "T" not in token and "t" not in token:
+        return None
+    return parse_time(token)
 
 
 def milestone_usage(files: Iterable[File], since: dt.datetime | None, unreadable: list[Path] | None = None) -> list[Row]:
@@ -138,28 +144,32 @@ def render(rows: list[Row], uncounted: list[str], since_text: str, estimate: int
     return "\n".join(lines)
 
 
-def config_dirs(root: Path, given: list[str]) -> tuple[list[Path], str]:
+def config_dirs(root: Path, given: list[str], home: Path | None = None) -> tuple[list[Path], str]:
     """The Claude Code config folders to read and a note on the accounts file.
 
- Without --config-dir, every account of .yunstack/accounts.local.yaml is read too; an account
- without config_dir is the default folder. Only config_dir is read from that file, nothing else."""
+ When --config-dir is given, only those folders are scanned. Otherwise, all local ~/.claude and
+ ~/.claude-* folders are discovered automatically (read-only) and merged with any config_dir in
+ .yunstack/accounts.local.yaml; only config_dir is read from that file, never OAuth tokens."""
+    from tools.transcripts import _dedupe_paths
+
     if given:
-        return list(dict.fromkeys(Path(c).expanduser() for c in given)), ""
-    dirs = default_config_dirs()
+        return _dedupe_paths(Path(c).expanduser() for c in given), ""
+    dirs = default_config_dirs(home=home)
     accounts = root / ".yunstack" / "accounts.local.yaml"
     if not accounts.is_file():
         return dirs, ""
     try:
         raw = parse_yaml_text(accounts.read_text(encoding="utf-8")).get("accounts")
     except (OSError, ValueError, AttributeError) as exc:
-        return dirs, f"讀不了 {accounts}（{exc}），只算預設設定資料夾"
+        return dirs, f"讀不了 {accounts}（{exc}），改用自動掃描的本機 Claude 設定資料夾"
+    base_home = Path(home).expanduser() if home is not None else Path.home()
     for fields in (raw.values() if isinstance(raw, dict) else []):
         config_dir = fields.get("config_dir") if isinstance(fields, dict) else None
         if isinstance(config_dir, str) and config_dir:
             dirs.append(Path(config_dir).expanduser())
         else:  # this session may run with CLAUDE_CONFIG_DIR set to another account's folder
-            dirs.append(Path.home() / ".claude")
-    return list(dict.fromkeys(dirs)), ""
+            dirs.append(base_home / ".claude")
+    return _dedupe_paths(dirs), ""
 
 
 def _engines(cfg: dict) -> list[str]:

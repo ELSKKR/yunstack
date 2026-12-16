@@ -565,5 +565,61 @@ class TestAntigravityTranscriptCost(unittest.TestCase):
             self.assertIn("rev-local-01", out)
 
 
+class TestAutoScanAllClaudeAccounts(unittest.TestCase):
+    """Without --config-dir, cost.py scans all ~/.claude and ~/.claude-* folders (even without accounts.local.yaml) and deduplicates."""
+
+    def test_auto_scans_all_home_claude_dirs_deduplicates_and_respects_explicit_config_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            fake_home = base / "home"
+            project = base / "proj"
+            project.mkdir()
+            (project / ".yunstack").mkdir()
+            (project / ".yunstack" / "workflow.yaml").write_text("preset: personal-app\n", encoding="utf-8")
+            empty_agy = base / "empty-agy"
+            empty_agy.mkdir()
+            key = project_key(project)
+
+            # Three Claude account config folders under fake home; accounts.local.yaml does NOT exist (.off)
+            shared_msg = assistant("u-shared", "m-shared", "claude-opus-5-5", usage(100, 0, 0, 50))
+            write_jsonl(fake_home / ".claude" / "projects" / key / "s1.jsonl", [shared_msg], mtime=1000)
+            write_jsonl(fake_home / ".claude-acc2" / "projects" / key / "s2.jsonl", [
+                shared_msg,  # duplicate record across config dirs must NOT double-count
+                assistant("u-acc2", "m-acc2", "claude-opus-5-5", usage(200, 0, 0, 50)),
+            ], mtime=1001)
+            write_jsonl(fake_home / ".claude-acc3" / "projects" / key / "s3.jsonl", [
+                assistant("u-acc3", "m-acc3", "claude-sonnet-5-5", usage(300, 0, 0, 100)),
+            ], mtime=1002)
+
+            env = {
+                k: v for k, v in os.environ.items() if k != "CLAUDE_CONFIG_DIR"
+            }
+            env.update({"HOME": str(fake_home), "USERPROFILE": str(fake_home), "ANTIGRAVITY_CONFIG_DIR": str(empty_agy)})
+
+            out = io.StringIO()
+            with mock.patch.dict(os.environ, env, clear=True), contextlib.redirect_stdout(out):
+                code = main(["report", "--project", str(project), "--since", "2026-12-01T10:00:00+08:00"])
+            text = out.getvalue()
+            self.assertEqual(code, 0, text)
+            # 150 + 250 + 400 = 800 (shared_msg counted only once!)
+            self.assertIn("合計 800 tokens", text.splitlines()[0])
+            self.assertIn(".claude-acc2", text)
+            self.assertIn(".claude-acc3", text)
+
+            # Explicit --config-dir restricts scan strictly to the specified list
+            out_explicit = io.StringIO()
+            with mock.patch.dict(os.environ, env, clear=True), contextlib.redirect_stdout(out_explicit):
+                code2 = main([
+                    "report", "--project", str(project),
+                    "--config-dir", str(fake_home / ".claude"),
+                    "--since", "2026-12-01T10:00:00+08:00",
+                ])
+            text2 = out_explicit.getvalue()
+            self.assertEqual(code2, 0, text2)
+            self.assertIn("合計 150 tokens", text2.splitlines()[0])
+            self.assertNotIn(".claude-acc2", text2)
+            self.assertNotIn(".claude-acc3", text2)
+
+
 if __name__ == "__main__":
     unittest.main()

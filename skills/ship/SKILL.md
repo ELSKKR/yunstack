@@ -9,7 +9,7 @@ description: 一份規格做完後，依序跑審查、產生完成告知 HTML�
 
 ## 何時用
 
-- implement 回報一份規格做完（附 commit hash；若為 Antigravity 於 linked worktree 沙盒交件而未 commit，主 session 先於主機在該 worktree 檢視變更、補跑必要檢查並代為 commit 後進入本流程）。
+- implement 回報一份規格做完（附 commit hash；若為 Antigravity 於獨立完整複本自行 commit，先用 `sandbox_worktree.py fetch` 帶回分支；若於 linked worktree 沙盒交件而未 commit，主 session 先於主機在該 worktree 檢視變更、補跑必要檢查並代為 commit 後進入本流程）。
 
 ## 目標
 
@@ -38,8 +38,8 @@ description: 一份規格做完後，依序跑審查、產生完成告知 HTML�
    - false：三樣都不做：不派 `notifier_summary`、不產 `report.html`、不記 OK 時的 commit，也不因為缺它們擋合併。
 5. 照下方合併門檻決定：已合併，或列進「等你測」並附完成告知路徑。
    - 使用者測完回 OK 時，執行 `python <yunstack>/tools/state_ctl.py approve <規格> <當下 commit>` 記下核准。
-   - 合併前一律執行 `python <yunstack>/tools/state_ctl.py ready <規格> <要合併的 commit>`：它照下方合併門檻判斷要不要等使用者測（要等就要有核准、且核准的就是這個 commit）、完成報告開著時檢查總覽與 `report.html`、`git.remote_mode` 是 `pr-workflow` 時查 PR 的 CI 與品質門檻全過；缺任一樣就結束碼 1、列出缺哪樣，不准合併。它也印出 `decisions.md` 的 `assume` 條目（合併前看過）與換手提醒。規格已在主幹直接結束碼 0；`upstream-fork` 一律結束碼 1，上游 PR 由對方合併。
-   - `git.remote_mode` 是 `pr-workflow` 時：送審前先跑 `python <yunstack>/tools/state_ctl.py open-pr <規格>` 開 PR，等 CI 與品質門檻跑完再送審；合併用 `python <yunstack>/tools/state_ctl.py merge <規格> <要合併的 commit>`，它先跑上面的 `ready`，過了才用 `gh` 合併（草稿先轉正式）。不用等使用者測的，全綠就由主 session 合併，不等使用者 OK。
+   - 合併前一律執行 `python <yunstack>/tools/state_ctl.py ready <規格> <要合併的 commit>`：它照下方合併門檻判斷要不要等使用者測（要等就要有核准、且核准的就是這個 commit）、完成報告開著時檢查總覽與 `report.html`、`git.remote_mode` 是 `pr-workflow` 時查 PR 的 CI 與品質門檻全過，並比對 `review.md` 最後一輪之後有沒有還沒審的程式；缺任一樣就結束碼 1、列出缺哪樣，不准合併。它也印出 `decisions.md` 的 `assume` 條目（合併前看過）與換手提醒。規格已在主幹直接結束碼 0；`upstream-fork` 一律結束碼 1，上游 PR 由對方合併。
+   - `git.remote_mode` 是 `pr-workflow` 時：送審前先跑 `python <yunstack>/tools/state_ctl.py open-pr <規格>` 開 PR，等 CI 與品質門檻跑完再送審；合併用 `python <yunstack>/tools/state_ctl.py merge <規格> <要合併的 commit>`，它先跑上面的 `ready`，過了才用 `gh` 合併（草稿先轉正式）。不用等使用者測的，全綠就由主 session 合併，不等使用者 OK。不屬於規格的分支（例：修複盤問題）改用 `python <yunstack>/tools/state_ctl.py merge-pr <commit> --review <審查紀錄檔>`，不直接跑 `gh pr merge`，避免沒審過就合併。檢查列出沒審的程式時就補審；只有使用者看過清單仍同意，才加 `--user-ok`。
    - 合併後（完成報告開著時）執行 `python <yunstack>/tools/report.py <規格> --merge-commit <合併那筆>` 重新產生完成告知，「怎麼還原」才有 `git revert -m 1` 指令。
 
 ## 合併門檻

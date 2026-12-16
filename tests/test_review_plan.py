@@ -1,6 +1,7 @@
 """tools/review_plan.py: which reviewers one review sends, from review.depth/levels and roles.yaml."""
 import io
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -430,6 +431,20 @@ class TestCheckSpecFirst(FixRoundCase):
         self.assertIn("缺 proof.md", result.stdout)
         self.assertNotIn("等級：", result.stdout)
         self.assertNotIn("Traceback", result.stderr)
+
+    def test_manual_evidence_from_older_code_blocks_the_plan(self):
+        from tools.run_checks import verification_tree_id
+        tree = verification_tree_id(self.root)
+        proof = (self.spec_dir / "proof.md").read_text(encoding="utf-8")
+        proof = proof.replace("- 指令：`python -m unittest tests.test_export`", f"- 程式版本：{tree}\n- 指令：`python -m unittest tests.test_export`")
+        proof = proof.replace("- 改前：原本沒有", "- 程式版本：0000000000000000000000000000000000000000\n- 改前：原本沒有")
+        (self.spec_dir / "proof.md").write_text(proof, encoding="utf-8")
+        with mock.patch.dict(os.environ, {"CI": ""}):  # versions are not compared in CI
+            result = self.run_cli("main", "--spec", self.SPEC)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("FR-002", result.stdout)
+        self.assertIn("重做", result.stdout)
+        self.assertNotIn("等級：", result.stdout)
 
     def test_missing_spec_folder_fails(self):
         result = self.run_cli("main", "--spec", "specs/999-nosuch")

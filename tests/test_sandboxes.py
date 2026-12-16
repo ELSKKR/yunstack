@@ -489,5 +489,141 @@ class TestBlackboxHiddenFiles(WorktreeRepoCase):
         self.assertFalse(self._worktree_listed(wt), "git worktree registration must be pruned")
 
 
+class TestCloneWorkspaceAndIndexLockRetry(WorktreeRepoCase):
+    """Antigravity standalone full-clone workspaces (create, commit, fetch back, safe remove) + index.lock retry."""
+
+    def test_antigravity_engine_creates_standalone_clone_while_claude_keeps_linked_worktree(self):
+        agy_info = self._created("agy-01", "--engine", "antigravity")
+        agy_path = Path(agy_info["path"])
+        self.assertEqual(agy_info.get("mode"), "clone")
+        self.assertTrue((agy_path / ".git").is_dir(), "clone workspace must have a real .git directory, not a linked file")
+
+        claude_info = self._created("claude-01", "--engine", "claude")
+        claude_path = Path(claude_info["path"])
+        self.assertEqual(claude_info.get("mode"), "worktree")
+        self.assertTrue((claude_path / ".git").is_file(), "claude workspace must remain a linked worktree")
+
+        # Commit inside clone, fetch branch back to main repo, and remove clone cleanly (including read-only files)
+        import stat
+        (agy_path / "feature.txt").write_text("from agy clone\n", encoding="utf-8")
+        _git(agy_path, "add", "feature.txt")
+        _git(agy_path, "commit", "-q", "-m", "agy local commit")
+        clone_sha = _git(agy_path, "rev-parse", "HEAD")
+
+        fetch_res = subprocess.run(
+            [sys.executable, str(WORKTREE_SCRIPT), "fetch", str(agy_path)],
+            cwd=self.repo, capture_output=True, text=True, encoding="utf-8",
+        )
+        self.assertEqual(fetch_res.returncode, 0, fetch_res.stdout + fetch_res.stderr)
+        self.assertEqual(_git(self.repo, "rev-parse", agy_info["branch"]), clone_sha)
+
+        ro = agy_path / "ro_sub" / "locked.txt"
+        ro.parent.mkdir(parents=True)
+        ro.write_text("locked\n", encoding="utf-8")
+        os.chmod(ro, stat.S_IREAD)
+        os.chmod(ro.parent, stat.S_IREAD)
+
+        rm_res = subprocess.run(
+            [sys.executable, str(WORKTREE_SCRIPT), "remove", str(agy_path)],
+            cwd=self.repo, capture_output=True, text=True, encoding="utf-8",
+        )
+        self.assertEqual(rm_res.returncode, 0, rm_res.stdout + rm_res.stderr)
+        self.assertFalse(agy_path.exists())
+        self.assertIn("已移除", rm_res.stdout)
+
+    def test_remove_refuses_main_repo_and_unmanaged_external_directory(self):
+        unmanaged = Path(self._tmp.name) / "external-unrelated"
+        unmanaged.mkdir()
+        (unmanaged / "keep.txt").write_text("important\n", encoding="utf-8")
+
+        for target in (self.repo, unmanaged):
+            res = subprocess.run(
+                [sys.executable, str(WORKTREE_SCRIPT), "remove", str(target)],
+                cwd=self.repo, capture_output=True, text=True, encoding="utf-8",
+            )
+            self.assertNotEqual(res.returncode, 0, f"must refuse {target}")
+        self.assertTrue((unmanaged / "keep.txt").is_file())
+        self.assertTrue((self.repo / ".git").exists())
+
+    def test_commit_with_retry_recovers_from_transient_index_lock_and_fails_loudly_at_limit(self):
+        from tools.git_cmd import commit_with_retry
+
+        attempts = []
+        sleeps = []
+
+        def flaky_runner(root, *args, **kwargs):
+            attempts.append(args)
+            if len(attempts) == 1:
+                return subprocess.CompletedProcess(
+                    ["git", *args], 128, "",
+                    "fatal: Unable to create 'repo/.git/index.lock': Permission denied",
+                )
+            return subprocess.CompletedProcess(["git", *args], 0, "[feat/x abc1234] ok\n", "")
+
+        res = commit_with_retry(
+            self.repo, "-m", "retry ok", max_retries=3, delay_seconds=0.1,
+            runner=flaky_runner, sleep_fn=sleeps.append,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(sleeps, [0.1])
+
+        # Exhausting retries fails with non-zero and clear error message
+        always_locked = lambda root, *args, **kwargs: subprocess.CompletedProcess(
+            ["git", *args], 128, "",
+            "fatal: Unable to create 'repo/.git/index.lock': File exists.",
+        )
+        sleeps2 = []
+        res_fail = commit_with_retry(
+            self.repo, "-m", "still locked", max_retries=2, delay_seconds=0.05,
+            runner=always_locked, sleep_fn=sleeps2.append,
+        )
+        self.assertNotEqual(res_fail.returncode, 0)
+        self.assertIn("index.lock", res_fail.stderr)
+        self.assertEqual(len(sleeps2), 2)
+
+    def test_clone_create_cleans_up_directory_when_checkout_fails(self):
+        bad_path = self.repo.parent / "proj-sandboxes" / "bad-branch-clone"
+        res = self._create("bad-branch-clone", "--mode", "clone", "--branch", "bad..name")
+        self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertFalse(bad_path.exists(), "failed clone create must clean up partial directory")
+
+        # Retrying the same name with a valid branch succeeds cleanly
+        ok_info = self._created("bad-branch-clone", "--mode", "clone", "--branch", "sandbox/bad-branch-clone")
+        self.assertTrue(Path(ok_info["path"]).is_dir())
+
+    def test_clone_created_from_linked_worktree_is_managed_by_fetch_and_remove(self):
+        wt_info = self._created("wt-parent", "--mode", "worktree")
+        wt_path = Path(wt_info["path"])
+
+        res = subprocess.run(
+            [sys.executable, str(WORKTREE_SCRIPT), "create", "sub-clone", "--mode", "clone"],
+            cwd=wt_path, capture_output=True, text=True, encoding="utf-8",
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        info = dict(line.split("=", 1) for line in res.stdout.splitlines() if "=" in line)
+        clone_path = Path(info["path"])
+        self.assertEqual(clone_path.parent, self.repo.parent / "proj-sandboxes")
+
+        (clone_path / "from_wt_clone.txt").write_text("ok\n", encoding="utf-8")
+        _git(clone_path, "add", "from_wt_clone.txt")
+        _git(clone_path, "commit", "-q", "-m", "commit in clone from linked worktree")
+        clone_sha = _git(clone_path, "rev-parse", "HEAD")
+
+        fetch_res = subprocess.run(
+            [sys.executable, str(WORKTREE_SCRIPT), "fetch", str(clone_path)],
+            cwd=wt_path, capture_output=True, text=True, encoding="utf-8",
+        )
+        self.assertEqual(fetch_res.returncode, 0, fetch_res.stdout + fetch_res.stderr)
+        self.assertEqual(_git(self.repo, "rev-parse", info["branch"]), clone_sha)
+
+        rm_res = subprocess.run(
+            [sys.executable, str(WORKTREE_SCRIPT), "remove", str(clone_path)],
+            cwd=wt_path, capture_output=True, text=True, encoding="utf-8",
+        )
+        self.assertEqual(rm_res.returncode, 0, rm_res.stdout + rm_res.stderr)
+        self.assertFalse(clone_path.exists())
+
+
 if __name__ == "__main__":
     unittest.main()

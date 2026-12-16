@@ -210,5 +210,33 @@ class TestFastGitHelpers(GitRepoCase):
                 os.chdir(orig_cwd)
 
 
+class TestGitCmdCommitCli(unittest.TestCase):
+    """CLI `git_cmd.py commit` accepts git commit flags directly (e.g. `-m "hello"`) without needing `--`."""
+
+    def test_commit_subcommand_accepts_git_flags_without_double_dash(self):
+        import io
+        import contextlib
+        from unittest import mock
+        from tools import git_cmd
+
+        captured: list[tuple] = []
+
+        def fake_commit(repo, *commit_args, max_retries=3, delay_seconds=0.25):
+            captured.append((repo, commit_args, max_retries, delay_seconds))
+            return subprocess.CompletedProcess(["git", "commit", *commit_args], 0, "[main 1234567] hello\n", "")
+
+        with mock.patch.object(git_cmd, "commit_with_retry", side_effect=fake_commit):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc1 = git_cmd.main(["commit", "-m", "hello"])
+                rc2 = git_cmd.main(["commit", "--repo", "demo", "--retries", "5", "--delay", "0.1", "-m", "msg", "--amend"])
+                rc3 = git_cmd.main(["commit", "--", "-m", "after dash"])
+
+        self.assertEqual((rc1, rc2, rc3), (0, 0, 0))
+        self.assertEqual(captured[0], (".", ("-m", "hello"), 3, 0.25))
+        self.assertEqual(captured[1], ("demo", ("-m", "msg", "--amend"), 5, 0.1))
+        self.assertEqual(captured[2], (".", ("-m", "after dash"), 3, 0.25))
+
+
 if __name__ == "__main__":
     unittest.main()

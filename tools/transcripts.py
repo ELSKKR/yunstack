@@ -16,6 +16,7 @@ import json
 import os
 import re
 import sys
+import urllib.parse
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
@@ -105,8 +106,48 @@ def project_key(path: Path | str, resolve: bool = True) -> str:
     return re.sub(r"[^A-Za-z0-9]", "-", text)
 
 
-def default_config_dirs() -> list[Path]:
-    return [Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")]
+def _dedupe_paths(paths: Iterable[Path]) -> list[Path]:
+    seen: set[str] = set()
+    result: list[Path] = []
+    for raw in paths:
+        path = Path(raw).expanduser()
+        try:
+            key = str(path.resolve()).casefold()
+        except OSError:
+            key = str(path).casefold()
+        if key not in seen:
+            seen.add(key)
+            result.append(path)
+    return result
+
+
+def discover_claude_config_dirs(home: Path | None = None) -> list[Path]:
+    """Read-only discovery of all local Claude config folders (~/.claude, ~/.claude-*, plus CLAUDE_CONFIG_DIR).
+
+    Never reads credentials/OAuth files or writes to any config directory.
+    """
+    base = Path(home).expanduser() if home is not None else Path.home()
+    found: list[Path] = []
+    env_dir = os.environ.get("CLAUDE_CONFIG_DIR")
+    if env_dir:
+        found.append(Path(env_dir).expanduser())
+    try:
+        entries = sorted(base.iterdir(), key=lambda p: p.name.casefold())
+    except OSError:
+        entries = []
+    for entry in entries:
+        try:
+            if (entry.name == ".claude" or entry.name.startswith(".claude-")) and entry.is_dir():
+                found.append(entry)
+        except OSError:
+            continue
+    if not found:
+        found.append(base / ".claude")
+    return _dedupe_paths(found)
+
+
+def default_config_dirs(home: Path | None = None) -> list[Path]:
+    return discover_claude_config_dirs(home=home)
 
 
 def default_agy_dirs() -> list[Path]:
@@ -148,27 +189,59 @@ def transcript_matches_projects(text: str, projects: Iterable[Path]) -> bool:
     return False
 
 
+def _agy_workspaces(agy_dir: Path) -> dict[str, list[str]]:
+    """{conversation id: its workspace folders} as Antigravity recorded them; a missing or broken file gives none."""
+    try:
+        data = json.loads((agy_dir / "cache" / "conversation_metadata.json").read_text(encoding="utf-8"))
+        conversations = data["conversations"].items()
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {}
+    found: dict[str, list[str]] = {}
+    for conv, info in conversations:
+        summary = info.get("summary") if isinstance(info, dict) else None
+        uris = summary.get("WorkspaceURIs") if isinstance(summary, dict) else None
+        if not isinstance(uris, list):
+            continue
+        folders = [urllib.parse.unquote(u.removeprefix("file://")) for u in uris if isinstance(u, str)]
+        if folders:  # file:///C:/x -> C:/x, file:///home/x -> /home/x
+            found[conv] = [re.sub(r"^/(?=[A-Za-z]:)", "", f).rstrip("/") for f in folders]
+    return found
+
+
+def _workspace_in_projects(folder: str, needles: list[str]) -> bool:
+    """The folder is a project, sits inside one, or was a project's worktree (`<project>-*`) that is gone now."""
+    low = folder.lower()
+    return any(low == n or low.startswith(n + "/") or (low.startswith(n + "-") and not os.path.exists(folder))
+               for n in needles)
+
+
 def agy_transcript_files(agy_dirs: Iterable[Path], projects: Iterable[Path],
                          unreadable: list[Path] | None = None) -> list[File]:
-    """Antigravity transcripts under `<agy_dir>/brain/<id>/.system_generated/logs/transcript.jsonl` matching `projects`."""
+    """Antigravity transcripts under `<agy_dir>/brain/<id>/.system_generated/logs/transcript.jsonl` of `projects`:
+ by the workspace Antigravity recorded, or by the text when it recorded none (another project's conversation may well
+ name ours, e.g. to read a Skill)."""
     project_list = list(projects)
+    needles = _normalized_project_needles(project_list)
     found: list[tuple[float, File]] = []
     for agy_dir in agy_dirs:
         brain = Path(agy_dir) / "brain"
+        workspaces = _agy_workspaces(Path(agy_dir))
         for conv in _listing(brain, unreadable):
             log_file = conv / ".system_generated" / "logs" / "transcript.jsonl"
             try:
                 if not log_file.is_file():
                     continue
                 stamp = log_file.stat().st_mtime
-                text = log_file.read_text(encoding="utf-8", errors="replace")
+                known = workspaces.get(conv.name)
+                text = "" if known else log_file.read_text(encoding="utf-8", errors="replace")
             except FileNotFoundError:
                 continue
             except OSError:
                 if unreadable is not None:
                     unreadable.append(log_file)
                 continue
-            if transcript_matches_projects(text, project_list):
+            if (any(_workspace_in_projects(f, needles) for f in known) if known
+                    else transcript_matches_projects(text, project_list)):
                 found.append((stamp, (conv.name, "Antigravity", log_file)))
     found.sort(key=lambda item: (item[0], str(item[1][2])))
     return [file for _, file in found]
@@ -201,18 +274,26 @@ def transcript_files(config_dirs: Iterable[Path], projects: Iterable[Path],
 
  A folder or file that cannot be read is skipped and added to `unreadable`."""
     found: list[tuple[float, File]] = []
-    for config in config_dirs:
+    seen_files: set[str] = set()
+    for config in _dedupe_paths(config_dirs):
         for project in projects:
             folder = Path(config) / "projects" / project_key(project)
             for main in _listing(folder, unreadable):
                 if main.suffix != ".jsonl" or (stamp := _mtime(main, unreadable)) is None:
                     continue
-                found.append((stamp, (main.stem, "主體", main)))
+                main_key = str(main.resolve()).casefold()
+                if main_key not in seen_files:
+                    seen_files.add(main_key)
+                    found.append((stamp, (main.stem, "主體", main)))
                 for agent in _listing(folder / main.stem / "subagents", unreadable):
                     if not (agent.name.startswith("agent-") and agent.suffix == ".jsonl"):
                         continue
                     if (stamp := _mtime(agent, unreadable)) is None:
                         continue
+                    agent_key = str(agent.resolve()).casefold()
+                    if agent_key in seen_files:
+                        continue
+                    seen_files.add(agent_key)
                     label = agent.stem
                     meta = agent.with_suffix(".meta.json")
                     try:

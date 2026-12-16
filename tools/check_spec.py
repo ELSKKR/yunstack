@@ -57,6 +57,7 @@ CONDITION_FORMAT = (
 )
 CONSTRAINT_FORMAT = "（規格格式：「CON-001：系統 MUST／MUST NOT［內容］，因為［原因］」）"
 PROOF_FILE = "proof.md"
+STAMP = "程式版本"  # code version (tree of non-evidence files) the evidence was made on
 POST_MERGE_MARK = "合併後驗證"  # 情境 verified on main by main session after merge (not user)
 SKIPPED_TEST_RE = re.compile(r"\bskipped\s*=\s*[1-9]\d*|\b[1-9]\d*\s+skipped\b", re.I)
 CODE_SUFFIXES = frozenset({
@@ -723,8 +724,29 @@ def mask_paths(text: str) -> str:
     return text
 
 
-def collect_proof(spec_dir: Path | str, project_root: Path | str) -> list[tuple[str, str, int]]:
+def _code_version(root: Path) -> str | None:
+    """The tree id evidence is stamped with; None in CI (it runs the checks itself) or outside a git work tree."""
+    if os.environ.get("CI") or not _inside_work_tree(root):
+        return None
+    try:
+        return verification_tree_id(root)
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
+def _exempt(body: str) -> bool:
+    return any(proof_item(body, name) is not None for name in ("待人工驗收", "未驗證", POST_MERGE_MARK))
+
+
+def _stamped(body: str, tree: str) -> str:
+    return f"\n- {STAMP}：{tree}\n" + body.lstrip("\n")
+
+
+def collect_proof(spec_dir: Path | str, project_root: Path | str, stamp_manual: bool = True) -> list[tuple[str, str, int]]:
     """Run every `指令：` condition and write its proof.md entry; returns (FR/NFR number, command, exit code).
+
+ Entries get the code version they ran on; with stamp_manual, hand-written 情境 evidence without one gets it too
+ (run --collect right after making it). evidence_freshness passes False so old manual evidence is never re-stamped.
 
  Raises ValueError, before running anything, when a condition has no FR/NFR number (a pre-spec).
  """
@@ -736,6 +758,8 @@ def collect_proof(spec_dir: Path | str, project_root: Path | str) -> list[tuple[
     proof = spec_path / PROOF_FILE
     before, entries = parse_proof(read_text(proof)) if proof.exists() else ("# 證據（proof）\n\n", {})
     results = []
+    tree = _code_version(Path(project_root))
+    stamp = f"- {STAMP}：{tree}\n" if tree else ""
     ran: dict[str, tuple[int, str, str]] = {}  # command -> (exit code, masked tail, first number)
     for condition in conditions:
         command = condition_command(condition)
@@ -751,14 +775,64 @@ def collect_proof(spec_dir: Path | str, project_root: Path | str) -> list[tuple[
             tail = mask_paths(tail)
             ran[command] = (code, tail, number)
         fence = "~~~" if "```" in tail else "```"
-        body = f"\n- 指令：`{command}`\n- 結束碼：{code}\n{shared}- 輸出末段：\n\n{fence}text\n{tail}\n{fence}\n"
+        body = f"\n{stamp}- 指令：`{command}`\n- 結束碼：{code}\n{shared}- 輸出末段：\n\n{fence}text\n{tail}\n{fence}\n"
         entries[number] = (f"## {first_line(condition)}", body)
         results.append((number, command, code))
+    for condition in conditions:
+        number = condition_id(condition)
+        if tree and stamp_manual and condition_command(condition) is None and number in entries:
+            heading, body = entries[number]
+            if body.strip() and not _exempt(body) and proof_item(body, STAMP) is None:
+                entries[number] = (heading, _stamped(body, tree))
     order = {condition_id(condition): index for index, condition in enumerate(conditions)}
     ordered = sorted(entries.items(), key=lambda item: order.get(item[0], len(order)))  # spec order; stray entries last
     text = before + "".join(heading + body.rstrip() + "\n\n" for _, (heading, body) in ordered)
     proof.write_text(text.rstrip() + "\n", encoding="utf-8")
     return results
+
+
+def evidence_freshness(spec_dir: Path | str, project_root: Path | str) -> tuple[list[str], list[str]]:
+    """Before review: rerun every command condition when any command evidence is missing or from other code,
+ and report 情境 evidence that is unstamped or from other code. Returns (rerun numbers, problems).
+ An unreadable file or an unnumbered condition returns nothing: check() reports those itself."""
+    try:
+        return _evidence_freshness(Path(spec_dir), Path(project_root))
+    except ValueError:  # UnreadableFile is one
+        return [], []
+    except OSError as exc:  # e.g. a read-only proof.md
+        return [], [f"證據過期但重跑後更新不了 {PROOF_FILE}：{exc}"]
+
+
+def _evidence_freshness(spec_dir: Path, project_root: Path) -> tuple[list[str], list[str]]:
+    spec_path, root = Path(spec_dir), Path(project_root)
+    proof = spec_path / PROOF_FILE
+    tree = _code_version(root)
+    if tree is None or not (spec_path / "spec.md").is_file():
+        return [], []
+    conditions = spec_conditions(spec_path)
+    _, entries = parse_proof(read_text(proof)) if proof.exists() else ("", {})
+    if not any(proof_item(body, STAMP) is not None for _, body in entries.values()):
+        return [], []  # evidence from before versions were stamped: --collect starts tracking
+    commands = [c for c in conditions if condition_command(c) is not None]
+    refreshed: list[str] = []
+    if any(proof_item(entries.get(condition_id(c), ("", ""))[1], STAMP) != tree for c in commands):
+        refreshed = [number for number, _, _ in collect_proof(spec_path, root, stamp_manual=False)]
+        _, entries = parse_proof(read_text(proof))
+    problems = []
+    for condition in conditions:
+        number = condition_id(condition)
+        if condition_command(condition) is not None or number not in entries:
+            continue
+        body = entries[number][1]
+        if not body.strip() or _exempt(body):
+            continue
+        version = proof_item(body, STAMP)
+        if version is None:
+            problems.append(f"{number} 的情境證據沒記程式版本：確認是用目前程式做的，就跑 --collect 補上")
+        elif version != tree:
+            problems.append(f"{number} 的情境證據是程式改動前做的，要重做：重做後刪掉「{STAMP}」那行再跑 --collect，"
+                            "或改標「待人工驗收」")
+    return refreshed, problems
 
 
 def _check_lite(
@@ -856,8 +930,8 @@ def _check_lite(
 def _citing_text(name: str, text: str) -> str:
     """The part of an evidence file that cites commits. review.md cites them in its headings and prose and in the
  處理 column (已修 <commit>); the other columns describe a finding and may quote any hex (UUIDs, addresses)."""
-    if name != REVIEW_FILE:
-        return text
+    if name != REVIEW_FILE:  # the code-version stamp is a tree id, not a cited commit
+        return re.sub(rf"^[ \t]*-[ \t]*{STAMP}[ \t]*[：:].*$", "", text, flags=re.M)
     findings, _ = review_findings(text)
     prose = [line for line in text.splitlines() if not line.lstrip().startswith("|")]
     return "\n".join([*prose, *(row["處理"] for row in findings)])
@@ -954,6 +1028,10 @@ def _names_doc(command: str, doc: str) -> bool:
     return re.search(r"(?<![\w./~-])" + re.escape(doc.rstrip("/")) + tail, command) is not None
 
 
+PARSE_WORDS = ("解析", "剖析", "語法", "parse")  # conditions that read input themselves
+LIMIT_WORDS = ("不支援", "已知限制")
+
+
 def _pre_reminders(spec_path: Path, conditions: list[str], config: dict[str, Any], root: Path) -> list[str]:
     """ reminders before work starts; they never fail the check.
  more than MAX_CONDITIONS conditions, or two or more whole-suite commands.
@@ -978,6 +1056,11 @@ def _pre_reminders(spec_path: Path, conditions: list[str], config: dict[str, Any
         if docs:
             found.append(f"{number} 的指令點名工作流文件 {'、'.join(docs)}（git.workflow_docs，分支上不准改）："
                          "改成合併後的「情境：」")
+    spec_text = read_text(spec_path / "spec.md")
+    parsing = [number for number, condition, _ in numbered if any(word in condition for word in PARSE_WORDS)]
+    if parsing and not any(word in spec_text for word in LIMIT_WORDS):
+        found.append(f"{'、'.join(parsing)} 要自己解析輸入，規格卻沒寫不支援哪些（已知限制）："
+                     "加一條 CON 列出支援範圍與不支援的，免得審查逐輪補例外")
     doc_name = config["workspace"]["decisions_doc"]
     try:
         doc_text = read_text(root / doc_name)
@@ -1148,7 +1231,12 @@ def main() -> None:
     except (OSError, ValueError) as exc:
         print(f"[FAIL] {exc}")
         sys.exit(1)
-    found = check(spec_target, config=cfg, stage=stage)
+    found = []
+    if stage == "post":
+        refreshed, found = evidence_freshness(spec_target, spec_target.parent.parent)
+        if refreshed:
+            print(f"[INFO] 程式在證據之後改過，已自動重跑指令證據：{'、'.join(refreshed)}")
+    found += check(spec_target, config=cfg, stage=stage)
     for warning in warnings(spec_target, config=cfg, stage=stage):
         print("[WARN] " + warning)
     for problem in found:

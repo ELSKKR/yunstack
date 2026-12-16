@@ -136,6 +136,7 @@ def blocked(payload: dict[str, Any], project: Path, spec: str, blackbox: Blackbo
 def main() -> None:
     try:
         sys.stderr.reconfigure(encoding="utf-8")
+        sys.stdin.reconfigure(encoding="utf-8")  # the hook JSON is UTF-8, not the locale code page
     except AttributeError:
         pass
     note = ""

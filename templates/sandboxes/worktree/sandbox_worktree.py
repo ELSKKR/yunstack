@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import ctypes
 import fnmatch
+import json
 import os
 import re
 import shutil
@@ -22,9 +23,12 @@ import socket
 import stat
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+CLONE_MARKER_NAME = "yunstack-sandbox-clone.json"
+VALID_MODES = ("worktree", "clone")
 
 
 def free_port() -> int:
@@ -163,42 +167,176 @@ def _force_rmtree(target: Path) -> None:
         shutil.rmtree(target, onerror=_on_error)
 
 
-def _cleanup_failed_create(root: Path, path: Path, branch: str) -> None:
-    """Undo a partially created worktree and branch when a post-add step fails."""
+def _cleanup_failed_create(root: Path, path: Path, branch: str, *, mode: str = "worktree") -> None:
+    """Undo a partially created worktree/clone and branch when a post-add step fails."""
     if path.exists():
         _make_writable(path)
-        try:
-            git(root, "worktree", "remove", "--force", str(path))
-        except RuntimeError:
-            pass
+        if mode == "worktree":
+            try:
+                git(root, "worktree", "remove", "--force", str(path))
+            except RuntimeError:
+                pass
         if path.exists():
             try:
                 _force_rmtree(path)
             except OSError:
                 pass
-    try:
-        git(root, "worktree", "prune")
-    except RuntimeError:
-        pass
-    try:
-        git(root, "branch", "-D", branch)
-    except RuntimeError:
-        pass
+    if mode == "worktree":
+        try:
+            git(root, "worktree", "prune")
+        except RuntimeError:
+            pass
+        try:
+            git(root, "branch", "-D", branch)
+        except RuntimeError:
+            pass
 
 
-def create(cwd: Path, name: str, base: str = "HEAD", blackbox_spec: str | None = None) -> dict[str, str]:
-    root = Path(git(cwd, "rev-parse", "--show-toplevel"))
+def _resolve_mode(mode: str | None, engine: str | None) -> str:
+    if mode is not None:
+        if mode not in VALID_MODES:
+            raise RuntimeError(f"不支援的工作區模式 {mode!r}（允許：{', '.join(VALID_MODES)}）")
+        return mode
+    if engine and engine.strip().lower() == "antigravity":
+        return "clone"
+    return "worktree"
+
+
+def _clone_marker_path(target: Path) -> Path:
+    return target / ".git" / CLONE_MARKER_NAME
+
+
+def _is_managed_clone(main: Path, target: Path) -> bool:
+    """True only when `target` is a standalone clone inside `<main>-sandboxes` stamped for `main`."""
+    resolved_main = main.resolve()
+    resolved_target = target.resolve()
+    sandbox_parent = (resolved_main.parent / f"{resolved_main.name}-sandboxes").resolve()
+    try:
+        resolved_target.relative_to(sandbox_parent)
+    except ValueError:
+        return False
+    if resolved_target == sandbox_parent or not (resolved_target / ".git").is_dir():
+        return False
+    marker = _clone_marker_path(resolved_target)
+    if not marker.is_file():
+        return False
+    try:
+        meta = json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(meta, dict) or meta.get("managed") is not True or meta.get("mode") != "clone":
+        return False
+    recorded_main = meta.get("main_repo")
+    return isinstance(recorded_main, str) and Path(recorded_main).resolve() == resolved_main
+
+
+def _create_standalone_clone(root: Path, path: Path, branch: str, base: str, name: str) -> None:
+    if path.exists():
+        raise RuntimeError(f"目標完整複本資料夾已存在：{path}")
+    base_sha = git(root, "rev-parse", "--verify", f"{base}^{{commit}}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        cloned = subprocess.run(
+            ["git", "clone", "--no-hardlinks", "--quiet", str(root), str(path)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+        )
+        if cloned.returncode != 0:
+            if path.exists():
+                _force_rmtree(path)
+            # Fallback for restricted sandboxes where local `git-upload-pack` transport is blocked
+            with tempfile.TemporaryDirectory(prefix="yunstack-bundle-") as btmp:
+                bundle = Path(btmp) / "repo.bundle"
+                git(root, "bundle", "create", str(bundle), "--all")
+                path.mkdir(parents=True, exist_ok=True)
+                git(path, "init", "-q")
+                git(path, "remote", "add", "origin", str(root.resolve()))
+                git(path, "bundle", "unbundle", str(bundle))
+        git(path, "checkout", "-q", "-b", branch, base_sha)
+        # Propagate local git user identity if configured in main repo so clone can commit immediately
+        for key in ("user.name", "user.email"):
+            probe = subprocess.run(["git", "-C", str(root), "config", "--get", key], capture_output=True, text=True, encoding="utf-8")
+            if probe.returncode == 0 and probe.stdout.strip():
+                git(path, "config", key, probe.stdout.strip())
+        marker_data = {
+            "managed": True,
+            "mode": "clone",
+            "main_repo": str(root.resolve()),
+            "name": name,
+            "branch": branch,
+        }
+        _clone_marker_path(path).write_text(json.dumps(marker_data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    except Exception:
+        _cleanup_failed_create(root, path, branch, mode="clone")
+        raise
+
+
+def fetch_clone(cwd: Path, path: str, branch: str | None = None, force: bool = False) -> tuple[str, str]:
+    """Fetch committed branch changes from a managed standalone clone back into the main repository."""
+    main = _registered(cwd)[0]
+    target = Path(path).resolve()
+    if not _is_managed_clone(main, target):
+        raise RuntimeError(f"{target} 不是這個專案受管的完整複本工作區，不執行 fetch")
+    branch_name = branch or git(target, "rev-parse", "--abbrev-ref", "HEAD")
+    if not branch_name or branch_name == "HEAD":
+        raise RuntimeError(f"{target} 目前不在任何具名分支上（detached HEAD），請加 --branch 指定")
+    target_sha = git(target, "rev-parse", "--verify", f"refs/heads/{branch_name}^{{commit}}")
+    refspec = f"{'+' if force else ''}refs/heads/{branch_name}:refs/heads/{branch_name}"
+    res = subprocess.run(
+        ["git", "-C", str(main), "fetch", str(target), refspec],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    if res.returncode != 0:
+        if "could not read from remote repository" in (res.stderr or "").lower():
+            # Sandbox-safe bundle fallback when local upload-pack is blocked
+            with tempfile.TemporaryDirectory(prefix="yunstack-fetch-") as btmp:
+                bundle = Path(btmp) / "branch.bundle"
+                git(target, "bundle", "create", str(bundle), f"refs/heads/{branch_name}")
+                git(main, "bundle", "unbundle", str(bundle))
+                existing = subprocess.run(
+                    ["git", "-C", str(main), "rev-parse", "--verify", "--quiet", f"refs/heads/{branch_name}"],
+                    capture_output=True, text=True, encoding="utf-8",
+                )
+                if existing.returncode == 0 and not force:
+                    old_sha = existing.stdout.strip()
+                    anc = subprocess.run(
+                        ["git", "-C", str(main), "merge-base", "--is-ancestor", old_sha, target_sha],
+                        capture_output=True, text=True, encoding="utf-8",
+                    )
+                    if anc.returncode != 0:
+                        raise RuntimeError(f"主專案分支 {branch_name} 非快轉更新（加 --force 覆寫）")
+                git(main, "update-ref", f"refs/heads/{branch_name}", target_sha)
+        else:
+            raise RuntimeError((res.stderr or res.stdout).strip() or f"git fetch {branch_name} 失敗")
+    return branch_name, target_sha
+
+
+def create(
+    cwd: Path,
+    name: str,
+    base: str = "HEAD",
+    blackbox_spec: str | None = None,
+    *,
+    mode: str | None = None,
+    engine: str | None = None,
+    branch_name: str | None = None,
+) -> dict[str, str]:
+    root = _registered(cwd)[0]
+    effective_mode = _resolve_mode(mode, engine)
     path = root.parent / f"{root.name}-sandboxes" / name
-    branch = f"sandbox/{name}"
+    branch = branch_name or f"sandbox/{name}"
     if blackbox_spec is not None:
         _blackbox_spec_dir(path, blackbox_spec)
-    git(root, "worktree", "add", "-q", "-b", branch, str(path), base)
+    base_sha = git(cwd, "rev-parse", "--verify", f"{base}^{{commit}}")
+    if effective_mode == "clone":
+        _create_standalone_clone(root, path, branch, base_sha, name)
+    else:
+        git(root, "worktree", "add", "-q", "-b", branch, str(path), base_sha)
     try:
-        info = {"path": str(path), "branch": branch, "port": str(free_port())}
+        info = {"path": str(path), "branch": branch, "port": str(free_port()), "mode": effective_mode}
         if blackbox_spec is not None:
             info["hidden"] = ",".join(hide_blackbox_files(path, blackbox_spec))
     except Exception:
-        _cleanup_failed_create(root, path, branch)
+        _cleanup_failed_create(root, path, branch, mode=effective_mode)
         raise
     return info
 
@@ -225,15 +363,22 @@ def _is_locked(cwd: Path, target: Path) -> bool:
 
 
 def remove(cwd: Path, path: str) -> list[str]:
-    """Remove one linked worktree; returns what is still there (empty = removed). Nothing is touched before the
-    target is known to be a linked worktree: run from inside one, --show-toplevel names that worktree, not the
-    main folder (review round 1 #4)."""
+    """Remove one linked worktree or managed standalone clone; returns what is still there (empty = removed).
+
+    Refuses the main repository and any unmanaged external folder before touching any file or permission."""
     main, *linked = _registered(cwd)
     target = Path(path).resolve()
     if target == main:
-        raise RuntimeError(f"{target} 是主資料夾，不是另開的 worktree：不移除")
+        raise RuntimeError(f"{target} 是主資料夾，不是另開的工作區：不移除")
     if target not in linked:
-        raise RuntimeError(f"{target} 不是這個專案登記的 worktree（git worktree list 看得到的才移除）")
+        if _is_managed_clone(main, target):
+            reason = ""
+            try:
+                _force_rmtree(target)
+            except OSError as exc:
+                reason = f"（刪除完整複本殘留目錄失敗：{exc}）"
+            return [f"資料夾還在：{target}{reason}"] if target.exists() else []
+        raise RuntimeError(f"{target} 不是這個專案登記的 worktree 或受管完整複本工作區：不移除")
     locked = _is_locked(main, target)
     _make_writable(target)
     reason = ""
@@ -267,15 +412,30 @@ def _name(value: str) -> str:
 def main(argv: list[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(encoding="utf-8")  # Chinese messages stay readable when a Windows parent reads the pipe
-    parser = argparse.ArgumentParser(description="每個 agent 一個獨立的 git worktree")
+    parser = argparse.ArgumentParser(description="每個 agent 一個獨立的 git worktree 或完整複本（clone）")
     sub = parser.add_subparsers(dest="action", required=True)
     make = sub.add_parser("create")
     make.add_argument("name", type=_name)
     make.add_argument("--base", default="HEAD", help="從這個 commit 開（預設 HEAD）")
+    make.add_argument("--branch", help="指定新建分支名（預設 sandbox/<name>）")
+    make.add_argument("--mode", choices=VALID_MODES, help="工作區模式：worktree（預設）或 clone（獨立完整複本）")
+    make.add_argument("--engine", help="依引擎自動選擇模式：antigravity 用 clone，claude 用 worktree")
     make.add_argument("--blackbox-spec", help="結果驗收規格路徑（例 specs/005-demo）：移除工作區裡 review.blackbox.hidden_files")
-    drop = sub.add_parser("remove", help="移除一個 worktree：資料夾與 git 登記都沒了才報成功")
+    pull = sub.add_parser("fetch", help="將受管完整複本（clone）的分支提交帶回主專案")
+    pull.add_argument("path")
+    pull.add_argument("--branch", help="要帶回的分支名（預設該完整複本目前 HEAD 分支）")
+    pull.add_argument("--force", action="store_true", help="允許非快轉覆寫主專案同名分支")
+    drop = sub.add_parser("remove", help="移除一個 worktree 或受管完整複本：確認徹底清除才報成功")
     drop.add_argument("path")
     args = parser.parse_args(argv)
+    if args.action == "fetch":
+        try:
+            branch, sha = fetch_clone(Path.cwd(), args.path, branch=args.branch, force=args.force)
+        except RuntimeError as exc:
+            print(f"[FAIL] {exc}", file=sys.stderr)
+            return 1
+        print(f"[OK] 已將分支 {branch}（{sha[:12]}）帶回主專案")
+        return 0
     if args.action == "remove":
         try:
             left = remove(Path.cwd(), args.path)
@@ -288,7 +448,15 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[OK] 已移除 {Path(args.path).resolve()}（資料夾與 git 登記都沒了）")
         return 0
     try:
-        info = create(Path.cwd(), args.name, args.base, blackbox_spec=args.blackbox_spec)
+        info = create(
+            Path.cwd(),
+            args.name,
+            args.base,
+            blackbox_spec=args.blackbox_spec,
+            mode=args.mode,
+            engine=args.engine,
+            branch_name=args.branch,
+        )
     except RuntimeError as exc:
         print(exc, file=sys.stderr)
         return 1

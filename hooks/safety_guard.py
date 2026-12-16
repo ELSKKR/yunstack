@@ -24,6 +24,10 @@ unknown mode counts as sleep; a crash blocks.
 
 Usage (wired in .claude/settings.json, see templates/verification/claude-settings.json):
  python hooks/safety_guard.py # reads the hook's JSON input on stdin
+
+Known limitations (管線防呆已知限制與邊界原則):
+- 管線結束碼防呆涵蓋常見管線、`|&`、子殼層 `( ... )` 與 Bash 群組 `{ ...; }`，但不涵蓋少見殼層語法（例如 Bash 程序替換 `>(...)`／`<(...)` 與 PowerShell 區塊 `{ }` 接管線截斷）。
+- 邊界原則：本 hook 維持零相依輕量守門定位，不再為少見殼層語法追加自寫完整剖析器（詳見 `templates/verification/README.md`）。
 """
 from __future__ import annotations
 
@@ -1059,6 +1063,7 @@ def main() -> None:
     try:
         sys.stdout.reconfigure(encoding="utf-8")
         sys.stderr.reconfigure(encoding="utf-8")
+        sys.stdin.reconfigure(encoding="utf-8")  # the hook JSON is UTF-8, not the locale code page
     except AttributeError:
         pass
     notes: list[str] = []

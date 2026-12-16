@@ -580,9 +580,13 @@ class Project:
         self.cfg_path = self.yun / "workflow.yaml"
         self.roles_path = self.yun / "roles.yaml"
         self.lock = threading.Lock()
-        self.setup = setup and not self.cfg_path.is_file()
-        self.setup_text: str | None = "preset: personal-app\n" if self.setup else None
-        if not self.setup and not self.cfg_path.is_file():
+        self.setup = setup  # Done writes and closes the panel; bootstrap may have written workflow.yaml already
+        self.fresh = not self.cfg_path.is_file()
+        self.opened_version = self.version()
+        self.setup_text: str | None = None
+        if setup:
+            self.setup_text = "preset: personal-app\n" if self.fresh else self.cfg_path.read_text(encoding="utf-8")
+        if not setup and self.fresh:
             raise PanelError(f"{self.cfg_path} 不存在：這個資料夾還沒有 yunstack 設定，先跑 setup（--setup）")
         self.recommendations = load_recommendations(self.root / RECOMMEND_REL)
         self.setup_roles: str | None = None
@@ -640,7 +644,7 @@ class Project:
                             "broken": preset_problem(name),
                             "overridden": builtin and (preset_files() / f"{name}.yaml").is_file()})
         return {
-            "lang": lang, "name": self.root.name, "project": str(self.root), "setup": self.setup,
+            "lang": lang, "name": self.root.name, "project": str(self.root), "setup": self.setup, "fresh": self.fresh,
             "target": {"preset": target.preset, "base": None if target.preset is None else
                        str(wc.parse_yaml_text(text).get("base") or target.preset)},
             "preset": merged.get("preset"), "version": self.version(),
@@ -746,7 +750,7 @@ class Project:
             if errors:
                 return 400, {"errors": field_errors(errors, [*changes, *(adopt or [])])}
             loosened = loosened_rules(old_cfg, new_cfg)
-            if loosened and not confirm_loosen and not self.setup:  # setup has no old setting to loosen
+            if loosened and not confirm_loosen and not self.fresh:  # a new project has no old setting to loosen
                 return 409, {"loosen": loosened}
             if self.setup and target.preset is None:
                 self.setup_text = text
@@ -801,12 +805,18 @@ class Project:
     def finish_setup(self) -> list[str]:
         """Write what the panel collected during setup; returns 'path: value' lines to tell the user."""
         with self.lock:
-            text = self.setup_text or "preset: personal-app\n"
+            if not self.setup or self.setup_text is None:
+                raise PanelError("面板不是用 --setup 開的，或已經按過「完成」")
+            if self.version() != self.opened_version:
+                raise PanelError("workflow.yaml 或 roles.yaml 在面板開著時被別人改過，沒有寫入；關掉面板重開一次")
+            text = self.setup_text
             roles_text = self.setup_roles or self.roles_text()
             errors = wc.validate_config(Target(self).merged(text)) + wc.validate_roles(wc.parse_yaml_text(roles_text))
             if errors:
                 raise PanelError("；".join(errors))
             self.yun.mkdir(parents=True, exist_ok=True)
+            if not self.fresh:
+                self.backup()
             atomic_write(self.cfg_path, text)
             if not self.roles_path.is_file() or roles_text != self.roles_path.read_text(encoding="utf-8"):
                 atomic_write(self.roles_path, roles_text)
@@ -1098,7 +1108,8 @@ def apply_settings(
     runner=None,
 ) -> list[str]:
     """Apply settings non-interactively without starting an HTTP server or opening a browser."""
-    project = Project(root, setup=setup)
+    # --setup --apply on a project that has settings is a plain apply
+    project = Project(root, setup=setup and not (Path(root) / ".yunstack" / "workflow.yaml").is_file())
     combined: dict[str, Any] = {}
     if preset is not None:
         combined["preset"] = preset
@@ -1161,7 +1172,7 @@ def main(argv: list[str] | None = None) -> int:
             pass
     parser = argparse.ArgumentParser(description="yunstack 設定面板")
     parser.add_argument("--project", default=".", help="目標專案資料夾（預設目前資料夾）")
-    parser.add_argument("--setup", action="store_true", help="setup：專案還沒有設定時，在面板選值，按「完成」才寫檔並關閉")
+    parser.add_argument("--setup", action="store_true", help="setup：在面板選值（已有的設定與推薦值會先填好），按「完成」才寫檔並關閉")
     parser.add_argument("--no-browser", action="store_true", help="不自動打開瀏覽器，只印網址")
     parser.add_argument("--apply", action="store_true", help="無瀏覽器／無人值守模式：直接套用選值並寫入設定檔，不開瀏覽器")
     parser.add_argument("--preset", default=None, help="搭配 --apply 指定 preset")
@@ -1206,7 +1217,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         project = Project(project_dir, setup=args.setup)
-    except PanelError as exc:
+    except EXPECTED_ERRORS as exc:
         print(f"[FAIL] {exc}", file=sys.stderr)
         return 1
     done = threading.Event()

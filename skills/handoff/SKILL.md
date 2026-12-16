@@ -23,7 +23,7 @@ description: 主 session 換手與安全暫停：把進行中的狀態寫進 sta
 ## 完成條件
 
 1. `.yunstack/state.json` 已更新：里程碑基準、模式與排程叫醒時間（額度要等時一定要填，避免 App 關掉後排程失效）、sleep 時的合約（set-mode）、規格相依與推定、進行中子 session 的位址與分支、已改成白話的待問清單、下一棒第一步。
-2. 指令：`python <yunstack>/tools/state_ctl.py handoff` 通過，產生 `HANDOFF.md`（會先驗證狀態檔）。
+2. 指令：`python <yunstack>/tools/state_ctl.py handoff` 通過，產生 `HANDOFF.md`（會先驗證狀態檔，並自動查開啟中 PR 的 CI 結果寫進去）；有 `[FAIL]` 時先處理，或寫進下一棒第一步。
 3. 指令：`<平台> rotate` 起新主；新主先巡檢全部子 session 確認現場狀態，再回「已接管」。
 4. 新主回「已接管」後舊主才退出，避免交接失敗時無人接手：herdr 用 `<平台> takeover <新主位址>` 結束碼 0；subagent、none 由使用者轉告。
 5. 只是要等（額度、關機），不換人時，做完第 1、2 點就停。

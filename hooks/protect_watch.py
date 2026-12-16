@@ -64,6 +64,7 @@ def report(lines: list[str]) -> str:
 def main() -> None:
     try:
         sys.stdout.reconfigure(encoding="utf-8")
+        sys.stdin.reconfigure(encoding="utf-8")  # the hook JSON is UTF-8, not the locale code page
     except AttributeError:
         pass
     payload = json.loads(sys.stdin.read() or "{}")

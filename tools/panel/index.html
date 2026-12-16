@@ -760,7 +760,7 @@ const EN = {
   "完成": "Done", "設定分頁": "Settings pages", "設定詳細": "Setting details", "深色": "Dark", "淺色": "Light",
   "深色模式": "Dark mode", "專案：": "Project: ", "開始": "Start", "確認切換": "Switch", "取消": "Cancel",
   "（沒設）": "(not set)", "（沒有）": "(none)", "開": "On", "關": "Off", "{n} 項": "{n} items", "{n} 條": "{n} rules",
-  "{n} 項標慢": "{n} marked slow", "沒有未存的改動": "No unsaved changes", "{n} 項還沒存（Ctrl+S 存檔）": "{n} unsaved (Ctrl+S saves)",
+  "{n} 項標慢": "{n} marked slow", "沒有未存的改動": "No unsaved changes", "{n} 項按「完成」時寫入": "{n} changes are written when you press Done", "{n} 項還沒存（Ctrl+S 存檔）": "{n} unsaved (Ctrl+S saves)",
   "存檔（{n} 項）": "Save ({n})", "{n} 項未存": "{n} unsaved", "存檔被擋下：": "Not saved: ", "存檔中…": "Saving…",
   "已存檔，花 {s} 秒": "Saved in {s} s", "沒有存：{n} 個問題": "Not saved: {n} problems", "已放棄未存的改動": "Unsaved changes discarded",
   "preset：": "preset: ", "推薦": "Recommended", "理由：": "Why: ", "目前就是推薦前的值（{v}）": "Already the earlier value ({v})",
@@ -923,7 +923,7 @@ function statusOf(item) {
 /* ---------- 左側分頁 ---------- */
 function pages() {
   const list = state.sections.map((section) => ({ id: section.id, title: section.title, items: section.items }));
-  if (state.setup) { list.unshift({ id: "start", title: T("開始"), items: [] }); }
+  if (state.fresh) { list.unshift({ id: "start", title: T("開始"), items: [] }); }
   return list;
 }
 function renderSteps() {
@@ -1977,7 +1977,7 @@ function refreshStatus() {
   markSelection();
   refreshDetailStatus();
   const setupMode = state.setup;
-  $("dirty-count").textContent = dirtyTotal ? T("{n} 項還沒存（Ctrl+S 存檔）", { n: dirtyTotal }) : setupMode ? "" : T("沒有未存的改動");
+  $("dirty-count").textContent = dirtyTotal ? T(setupMode ? "{n} 項按「完成」時寫入" : "{n} 項還沒存（Ctrl+S 存檔）", { n: dirtyTotal }) : setupMode ? "" : T("沒有未存的改動");
   $("save").disabled = !setupMode && dirtyTotal === 0;
   $("discard").disabled = dirtyTotal === 0;
   $("save").textContent = setupMode ? T("完成") : dirtyTotal ? T("存檔（{n} 項）", { n: dirtyTotal }) : T("存檔");
@@ -2094,7 +2094,7 @@ async function save(confirmLoosen) {
   const body = { changes: edits, version: state.version, confirm_loosen: Boolean(confirmLoosen) };
   if (PRESET_TARGET) { body.preset_target = PRESET_TARGET; }
   const result = await api("/api/save", body);
-  if (handleSaveProblems(result, () => save(true))) { refreshStatus(); return false; }
+  if (handleSaveProblems(result, async () => { if (await save(true) && state.setup) { await finishSetup(); } })) { refreshStatus(); return false; }
   edits = {};
   errors = {};
   await load();

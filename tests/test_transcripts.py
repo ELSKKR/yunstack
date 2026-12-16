@@ -8,7 +8,7 @@ import io
 from pathlib import Path
 from unittest import mock
 
-from tools.transcripts import main, project_key, read_records, transcript_files
+from tools.transcripts import agy_transcript_files, main, project_key, read_records, transcript_files
 
 
 def write_jsonl(path: Path, records: list, mtime: int | None = None) -> None:
@@ -166,6 +166,41 @@ class TestAntigravityCli(unittest.TestCase):
             self.assertIn("| conv-1 | Antigravity | 1 | 2026-12-01T03:30:00Z | 2026-12-01T03:30:00Z |", text_since)
 
 
+class TestAgyWorkspace(unittest.TestCase):
+    """Antigravity records each conversation's workspace; that decides the project, not a path the text mentions."""
+
+    def test_workspace_decides_and_text_only_counts_without_one(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            project, other = base / "proj", base / "other"
+            project.mkdir()
+            other.mkdir()
+            agy = base / "agy"
+            spaces = {
+                "reads-our-skill": [other.as_uri()],
+                "ours-relative-task": [project.as_uri()],
+                "ours-subfolder": [(project / "my dir").as_uri()],
+                "removed-worktree": [(base / "proj-011").as_uri()],
+                "removed-other": [(base / "projector").as_uri()],
+                "no-workspace": [],
+            }
+            for number, name in enumerate([*spaces, "not-listed"]):
+                text = "請讀 specs/001/task.md" if name == "ours-relative-task" else f"see {project.as_posix()}/skills/x.md"
+                write_jsonl(agy / "brain" / name / ".system_generated" / "logs" / "transcript.jsonl",
+                            [{"step_index": 0, "type": "USER_INPUT", "content": text}], mtime=1000 + number)
+            meta = agy / "cache" / "conversation_metadata.json"
+            meta.parent.mkdir(parents=True)
+            meta.write_text(json.dumps({"conversations": {
+                name: {"summary": {"WorkspaceURIs": uris}} for name, uris in spaces.items()}}), encoding="utf-8")
+            expected = ["ours-relative-task", "ours-subfolder", "removed-worktree", "no-workspace", "not-listed"]
+            self.assertEqual([sid for sid, _, _ in agy_transcript_files([agy], [project])], expected)
+
+            for broken in ("{not json", "[]", '{"conversations": []}',
+                           '{"conversations": {"reads-our-skill": 3, "ours-subfolder": {"summary": {"WorkspaceURIs": [5]}}}}'):
+                meta.write_text(broken, encoding="utf-8")  # falls back to the text, never crashes
+                self.assertIn("ours-subfolder", [sid for sid, _, _ in agy_transcript_files([agy], [project])], broken)
+
+
 class TestDirectCliExecution(unittest.TestCase):
     def test_transcripts_direct_cli_help_runs_without_pythonpath(self):
         import re
@@ -189,6 +224,70 @@ class TestDirectCliExecution(unittest.TestCase):
                 if re.search(r"^\s*(?:from|import)\s+tools\b", text, re.M) and "sys.path" not in text:
                     missing.append(py.relative_to(repo).as_posix())
         self.assertEqual(missing, [], f"CLI scripts importing tools.* without sys.path guard: {missing}")
+
+
+class TestDiscoverClaudeConfigDirs(unittest.TestCase):
+    """Auto-discover ~/.claude and all ~/.claude-* directories strictly read-only without reading OAuth tokens."""
+
+    def test_discovers_all_dot_claude_dirs_under_home_and_ignores_files_and_other_dirs(self):
+        from tools.transcripts import discover_claude_config_dirs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            for name in (".claude", ".claude-acc2", ".claude-acc3", ".config", "notes"):
+                (fake_home / name).mkdir(parents=True)
+            (fake_home / ".claude-lock").write_text("not a dir", encoding="utf-8")
+
+            env = {k: v for k, v in os.environ.items() if k != "CLAUDE_CONFIG_DIR"}
+            with mock.patch.dict(os.environ, env, clear=True):
+                found = discover_claude_config_dirs(home=fake_home)
+            self.assertEqual([p.name for p in found], [".claude", ".claude-acc2", ".claude-acc3"])
+
+            # CLAUDE_CONFIG_DIR outside home is included once, deduplicated with existing ones
+            extra = Path(tmp) / "custom-claude"
+            extra.mkdir()
+            with mock.patch.dict(os.environ, {**env, "CLAUDE_CONFIG_DIR": str(extra)}, clear=True):
+                found_extra = discover_claude_config_dirs(home=fake_home)
+            self.assertIn(extra.resolve(), [p.resolve() for p in found_extra])
+            self.assertEqual(len(found_extra), 4)
+
+    def test_scan_is_strictly_readonly_and_never_opens_credentials(self):
+        from tools.transcripts import discover_claude_config_dirs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            project = Path(tmp) / "proj"
+            project.mkdir()
+            key = project_key(project)
+            for name, sid in ((".claude", "s1"), (".claude-acc2", "s2")):
+                cfg = fake_home / name
+                write_jsonl(cfg / "projects" / key / f"{sid}.jsonl", [{"uuid": f"u-{sid}"}], mtime=1000)
+                (cfg / ".credentials.json").write_text('{"oauth_token": "secret"}', encoding="utf-8")
+
+            opened: list[str] = []
+            real_open = Path.open
+
+            def spy_open(self, *args, **kwargs):
+                opened.append(self.name)
+                return real_open(self, *args, **kwargs)
+
+            before_snapshots = {
+                p.relative_to(fake_home).as_posix(): p.read_bytes()
+                for p in fake_home.rglob("*") if p.is_file()
+            }
+            env = {k: v for k, v in os.environ.items() if k != "CLAUDE_CONFIG_DIR"}
+            with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(Path, "open", spy_open):
+                dirs = discover_claude_config_dirs(home=fake_home)
+                files = transcript_files(dirs, [project])
+                recs = list(read_records(files))
+
+            self.assertEqual(len(recs), 2)
+            self.assertNotIn(".credentials.json", opened)
+            after_snapshots = {
+                p.relative_to(fake_home).as_posix(): p.read_bytes()
+                for p in fake_home.rglob("*") if p.is_file()
+            }
+            self.assertEqual(before_snapshots, after_snapshots)
 
 
 if __name__ == "__main__":
