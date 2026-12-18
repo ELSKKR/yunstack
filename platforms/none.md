@@ -14,8 +14,9 @@
 | archive | 沒有幫手可封存 |
 | rotate | 請使用者開新對話 |
 
-- `tools/platform_ctl.py` 在這個平台只接受 rotate、takeover、exec；其他動作結束碼 2，訊息說「不派工，主 session 自己做」。
-- **rotate**：同 subagent，新對話第一句貼 `platform_ctl.py rotate` 印出的那句；使用者轉告「已接管」後才停。
+- `tools/platform_ctl.py` 在這個平台只接受 `rotate`、`takeover`、`exec`、`capabilities`；其他幫手動作（含 `spawn`、`wait_any`、`wait_done`、`read`、`send`、`broadcast`、`archive`、`triage_auth`、`machines`）結束碼 2，統一回報「沒開幫手，請主 session 自己做」。主 session 照先後一次做一份，自己走 `write-spec`、`implement`、`review` 與 `ship`，跳過等待／讀／傳訊／封存，且 `sessions` 不用寫。
+- **rotate／takeover**：同 subagent，統一回報「無法起新主，請使用者轉告」；新對話第一句貼 `platform_ctl.py rotate` 印出的那句，新對話單獨印一行「已接管」、使用者轉告後才停。
+- **capabilities**：全部幫手與派工相關能力（含 `helpers`、`multi_account`、`worktree_hooks`、`auto_rotate`）皆回報不支援，並附退路說明。
 - **exec**：直接在本機跑。
 
 ## 坑
@@ -24,6 +25,7 @@
 |---|---|
 | 同時只能做一份規格 | 照 `state_ctl.py dispatchable` 的先後一份做完再做下一份 |
 | 上下文越做越長 | 每份規格 ship 完照 `runtime.auto_handoff` 換手 |
+| 不派工，不支援多帳號與獨立工作區 hook | `capabilities` 明確回報不支援（多帳號選配只在支援多帳號的平台有效） |
 
 ## 加新平台
 

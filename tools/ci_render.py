@@ -19,6 +19,7 @@ from typing import Any
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from tools.cli_args import parse_or_exit
 from tools.workflow_config import REPO_ROOT, load_valid_config
 
 STAGES_BY_TIER = {
@@ -249,7 +250,11 @@ def yunstack_path(project: Path) -> str:
 
 def main() -> None:
     sys.stdout.reconfigure(encoding="utf-8")
-    project = Path(sys.argv[1]) if len(sys.argv) > 1 else Path.cwd()
+    parsed = parse_or_exit(sys.argv[1:], max_positionals=1)
+    if parsed.help:
+        print(__doc__.strip())
+        return
+    project = Path(parsed.positionals[0]) if parsed.positionals else Path.cwd()
     try:
         cfg = pin_from_version_file(load_valid_config(project), project)
         files = render(cfg, yunstack_path(project))

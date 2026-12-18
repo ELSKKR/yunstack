@@ -25,7 +25,7 @@ description: 照一份規格 spec.md 做完，收齊每條完成條件的證據�
 1. 證據收齊：情境條件先自己補進 `<規格>/proof.md`（截圖、前後對照，或「待人工驗收」），再跑 `python <yunstack>/tools/check_spec.py <規格> --collect` 收指令條件，它同時替每條證據記下程式版本。之後程式又改過：送審檢查會自動重跑指令證據，情境證據則擋下要重做（重做後刪掉「程式版本」那行再跑 `--collect`）。
 2. verify Skill 全綠。
 3. 指令：`python <yunstack>/tools/check_spec.py <規格> --stage post` 通過。
-4. commit（可復原，不問人）。Antigravity（`agy`）於獨立完整複本（clone）工作區可直接自行執行 `git commit`（`.git/index.lock` 一時被占用（File exists）時，用 `python <yunstack>/tools/git_cmd.py commit -- -m "<訊息>"` 自動重試；`git add`／`git commit` 寫 `.git` 出現 `Permission denied` 時，只對那一條 git 指令改用 agy 執行指令工具的 `BypassSandbox: true` 跳出沙盒重跑（agy 沙盒把 `.git` 設成唯讀，單純重試無效）。`hc`（herdr）與 `gh`（GitHub CLI）在沙盒內被拒絕存取時也照此辦理；只限 `git`、`hc`、`gh` 三種指令，其他指令仍留在沙盒內（使用者 2026-12-15 同意））。若仍於 linked worktree 沙盒中無法執行 `git`，或於遠端 Windows 使用者帳號沙盒中執行 Python 出現 `-1073741502` 失敗，改好檔案與測試後照實回報，由主 session 在主機該 worktree 代跑測試、收證並代為 commit（不要繞過沙盒）。全部做完後於畫面最後單獨印出任務單指定的完成標記。
+4. commit（可復原，不問人）。Antigravity（`agy`）於獨立完整複本（clone）工作區可直接自行執行 `git commit`（`.git/index.lock` 一時被占用（File exists）時，用 `python <yunstack>/tools/git_cmd.py commit -- -m "<訊息>"` 自動重試；`git`、`gh` 或平台層 CLI 在沙盒內被拒絕存取時，只對那一條指令跳出沙盒重跑，其他指令仍留在沙盒內，平台專屬限制見 `platforms/<runtime.platform>.md`）。若仍於 linked worktree 沙盒或受限環境中無法執行 `git` 或測試指令，改好檔案與測試後照實回報並附待代跑清單，由主 session 在主機該工作區代跑測試、收證並代為 commit（不要繞過沙盒）。全部做完後於畫面最後單獨印出任務單指定的完成標記。
 
 回報附：
 - 第 3 步輸出的末段。

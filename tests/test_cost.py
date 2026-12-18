@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest import mock
 
 from tests.test_workflow_config import write_typo_workflow
+from tools import workflow_config as wc
 from tools.cost import main, make_baseline, milestone_usage, parse_baseline, render
 from tools.transcripts import project_key, transcript_files
 
@@ -24,6 +25,32 @@ def assistant(uuid, msg_id, model, usage, when="2026-12-01T03:00:00Z"):
 def usage(inp, write, read, out):
     return {"input_tokens": inp, "cache_creation_input_tokens": write,
             "cache_read_input_tokens": read, "output_tokens": out}
+
+
+def markdown_tables(text):
+    """Each markdown table in text as its rows (header, separator, body), outside code fences."""
+    tables, current, fenced = [], [], False
+    for line in [*text.splitlines(), ""]:
+        if line.strip().startswith("```"):
+            fenced = not fenced
+        row = line.strip()
+        if not fenced and row.startswith("|") and row.endswith("|") and len(row) > 1:
+            current.append(row)
+            continue
+        if current:
+            tables.append(current)
+            current = []
+    return tables
+
+
+def assert_tables_aligned(case, text):
+    """Every row of every table has as many cells as its header; returns the tables."""
+    tables = markdown_tables(text)
+    for table in tables:
+        width = table[0].count("|")
+        for row in table[1:]:
+            case.assertEqual(row.count("|"), width, f"{row}\n不合表頭：{table[0]}")
+    return tables
 
 
 def write_jsonl(path, records, mtime):
@@ -86,7 +113,7 @@ class TestRender(unittest.TestCase):
         text = render(self.ROWS, ["antigravity"], "2026-12-01T10:00:00+08:00")
         lines = text.splitlines()
         self.assertIn("合計 6,450 tokens", lines[0])
-        self.assertIn("| antigravity | — | — | 未計入（讀不到用量） | | | | |", lines)
+        self.assertIn("| antigravity | — | — | 未計入（讀不到用量） | | | | | — |", lines)
         self.assertNotIn("估算差距", text)
 
     def test_estimate_off_by_two_times_or_more_lists_the_gap(self):
@@ -97,6 +124,31 @@ class TestRender(unittest.TestCase):
         text = render(self.ROWS, [], "x", estimate=6000)
         self.assertNotIn("估算差距", text)
         self.assertIn("在 2 倍內", text)
+
+
+class TestEngineSummary(unittest.TestCase):
+    """One row per engine, all its accounts together, with what the tokens would cost at API list prices."""
+
+    def test_accounts_of_one_engine_share_a_row_and_cost_is_estimated(self):
+        mtok = 1_000_000
+        text = render([
+            ("a", "主體", "claude-opus-5-5", [mtok, mtok, mtok, mtok]),  # 4 + 8 (1h write) + 0.2 + 20
+            ("a", "子代理：x", "claude-haiku-4-5-20251001", [0, mtok, 0, 0]),  # 1.25 (5m write)
+            ("b", "Antigravity", "gemini-4-neon-high", [mtok, 0, mtok, mtok]),  # 3 + 0.15 + 15
+            ("c", "Antigravity", "gemini-4-carbon-medium", [0, 0, 0, mtok]),  # 20
+        ], [], "x")
+        self.assertIn("| Claude | 1 | 5,000,000 | 55.6% | $33.45 |", text)
+        self.assertIn("| AGY | 2 | 4,000,000 | 44.4% | $38.15 |", text)
+        self.assertIn("約 71.60 美元", text)
+        self.assertNotIn("無定價", text)
+
+    def test_a_model_without_a_known_price_is_named_not_guessed(self):
+        text = render([("a", "主體", "claude-opus-5-9", [10, 0, 0, 0]), ("a", "主體", "claude-opus-5", [0, 0, 0, 10**6])], [], "x")
+        self.assertIn("約 25.00 美元", text)
+        self.assertIn("無定價、沒算進美金：claude-opus-5-9", text)
+
+    def test_no_usage_has_no_percent_crash(self):
+        self.assertIn("合計 0 tokens", render([], [], "x"))
 
 
 class TestCli(unittest.TestCase):
@@ -114,10 +166,11 @@ class TestCli(unittest.TestCase):
             (project / ".yunstack" / "state.json").write_text(json.dumps(
                 {"milestone": {"name": "v1", "base_commit": "abc", "usage_baseline": make_baseline(SINCE)}}
             ), encoding="utf-8")
+            (project / ".yunstack" / "roles.yaml").write_text(wc.load_roles_template("dual-claude-agy"), encoding="utf-8")
             code, text = self.run_cli(["report", "--project", str(project), "--config-dir", str(config)])
             self.assertEqual(code, 0, text)
             self.assertIn("合計 6,465 tokens", text.splitlines()[0])
-            self.assertIn("antigravity", text)  # personal-app preset lists it as a worker
+            self.assertIn("antigravity", text)  # roles.yaml gives it jobs
 
     def test_state_of_the_wrong_shape_fails_cleanly(self):
         """Review round 2 #1: every reader of state.json reports a wrong type with [FAIL], no Traceback."""
@@ -285,7 +338,7 @@ class TestAllUncountedEngines(unittest.TestCase):
                 "--since", "2026-12-01T10:00:00+08:00",
             ])
             self.assertEqual(code, 0, out)
-            self.assertIn("| antigravity | — | — | 未計入（讀不到用量） | | | | |", out)
+            self.assertIn("| antigravity | — | — | 未計入（讀不到用量） | | | | | — |", out)
             self.assertNotIn("[FAIL]", out)
 
     def test_workflow_only_antigravity_without_roles_yaml_exits_0(self):
@@ -444,6 +497,8 @@ class TestAntigravityTranscriptCost(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             project, config = fake_milestone(base)
+            (project / ".yunstack").mkdir()
+            (project / ".yunstack" / "roles.yaml").write_text(wc.load_roles_template("dual-claude-agy"), encoding="utf-8")
             other = base / "unrelated-proj"
             other.mkdir()
             fake_home = base / "home"
@@ -525,7 +580,7 @@ class TestAntigravityTranscriptCost(unittest.TestCase):
                 ])
             self.assertEqual(code, 0, out)
             self.assertIn("合計 7,015 tokens", out.splitlines()[0])  # 6465 + 550
-            self.assertIn("gem2", out)
+            self.assertIn("| rem-01 | Antigravity |", out)  # one engine, no account name
 
             # 2. Remote unreadable -> explicitly marked 未計入 with reason
             def fail_runner(argv, env, stdin_text=None):
@@ -619,6 +674,74 @@ class TestAutoScanAllClaudeAccounts(unittest.TestCase):
             self.assertIn("合計 150 tokens", text2.splitlines()[0])
             self.assertNotIn(".claude-acc2", text2)
             self.assertNotIn(".claude-acc3", text2)
+
+
+class TestQuotaUnits(unittest.TestCase):
+    """Each row's share of the subscription quota, in Sonnet 1-hour-write million-token equivalents, from the
+ ratios measured in an experiment; a row without a coefficient shows a dash, never 0."""
+
+    NOTE = "依實驗比例推估、未驗證，僅供相對比較"
+
+    @staticmethod
+    def row_of(text, start):
+        return next(line for line in text.splitlines() if line.startswith(start))
+
+    def test_opus_row_and_engine_shares(self):
+        text = render([
+            ("a", "主體", "claude-opus-5-5", [0, 100_000, 1_000_000, 10_000]),
+            ("a", "子代理：x", "claude-haiku-5-5", [10, 20, 30, 40]),
+        ], [], "x")
+        header = self.row_of(text, "| 引擎 |")
+        self.assertIn("| 額度當量 | 讀／寫／出比重 |", header)
+        self.assertTrue(self.row_of(text, "| Claude |").endswith("| 0.24 | 讀 12.5%／寫 62.5%／出 25.0% |"))
+        self.assertIn("額度當量", self.row_of(text, "| session |"))
+        self.assertTrue(self.row_of(text, "| a | 主體 |").endswith("| 0.24 |"))
+        self.assertTrue(self.row_of(text, "| a | 子代理：x |").endswith("| — |"))
+        self.assertIn(self.NOTE, text)
+        self.assertIn("Sonnet 1 小時寫入百萬 token 當量", text)
+        self.assertIn("非快取輸入沒算進去", text)
+        self.assertIn("沒有額度係數的模型：claude-haiku-5-5", text)
+
+    def test_sonnet_counts_once_and_a_dated_name_is_still_known(self):
+        text = render([("a", "主體", "claude-sonnet-4-5-20250929", [5, 500_000, 0, 125_000])], [], "x")
+        self.assertTrue(self.row_of(text, "| a | 主體 |").endswith("| 1.00 |"))
+        self.assertTrue(self.row_of(text, "| Claude |").endswith("| 1.00 | 讀 0.0%／寫 50.0%／出 50.0% |"))
+
+    def test_rows_without_a_coefficient_show_a_dash(self):
+        text = render([
+            ("a", "主體", "claude-haiku-4-5-20251001", [0, 1000, 1000, 1000]),
+            ("b", "主體", "claude-fable-5-2", [0, 1000, 1000, 1000]),
+            ("c", "主體", "claude-opus-5-5", [1000, 0, 0, 0]),  # non-cached input only
+            ("d", "Antigravity", "gemini-4-neon-high", [0, 1000, 1000, 1000]),
+            ("e", "Antigravity", "claude-opus-5-5", [0, 1000, 1000, 1000]),  # Claude run by another engine
+        ], [], "x")
+        for start in ("| a |", "| b |", "| c |", "| d |", "| e |"):
+            with self.subTest(row=start):
+                self.assertTrue(self.row_of(text, start).endswith("| — |"), self.row_of(text, start))
+        for engine in ("| Claude |", "| AGY |"):
+            with self.subTest(engine=engine):
+                self.assertTrue(self.row_of(text, engine).endswith("| — | — |"), self.row_of(text, engine))
+        self.assertNotIn("| 0.00 |", text)
+
+    def test_every_row_of_every_table_has_the_header_width(self):
+        """審查第 1 輪：the uncounted rows (both forms) once had 8 cells under a 9-cell header."""
+        text = render([
+            ("a", "主體", "claude-opus-5-5", [0, 100_000, 1_000_000, 10_000]),
+            ("b", "主體", "claude-unknown-model", [1, 2, 3, 4]),  # no price, no coefficient
+            ("c", "Antigravity", "gemini-4-neon-high", [0, 1000, 1000, 1000]),
+            ("d", "主體", "claude-opus-5-5", [0, 0, 0, 0]),  # empty row
+        ], ["codex", "AGY：未計入 遠端 session", ""], "x", estimate=10)
+        tables = assert_tables_aligned(self, text)
+        self.assertEqual(len(tables), 2, text)
+        self.assertTrue(any(row.startswith("| codex |") for table in tables for row in table), text)
+
+    def test_only_uncounted_engines_still_align(self):
+        assert_tables_aligned(self, render([], ["codex", "AGY：未計入 x"], "x"))
+
+    def test_no_five_hour_percentages(self):
+        text = render([("a", "主體", "claude-opus-5-5", [0, 100_000, 1_000_000, 10_000])], [], "x")
+        self.assertNotIn("5 小時", text)
+        self.assertNotIn("額度 %", text)
 
 
 if __name__ == "__main__":

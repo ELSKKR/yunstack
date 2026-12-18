@@ -1,10 +1,13 @@
 import json
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
+from tests.cli_bad_inputs import assert_bad_inputs, bad_cases, run_tool
 from tests.test_workflow_config import write_typo_workflow
 from tools.retro_filter import filter_retro_decisions, repeated_categories
 
@@ -272,6 +275,10 @@ class TestRetroPack(unittest.TestCase):
             self.assertIn("印在畫面", task_text)
             for section in ("花費", "決策分流", "品質證據", "sleep 推定核對", "環境改善候選"):
                 self.assertIn(section, task_text)
+            # The cost section carries the quota column and its caveat, and the writer is told to copy it
+            self.assertIn("| 額度當量 | 讀／寫／出比重 |", pack_text)
+            self.assertIn("依實驗比例推估、未驗證，僅供相對比較", pack_text)
+            self.assertIn("額度當量", task_text)
 
     def test_pack_succeeds_without_claude_transcripts_or_git(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -329,7 +336,7 @@ class TestRetroPack(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             info = json.loads(result.stdout)
             pack_text = (root / info["pack"]).read_text(encoding="utf-8")
-            self.assertIn("| antigravity | — | — | 未計入（讀不到用量） | | | | |", pack_text)
+            self.assertIn("| antigravity | — | — | 未計入（讀不到用量） | | | | | — |", pack_text)
 
     def test_pack_handles_missing_or_broken_roles_yaml_gracefully(self):
         """Review round 1 #2 abnormal inputs: missing, non-UTF-8, malformed, or schema-invalid roles.yaml
@@ -827,6 +834,258 @@ class TestPackDevTimeBreakdown(unittest.TestCase):
             self.assertEqual(buckets["等 CI"]["source"], "實測時間點")
             self.assertEqual(buckets["審查"]["seconds"], 1200.0, buckets["審查"])
 
+    def _main_session(self, base, calls):
+        """A project whose main session ran `calls`: (tool name, input, asked at, answered at)."""
+        from tests.test_cost import write_jsonl
+        from tools.transcripts import project_key, transcript_files
+
+        root, cfg = base / "proj", base / ".claude"
+        (root / ".yunstack").mkdir(parents=True)
+        records = [{"uuid": "u0", "type": "user", "timestamp": "2026-12-14T02:00:00Z",
+                    "message": {"role": "user", "content": "開工"}}]
+        for n, (name, given, start, end) in enumerate(calls):
+            records += [
+                {"uuid": f"a{n}", "parentUuid": "u0", "type": "assistant", "timestamp": start, "message": {
+                    "role": "assistant", "content": [{"type": "tool_use", "id": f"t{n}", "name": name, "input": given}]}},
+                {"uuid": f"r{n}", "parentUuid": f"a{n}", "type": "user", "timestamp": end, "message": {
+                    "role": "user", "content": [{"type": "tool_result", "tool_use_id": f"t{n}", "content": "ok"}]}},
+            ]
+        records.append({"uuid": "z", "parentUuid": "u0", "type": "assistant", "timestamp": "2026-12-14T04:00:00Z",
+                        "message": {"role": "assistant", "content": [{"type": "text", "text": "完成"}]}})
+        write_jsonl(cfg / "projects" / project_key(root) / "main.jsonl", records, mtime=1000)
+        return root, transcript_files([cfg], [root], [])
+
+    def test_waiting_and_test_time_come_from_the_transcript_without_anyone_marking_them(self):
+        from tools.retro_filter import compute_dev_time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root, files = self._main_session(Path(tmp), [
+                ("AskUserQuestion", {"questions": []}, "2026-12-14T02:10:00Z", "2026-12-14T02:40:00Z"),
+                ("Bash", {"command": "python -m unittest discover -s tests"}, "2026-12-14T03:00:00Z", "2026-12-14T03:05:00Z"),
+                ("Bash", {"command": "git status"}, "2026-12-14T03:10:00Z", "2026-12-14T03:20:00Z"),
+            ])
+            buckets = {b["stage"]: b for b in compute_dev_time(root, "001-demo", files, None)["buckets"]}
+            self.assertEqual(buckets["等使用者回覆"]["seconds"], 1800.0, buckets)
+            self.assertEqual(buckets["跑測試"]["seconds"], 300.0, buckets)
+
+    def test_test_runs_seen_twice_count_once(self):
+        from tools.retro_filter import compute_dev_time
+        from tools.state_ctl import main as state_main
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root, files = self._main_session(Path(tmp), [
+                ("Bash", {"command": "python tools/run_checks.py"}, "2026-12-14T03:00:00Z", "2026-12-14T03:06:00Z")])
+            for ev, ts in [("spec_start", "02:00"), ("tests_start", "03:01"), ("tests_end", "03:05"), ("spec_merged", "04:00")]:
+                self.assertEqual(state_main(["mark", ev, "--spec", "001-demo", "--at", f"2026-12-14T{ts}:00+00:00",
+                                             "--project", str(root)]), 0)
+            buckets = {b["stage"]: b for b in compute_dev_time(root, "001-demo", files, None)["buckets"]}
+            self.assertEqual(buckets["跑測試"]["seconds"], 360.0, buckets)
+
+    def test_a_stage_that_never_happened_is_not_called_missing_data(self):
+        from tools.retro_filter import compute_dev_time, render_dev_time
+        from tools.state_ctl import main as state_main
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root, files = self._main_session(Path(tmp), [])
+            # the last one starts after the merge: not this spec's work
+            for ev, ts in [("spec_start", "02:00"), ("spec_merged", "04:00"), ("implement_start", "05:00")]:
+                self.assertEqual(state_main(["mark", ev, "--spec", "001-demo", "--at", f"2026-12-14T{ts}:00+00:00",
+                                             "--project", str(root)]), 0)
+            summary = compute_dev_time(root, "001-demo", files, None, has_ci=False)
+            buckets = {b["stage"]: b for b in summary["buckets"]}
+            for stage in ("跑測試", "等使用者回覆", "等 CI"):
+                self.assertEqual(buckets[stage]["seconds"], 0.0, buckets[stage])
+            self.assertIsNone(buckets["實作"]["seconds"])
+            self.assertNotIn("主 session", buckets["實作"]["source"])
+            self.assertIn("沒記到", buckets["實作"]["source"])
+            spec_flag = "--spec " + "001-demo"  # the hygiene check reads a literal spec id as an internal one
+            self.assertIn("state_ctl.py mark implement_start/implement_end " + spec_flag, buckets["實作"]["source"])
+            self.assertNotIn("資訊不足", render_dev_time(summary))
+
+    def test_a_session_that_never_reported_its_end_says_so(self):
+        from tools.retro_filter import compute_dev_time
+        from tools.state_ctl import main as state_main
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "proj"
+            (root / ".yunstack").mkdir(parents=True)
+            for ev, ts in [("spec_start", "02:00"), ("implement_start", "02:10"), ("spec_merged", "04:00")]:
+                self.assertEqual(state_main(["mark", ev, "--spec", "001-demo", "--at", f"2026-12-14T{ts}:00+00:00",
+                                             "--project", str(root)]), 0)
+            buckets = {b["stage"]: b for b in compute_dev_time(root, "001-demo", [], None)["buckets"]}
+            self.assertIsNone(buckets["實作"]["seconds"])
+            self.assertIn("沒記到結束", buckets["實作"]["source"])
+            self.assertIn("資訊不足", buckets["等使用者回覆"]["source"])  # no transcript to look in
+
+    def _stages(self, root, files, events=(), **kwargs):
+        from tools.retro_filter import compute_dev_time
+        from tools.state_ctl import record_timeline_event
+        from tools.transcripts import parse_time
+
+        for ev, ts in events:
+            record_timeline_event(root, ev, spec="001-demo", at=parse_time(f"2026-12-14T{ts}Z"))
+        return {b["stage"]: b for b in compute_dev_time(root, "001-demo", files, None, **kwargs)["buckets"]}
+
+    def test_missing_data_is_never_reported_as_zero(self):
+        from tests.test_cost import write_jsonl
+        from tools.transcripts import project_key, transcript_files
+
+        window = [("spec_start", "02:00:00"), ("spec_merged", "04:00:00")]
+        with tempfile.TemporaryDirectory() as tmp:  # only a reviewer's transcript: the main session's is gone
+            root, cfg = Path(tmp) / "proj", Path(tmp) / ".claude"
+            (root / ".yunstack").mkdir(parents=True)
+            write_jsonl(cfg / "projects" / project_key(root) / "rev.jsonl", [
+                {"uuid": f"r{n}", "parentUuid": parent, "type": "user", "timestamp": when,
+                 "message": {"role": "user", "content": "請讀 reviewer_bugs-1.md"}}
+                for n, parent, when in ((0, None, "2026-12-14T02:10:00Z"), (1, "r0", "2026-12-14T02:20:00Z"))], mtime=1000)
+            stages = self._stages(root, transcript_files([cfg], [root], []), window)
+            for stage in ("跑測試", "等使用者回覆"):
+                self.assertIsNone(stages[stage]["seconds"], stages[stage])
+        with tempfile.TemporaryDirectory() as tmp:  # some transcript could not be read
+            root, files = self._main_session(Path(tmp), [])
+            stages = self._stages(root, files, window, unreadable=[Path("x.jsonl")])
+            self.assertIsNone(stages["等使用者回覆"]["seconds"], stages)
+        with tempfile.TemporaryDirectory() as tmp:  # a question nobody answered yet
+            root, files = self._main_session(Path(tmp), [
+                ("AskUserQuestion", {}, "2026-12-14T02:10:00Z", "2026-12-14T02:40:00Z")])
+            path = files[0][2]
+            path.write_text("".join(l for l in path.read_text(encoding="utf-8").splitlines(True) if "tool_result" not in l),
+                            encoding="utf-8")
+            stages = self._stages(root, files, window)
+            self.assertIsNone(stages["等使用者回覆"]["seconds"], stages)
+            self.assertIn("沒記到結束", stages["等使用者回覆"]["source"])
+
+    def test_test_runs_of_antigravity_count(self):
+        from tests.test_cost import write_jsonl
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root, files = self._main_session(Path(tmp), [])
+            log = Path(tmp) / "agy.jsonl"
+            write_jsonl(log, [
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2026-12-14T02:50:00Z", "tool_calls": [
+                    {"name": "run_command", "args": {"CommandLine": "\"python -m unittest\""}}]},
+                {"step_index": 2, "type": "GENERIC", "created_at": "2026-12-14T03:00:00Z", "content":
+                    "Created At: 2026-12-14T11:00:00+08:00\nCompleted At: 2026-12-14T11:04:00+08:00\nCommand exited with code 0."},
+                {"step_index": 3, "type": "PLANNER_RESPONSE", "created_at": "2026-12-14T03:04:00Z", "tool_calls": [
+                    {"name": "run_command", "args": {"CommandLine": "git status"}}]},
+                {"step_index": 4, "type": "GENERIC", "created_at": "2026-12-14T03:05:00Z", "content":
+                    "Created At: 2026-12-14T11:05:00+08:00\nCompleted At: 2026-12-14T11:30:00+08:00\n"},
+            ], mtime=1000)
+            stages = self._stages(root, [*files, ("conv", "Antigravity", log)])
+            self.assertEqual(stages["跑測試"]["seconds"], 240.0, stages["跑測試"])
+
+    def test_background_test_runs_count_until_they_finish(self):
+        from tests.test_cost import write_jsonl
+
+        def step(n, when, kind, content=None, *calls):
+            return {"step_index": n, "type": kind, "created_at": f"2026-12-14T{when}Z", "content": content,
+                    "tool_calls": [{"name": name, "args": args} for name, args in calls]}
+        with tempfile.TemporaryDirectory() as tmp:
+            root, files = self._main_session(Path(tmp), [])
+            log = Path(tmp) / "agy.jsonl"
+            write_jsonl(log, [
+                # two calls in one step: only the test counts; results come in the order of the calls
+                step(1, "02:10:00", "PLANNER_RESPONSE", None, ("run_command", {"CommandLine": "git log"}),
+                     ("run_command", {"CommandLine": "python -m unittest"})),
+                step(2, "02:10:00", "GENERIC", "Created At: 2026-12-14T10:10:00+08:00\nCompleted At: 2026-12-14T10:15:00+08:00\n"),
+                step(3, "02:10:00", "GENERIC", "Created At: 2026-12-14T10:10:00+08:00\nCompleted At: 2026-12-14T10:10:10+08:00\n"),
+                step(4, "02:20:00", "PLANNER_RESPONSE", None, ("run_command", {"CommandLine": "pytest"})),
+                step(5, "02:20:00", "GENERIC", "Created At: 2026-12-14T10:20:00+08:00\nTool is running as a background task"
+                                               " with task id: c/task-5\nTask Description: pytest\n"),
+                step(6, "02:20:05", "PLANNER_RESPONSE", None, ("ask_question", {"Question": "?"})),
+                step(7, "02:21:00", "GENERIC", "Created At: 2026-12-14T10:21:00+08:00\nCompleted At: 2026-12-14T10:31:00+08:00\n"),
+                step(8, "02:40:00", "SYSTEM_MESSAGE", 'content=Task id "c/task-5" finished with result:\nDuration: 1m12s\nCommand'),
+            ], mtime=1000)
+            stages = self._stages(root, [*files, ("conv", "Antigravity", log)])
+            self.assertEqual(stages["跑測試"]["seconds"], 10.0 + 72.0, stages["跑測試"])
+            self.assertEqual(stages["等使用者回覆"]["seconds"], 600.0, stages["等使用者回覆"])
+
+        with tempfile.TemporaryDirectory() as tmp:  # Claude Code: the notification names the tool call
+            root, files = self._main_session(Path(tmp), [
+                ("Bash", {"command": "pytest", "run_in_background": True}, "2026-12-14T02:10:00Z", "2026-12-14T02:10:01Z")])
+            path = files[0][2]
+            path.write_text(path.read_text(encoding="utf-8").replace('"content": "ok"', '"content": "Command running in background with ID: b1"')
+                            + json.dumps({"type": "queue-operation", "timestamp": "2026-12-14T02:13:00Z", "content":
+                                          "<task-notification>\n<tool-use-id>t0</tool-use-id>\n<status>completed</status>"}) + "\n",
+                            encoding="utf-8")
+            self.assertEqual(self._stages(root, files)["跑測試"]["seconds"], 180.0)
+
+    def test_every_shape_of_antigravity_finish_notice_closes_the_run(self):
+        from tests.test_cost import write_jsonl
+
+        head = '[Message] timestamp=2026-12-14T02:20:30Z sender=c/task-5 priority=HIGH content=Task id "c/task-5" finished with result:\n'
+        other = '\n[Message] timestamp=2026-12-14T02:21:00Z sender=c/task-9 content=Task id "c/task-9" finished with result:\nDuration: 9m0s\n'
+        for name, notice, seconds in (
+                ("hook note first", head + "A pre-tool hook changed the arguments.\n\nDuration: 18s\nCommand exited", 18.0),
+                ("truncated output", head + "The output was truncated.\n\nHere is a preview:\nDuration: 1h0m2s\n", 3602.0),
+                ("no duration: the notice's own time", head + "Command exited with code 0.", 30.0),
+                ("another task's duration is not ours", head + "Command exited with code 0." + other, 30.0)):
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                root, log = Path(tmp) / "proj", Path(tmp) / "agy.jsonl"
+                (root / ".yunstack").mkdir(parents=True)
+                write_jsonl(log, [
+                    {"step_index": 0, "type": "USER_INPUT", "created_at": "2026-12-14T02:00:00Z", "content": "go"},
+                    {"step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2026-12-14T02:19:00Z", "tool_calls": [
+                        {"name": "run_command", "args": {"CommandLine": "pytest"}}]},
+                    {"step_index": 2, "type": "GENERIC", "created_at": "2026-12-14T02:20:00Z", "content":
+                        "Created At: 2026-12-14T10:20:00+08:00\nTool is running as a background task with task id: c/task-5\n"},
+                    {"step_index": 3, "type": "SYSTEM_MESSAGE", "created_at": "2026-12-14T04:00:00Z", "content": notice},
+                ], mtime=1000)
+                self.assertEqual(self._stages(root, [("c", "Antigravity", log)])["跑測試"]["seconds"], seconds)
+
+    def test_end_events_of_another_session_do_not_make_a_stage_zero(self):
+        for events in ([("implement_end", "02:10:00", "t0"), ("implement_start", "03:00:00", "t1")],
+                       [("implement_start", "02:10:00", "t1"), ("implement_end", "02:20:00", "t2")]):
+            with self.subTest(events), tempfile.TemporaryDirectory() as tmp:
+                from tools.state_ctl import record_timeline_event
+                from tools.transcripts import parse_time
+
+                (Path(tmp) / ".yunstack").mkdir()
+                for ev, ts, detail in events:
+                    record_timeline_event(Path(tmp), ev, spec="001-demo", detail=detail, at=parse_time(f"2026-12-14T{ts}Z"))
+                stage = self._stages(Path(tmp), [], [("spec_start", "02:00:00"), ("spec_merged", "04:00:00")])["實作"]
+                self.assertIsNone(stage["seconds"], stage)
+                self.assertIn("沒記到結束", stage["source"])
+
+    def test_a_test_run_within_one_second_is_still_a_test_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, files = self._main_session(Path(tmp), [
+                ("Bash", {"command": "pytest"}, "2026-12-14T02:10:00Z", "2026-12-14T02:10:00Z")])
+            stage = self._stages(root, files)["跑測試"]
+            self.assertEqual((stage["seconds"], stage["source"]), (1.0, "逐字稿起訖"))
+
+    def test_ci_of_zero_seconds_and_ci_without_times_are_told_apart(self):
+        window = [("spec_start", "02:00:00"), ("spec_merged", "04:00:00")]
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / ".yunstack").mkdir()
+            stages = self._stages(Path(tmp), [], window)
+            self.assertIsNone(stages["等 CI"]["seconds"])
+            self.assertIn("沒有記到 CI 的起訖時間", stages["等 CI"]["source"])
+            stages = self._stages(Path(tmp), [], [("ci_start", "03:00:00"), ("ci_end", "03:00:00")])
+            self.assertEqual(stages["等 CI"]["seconds"], 1.0, stages["等 CI"])  # times are whole seconds: rounded up
+
+    def test_pack_of_a_fork_does_not_say_there_is_no_pr(self):
+        from tools.retro_filter import prepare_retro_pack
+
+        for preset_lines, no_pr in (("git:\n  remote_mode: upstream-fork\n", False), ("git:\n  remote_mode: local-only\n", True)):
+            with self.subTest(preset_lines), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp) / "proj"
+                (root / ".yunstack").mkdir(parents=True)
+                (root / ".yunstack" / "workflow.yaml").write_text("preset: personal-app\n" + preset_lines, encoding="utf-8")
+                (root / "specs" / "001-demo").mkdir(parents=True)
+                info = prepare_retro_pack(root / "specs" / "001-demo", project_root=root, config_dirs=[str(root / "a")],
+                                          agy_dirs=[str(root / "b")], since="2026-12-14T00:00:00+00:00")
+                text = (root / info["pack"]).read_text(encoding="utf-8")
+                self.assertEqual("沒有開 PR" in text, no_pr, text)
+
+    def test_source_names_only_what_falls_inside_the_window(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, files = self._main_session(Path(tmp), [
+                ("Bash", {"command": "pytest"}, "2026-12-14T02:10:00Z", "2026-12-14T02:15:00Z")])
+            stages = self._stages(root, files, [("spec_start", "03:00:00"), ("tests_start", "03:10:00"),
+                                                ("tests_end", "03:12:00"), ("spec_merged", "04:00:00")])
+            self.assertEqual((stages["跑測試"]["seconds"], stages["跑測試"]["source"]), (120.0, "實測時間點"))
+
     def test_stage_time_stays_inside_the_spec_window_and_never_passes_100_percent(self):
         from tests.test_cost import write_jsonl
         from tools.retro_filter import compute_dev_time
@@ -901,6 +1160,313 @@ class TestPackDevTimeBreakdown(unittest.TestCase):
             self.assertIn("推估", buckets["實作"]["source"])
             self.assertEqual(buckets["審查"]["seconds"], 600.0, buckets["審查"])
             self.assertIn("推估", buckets["審查"]["source"])
+
+
+class TestDevTimeAgainstCommits(unittest.TestCase):
+    """The pack's development time is checked against the spec's own commits and its worktree's transcripts."""
+
+    def repo_with_spec_commits(self, root, times):
+        from tests.git_repo import git, make_repo
+
+        make_repo(root)
+        for n, when in enumerate(times):
+            target = root / "specs" / "001-demo" / f"f{n}.md"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(f"{n}\n", encoding="utf-8")
+            git(root, "add", ".")
+            env = {**os.environ, "GIT_AUTHOR_DATE": when, "GIT_COMMITTER_DATE": when}
+            subprocess.run(["git", "commit", "-q", "-m", f"c{n}"], cwd=root, env=env, check=True)
+
+    def summary(self, tool, commits):
+        from tools.retro_filter import compute_dev_time
+        from tools.state_ctl import record_timeline_event
+        from tools.transcripts import parse_time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "proj"
+            self.repo_with_spec_commits(root, commits)
+            (root / ".yunstack").mkdir(exist_ok=True)
+            for ev, when in zip(("spec_start", "spec_merged"), tool):
+                record_timeline_event(root, ev, spec="001-demo", at=parse_time(when))
+            return compute_dev_time(root, "001-demo", [], None)
+
+    def test_a_large_gap_warns_and_lists_both_numbers(self):
+        from tools.retro_filter import render_dev_time
+
+        summary = self.summary(("2026-12-14T02:00:00+00:00", "2026-12-14T03:04:00+00:00"),
+                               ("2026-12-14T01:53:00+00:00", "2026-12-14T03:00:00+00:00", "2026-12-14T03:57:00+00:00"))
+        self.assertEqual(summary["commit_seconds"], 124 * 60)
+        text = render_dev_time(summary)
+        self.assertIn("[WARN]", text)
+        self.assertIn("64.0 分", text)
+        self.assertIn("124.0 分", text)
+        self.assertIn("commit", text)
+
+    def test_small_gaps_by_either_measure_do_not_warn(self):
+        from tools.retro_filter import render_dev_time
+
+        for tool_end, commit_end in (("03:40", "03:48"),   # 8 minutes: under 10
+                                     ("02:30", "02:39")):  # 30% but only 9 minutes
+            with self.subTest(tool_end=tool_end):
+                summary = self.summary((f"2026-12-14T02:00:00+00:00", f"2026-12-14T{tool_end}:00+00:00"),
+                                       ("2026-12-14T02:00:00+00:00", f"2026-12-14T{commit_end}:00+00:00"))
+                self.assertNotIn("[WARN]", render_dev_time(summary))
+        # 20% and 10 minutes both passed only together: 200 vs 245 minutes warns
+        summary = self.summary(("2026-12-14T02:00:00+00:00", "2026-12-14T05:20:00+00:00"),
+                               ("2026-12-14T02:00:00+00:00", "2026-12-14T06:05:00+00:00"))
+        self.assertIn("[WARN]", render_dev_time(summary))
+
+    def test_no_git_or_no_spec_commit_means_no_comparison(self):
+        from tools.retro_filter import compute_dev_time, render_dev_time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".yunstack").mkdir()
+            summary = compute_dev_time(root, "001-demo", [], None)
+            self.assertIsNone(summary["commit_seconds"])
+            self.assertNotIn("[WARN]", render_dev_time(summary))
+
+    def worktree_case(self, base, keep_worktree=True):
+        from tests.test_cost import write_jsonl
+        from tools.state_ctl import record_timeline_event
+        from tools.transcripts import parse_time, project_key
+
+        root, cfg = base / "proj", base / ".claude"
+        (root / ".yunstack").mkdir(parents=True)
+        (root / "specs" / "001-demo").mkdir(parents=True)
+        worktree = base / "proj-001"
+        if keep_worktree:
+            worktree.mkdir()
+        for ev, when in (("spec_start", "02:00"), ("spec_merged", "04:00")):
+            record_timeline_event(root, ev, spec="001-demo", at=parse_time(f"2026-12-14T{when}:00Z"))
+        write_jsonl(cfg / "projects" / project_key(worktree) / "impl.jsonl", [
+            {"uuid": "i1", "type": "user", "timestamp": "2026-12-14T02:10:00Z", "message": {"role": "user", "content": "照規格做"}},
+            {"uuid": "i2", "parentUuid": "i1", "type": "assistant", "timestamp": "2026-12-14T03:00:00Z",
+             "message": {"role": "assistant", "content": [{"type": "text", "text": "完成"}]}}], mtime=1000)
+        return root, cfg, worktree
+
+    def test_implementation_without_events_is_estimated_from_the_worktree_transcript(self):
+        from tools.retro_filter import compute_dev_time
+        from tools.transcripts import transcript_files
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root, cfg, worktree = self.worktree_case(Path(tmp))
+            files = transcript_files([cfg], [root, worktree], [])
+            stage = {b["stage"]: b for b in compute_dev_time(root, "001-demo", files, None)["buckets"]}["實作"]
+            self.assertEqual(stage["seconds"], 3000.0, stage)
+            self.assertIn("由逐字稿推估", stage["source"])
+            self.assertIn("impl.jsonl", stage["source"])
+            self.assertNotIn("主 session", stage["source"])
+
+    def test_pack_finds_the_transcript_of_a_worktree_already_removed(self):
+        from tools.retro_filter import prepare_retro_pack
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root, cfg, _ = self.worktree_case(Path(tmp), keep_worktree=False)
+            info = prepare_retro_pack(root / "specs" / "001-demo", project_root=root, config_dirs=[str(cfg)],
+                                      agy_dirs=[str(Path(tmp) / "agy")], since="2026-12-14T00:00:00+00:00")
+            text = (root / info["pack"]).read_text(encoding="utf-8")
+            self.assertIn("由逐字稿推估", text)
+            self.assertNotIn("可能由主 session 做", text)
+
+    def test_pack_lists_remote_antigravity_sessions_with_the_reason_they_have_no_time(self):
+        from tools.retro_filter import prepare_retro_pack
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "proj"
+            (root / ".yunstack").mkdir(parents=True)
+            (root / "specs" / "001-demo").mkdir(parents=True)
+            remote = ([("remote-conv", "Antigravity", "gemini-4-neon-high", [1, 0, 2, 3])], [])
+            with mock.patch("tools.retro_filter.collect_remote_usage", return_value=remote):
+                info = prepare_retro_pack(root / "specs" / "001-demo", project_root=root, config_dirs=[str(root / "a")],
+                                          agy_dirs=[str(root / "b")], since="2026-12-14T00:00:00+00:00")
+            text = (root / info["pack"]).read_text(encoding="utf-8")
+            section = text.split("## 2.")[1].split("## 3.")[0]
+            self.assertIn("remote-conv", section)
+            self.assertIn("遠端", section)
+
+
+
+
+class TestReviewRound1Fixes(unittest.TestCase):
+    def test_spec_worktrees_from_relative_root(self):
+        from tools.retro_filter import spec_worktrees
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "proj"
+            repo.mkdir()
+            old = os.getcwd()
+            os.chdir(repo)
+            try:
+                found = spec_worktrees(Path("."), "001-demo")
+            finally:
+                os.chdir(old)
+            self.assertIn((Path(tmp) / "proj-001").resolve(), [p.resolve() for p in found])
+
+    def test_worktree_estimate_lists_only_sessions_inside_window(self):
+        from tools.retro_filter import _worktree_estimate
+        from tools.transcripts import project_key
+        with tempfile.TemporaryDirectory() as tmp:
+            root, wt = Path(tmp) / "proj", Path(tmp) / "proj-001"
+            root.mkdir()
+            key = project_key(wt)
+            files = [("old", "主體", Path(tmp) / key / "old.jsonl"), ("impl", "主體", Path(tmp) / key / "impl.jsonl")]
+            spans = {("impl", "主體"): [100.0, 400.0], ("old", "主體"): [10.0, 20.0]}
+            seconds, note = _worktree_estimate(root, "001-demo", files, spans, {}, 50.0, 500.0)
+            self.assertEqual(seconds, 300.0)
+            self.assertIn("impl.jsonl", note)
+            self.assertNotIn("old.jsonl", note)
+
+
+class TestSpecWorktreesInsideRepo(unittest.TestCase):
+    """The spec's implementation folder may be <repo>/.claude/worktrees/<number or full name>, even when removed."""
+
+    def test_new_and_old_names_are_listed_even_when_removed(self):
+        from tools.retro_filter import spec_worktrees
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "proj"
+            repo.mkdir()  # no git, no worktree folders: all of them already removed
+            found = [p.resolve() for p in spec_worktrees(repo, "001-demo")]
+            inside = repo.resolve() / ".claude" / "worktrees"
+            for folder in (inside / "001", inside / "001-demo", Path(tmp).resolve() / "proj-001"):
+                self.assertIn(folder, found)
+
+    def test_unnumbered_spec_still_gets_its_full_name_folder(self):
+        from tools.retro_filter import spec_worktrees
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "proj"
+            repo.mkdir()
+            found = [p.resolve() for p in spec_worktrees(repo, "demo")]
+            self.assertIn(repo.resolve() / ".claude" / "worktrees" / "demo", found)
+            self.assertNotIn(Path(tmp).resolve() / "proj-demo", found)
+
+    def test_odd_spec_names_do_not_point_outside_the_worktrees_folder(self):
+        from tools.retro_filter import spec_worktrees
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "proj"
+            repo.mkdir()
+            inside = repo.resolve() / ".claude" / "worktrees"
+            for name in ("", ".", "..", "a/b", "..\\x"):
+                for path in spec_worktrees(repo, name):
+                    self.assertNotIn(path.resolve(), (inside, inside.parent, repo.resolve()), name)
+                    if path.resolve().is_relative_to(inside):
+                        self.assertEqual(path.resolve().parent, inside, name)
+
+    def test_worktree_estimate_reads_transcripts_of_a_removed_inside_worktree(self):
+        from tools.retro_filter import _worktree_estimate
+        from tools.transcripts import project_key
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "proj"
+            root.mkdir()
+            key = project_key(root / ".claude" / "worktrees" / "001")
+            files = [("impl", "主體", Path(tmp) / key / "impl.jsonl")]
+            spans = {("impl", "主體"): [100.0, 400.0]}
+            seconds, note = _worktree_estimate(root, "001-demo", files, spans, {}, 50.0, 500.0)
+            self.assertEqual(seconds, 300.0)
+            self.assertIn("impl.jsonl", note)
+
+
+class TestPackReviewTodos(unittest.TestCase):
+    """the retro pack lists the todos review left in state.json, or 「無」."""
+
+    def pack(self, extra):
+        import os
+        from unittest import mock
+        from tools.retro_filter import prepare_retro_pack
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "proj"
+            (root / ".yunstack").mkdir(parents=True)
+            (root / ".yunstack" / "workflow.yaml").write_text("preset: personal-app\n", encoding="utf-8")
+            (root / ".yunstack" / "state.json").write_text(json.dumps({
+                "milestone": {"name": "v1", "base_commit": "abc", "usage_baseline": "2026-12-01T10:00:00+08:00"},
+                "mode": {"name": "default", "wake_at": None},
+                "specs": [{"id": "001-demo", "status": "done", "depends_on": []}],
+                "assumptions": [], "sessions": [], "questions": [], "decisions": [], "next_step": "ok", **extra,
+            }, ensure_ascii=False), encoding="utf-8")
+            spec = root / "specs" / "001-demo"
+            spec.mkdir(parents=True)
+            (spec / "spec.md").write_text("# 001\n", encoding="utf-8")
+            empty = base / "empty"
+            empty.mkdir()
+            env = {k: v for k, v in os.environ.items() if k != "CLAUDE_CONFIG_DIR"}
+            env.update({"HOME": str(empty), "USERPROFILE": str(empty), "ANTIGRAVITY_CONFIG_DIR": str(empty)})
+            with mock.patch.dict(os.environ, env, clear=True):
+                info = prepare_retro_pack(spec, project_root=root, agy_dirs=[str(empty)])
+            return (root / info["pack"]).read_text(encoding="utf-8")
+
+    def test_every_todo_is_listed(self):
+        text = self.pack({"todos": [
+            {"text": "大檔案匯出很慢", "from_spec": "001-demo", "finding": "第 3 輪 app.py:9"},
+            {"text": "錯誤訊息改白話", "from_spec": "001-demo", "finding": "第 3 輪 app.py:20"},
+        ]})
+        section = text.split("待辦（審查留下）")[1]
+        for piece in ("大檔案匯出很慢", "錯誤訊息改白話", "001-demo", "第 3 輪 app.py:9"):
+            self.assertIn(piece, section)
+
+    def test_no_todos_says_none(self):
+        section = self.pack({}).split("待辦（審查留下）")[1].split("\n## ")[0]
+        self.assertEqual(section.strip(), "無")
+
+
+class TestPackTablesAligned(unittest.TestCase):
+    """審查第 1 輪：every table in the retro pack (cost engine and detail tables with priced, unpriced and uncounted
+ rows, transcript list, dev time, todos) has as many cells in each row as in its header."""
+
+    def test_every_pack_table_row_matches_its_header(self):
+        from tests.test_cost import assert_tables_aligned, assistant, usage, write_jsonl
+        from tools.retro_filter import prepare_retro_pack
+        from tools.transcripts import project_key
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            home = base / "home"
+            root = base / "proj"
+            (root / ".yunstack").mkdir(parents=True)
+            (root / ".yunstack" / "workflow.yaml").write_text("preset: personal-app\n", encoding="utf-8")
+            (root / ".yunstack" / "state.json").write_text(json.dumps({
+                "milestone": {"name": "v1", "base_commit": "abc", "usage_baseline": "2026-12-01T10:00:00+08:00"},
+                "mode": {"name": "default", "wake_at": None},
+                "specs": [{"id": "001-demo", "status": "done", "depends_on": []}],
+                "assumptions": [], "sessions": [], "questions": [], "decisions": [], "next_step": "ok",
+                "todos": [{"text": "慢", "from_spec": "001-demo", "finding": "第 1 輪 a.py:1"}],
+            }, ensure_ascii=False), encoding="utf-8")
+            spec = root / "specs" / "001-demo"
+            spec.mkdir(parents=True)
+            (spec / "spec.md").write_text("# 001\n", encoding="utf-8")
+            empty_agy = base / "agy"
+            empty_agy.mkdir()
+            write_jsonl(home / ".claude" / "projects" / project_key(root) / "s1.jsonl", [
+                assistant("u-1", "m-1", "claude-opus-5-5", usage(10, 100, 1000, 50)),
+                assistant("u-2", "m-2", "claude-unknown-model", usage(1, 2, 3, 4)),
+            ], mtime=1000)
+            env = {k: v for k, v in os.environ.items() if k != "CLAUDE_CONFIG_DIR"}
+            env.update({"HOME": str(home), "USERPROFILE": str(home), "ANTIGRAVITY_CONFIG_DIR": str(empty_agy)})
+            with mock.patch.dict(os.environ, env, clear=True), \
+                    mock.patch("tools.retro_filter.uncounted_engines", return_value=(["codex"], None)), \
+                    mock.patch("tools.retro_filter.collect_remote_usage", return_value=([], ["AGY：未計入 遠端 x"])):
+                info = prepare_retro_pack(spec, project_root=root, agy_dirs=[str(empty_agy)])
+            text = (root / info["pack"]).read_text(encoding="utf-8")
+        tables = assert_tables_aligned(self, text)
+        self.assertGreaterEqual(len(tables), 5, text)  # engine, detail, transcripts, dev time, todos
+        self.assertIn("| codex |", text)
+
+
+class TestCommandLine(unittest.TestCase):
+    def test_bad_decision_filter_command_lines_exit_2(self):
+        cases = bad_cases(("--max-items",), "--promote", switches=("--promote",), prefix=["specs"])
+        cases += [(["specs", "--max-items", "x"], "--max-items"), (["specs", "extra"], "extra")]
+        assert_bad_inputs(self, "retro_filter.py", cases)
+
+    def test_bad_pack_command_lines_exit_2(self):
+        flags = ("--project", "--also", "--config-dir", "--agy-dir", "--since", "--estimate", "--out-dir")
+        cases = bad_cases(flags, "--pack", switches=("--pack",), prefix=["specs/001-demo", "--pack"])
+        cases += [(["specs/001-demo", "--pack", "--estimate", "many"], "--estimate"), (["--pack"], "規格資料夾")]
+        assert_bad_inputs(self, "retro_filter.py", cases)
+
+    def test_bad_check_report_command_lines_exit_2(self):
+        cases = bad_cases(("--check-report",), "--pack") + [(["--check-report", "a.md", "extra"], "extra")]
+        assert_bad_inputs(self, "retro_filter.py", cases)
 
 
 if __name__ == "__main__":

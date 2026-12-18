@@ -15,7 +15,7 @@ description: 寫或改一份規格 spec.md（只有目標、完成條件、限�
 ## 誰跑
 
 由 `.yunstack/roles.yaml` 的 `spec_writer` 崗位另開 session 跑，不在主 session 跑。為什麼：讀文件、讀程式碼、起草都很吃上下文，拆出去主 session 才撐得久。
-- 主 session 用 `<平台> spawn --role spec_writer --task <任務單>` 派（`<平台>` 見 dispatch）；`runtime.platform` 是 `none` 時主 session 自己跑。
+- 主 session 用 `<平台> spawn --role spec_writer --task <任務單>` 派（`<平台>` 見 dispatch）；若平台回報「沒開幫手，請主 session 自己做」，主 session 自己跑。
 - 要拷問使用者時，spec_writer 把題目回報主 session，不自己開選項框；主 session 改寫成白話（這題在決定什麼、選錯會怎樣）再問使用者，把回答用 `<平台> send` 傳回，維持單一溝通窗口。
 
 ## 目標

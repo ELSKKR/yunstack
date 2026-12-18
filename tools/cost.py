@@ -23,6 +23,7 @@ import argparse
 import datetime as dt
 import importlib.util
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any, Callable, Iterable
@@ -39,6 +40,27 @@ FIELDS = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_token
 READABLE_ENGINES = {"claude", "antigravity"}
 Row = tuple[str, str, str, list[int]]  # (session, part, model, counts in FIELDS order)
 MULTI_ACCOUNT = Path(__file__).resolve().parent.parent / "extras" / "multi-account" / "multi_account.py"
+# API list price in USD per million tokens: (input, cache read, output). Copied 2026-12-16 from
+# https://platform.claude.com/docs/en/about-claude/pricing and https://aistudio.google.com/docs/pricing
+PRICES_DATE = "2026-12-16"
+PRICES = {
+    "claude-fable-5-2": (8, 0.2, 40), "claude-fable-5-1": (10, 0.25, 50), "claude-fable-5": (10, 1, 50),
+    "claude-opus-5-5": (4, 0.2, 20), "claude-opus-5": (5, 0.5, 25), "claude-opus-4-8": (5, 0.5, 25),
+    "claude-opus-4-7": (5, 0.5, 25), "claude-opus-4-6": (5, 0.5, 25), "claude-opus-4-5": (5, 0.5, 25),
+    "claude-sonnet-5-5": (2, 0.1, 10), "claude-sonnet-5": (2, 0.2, 10), "claude-sonnet-4-6": (3, 0.3, 15),
+    "claude-sonnet-4-5": (3, 0.3, 15), "claude-haiku-5-5": (0.1, 0.01, 0.5), "claude-haiku-4-5": (1, 0.1, 5),
+    "gemini-4-carbon": (4, 0.2, 20), "gemini-4-neon": (3, 0.15, 15), "gemini-4-hydrogen": (1.5, 0.075, 7.5),
+}
+MODEL_SUFFIX_RE = re.compile(r"-(?:\d{8}|minimal|low|medium|high|xhigh|max)$")  # a release date, or agy's effort
+# Relative weight of each token kind against the subscription quota, in Sonnet 1-hour-cache-write tokens, from the
+# ratios one experiment measured: an estimate, not verified, for comparing rows only (never 5-hour percentages).
+# Both cache-write lifetimes weigh 1, so a usage record's cache_creation total is weighed without its 1h/5m split.
+QUOTA_WEIGHTS = {"cache_read": 0.020, "cache_write_1h": 1, "cache_write_5m": 1, "output": 4}
+QUOTA_MODEL_FACTORS = (("claude-opus-", 1.49), ("claude-sonnet-", 1.0))  # per token, by model family
+QUOTA_UNIT = "Sonnet 1 小時寫入百萬 token 當量"
+QUOTA_NOTE = (f"額度當量：單位是「{QUOTA_UNIT}」（讀快取 {QUOTA_WEIGHTS['cache_read']:.3f}、快取寫入 1、輸出 {QUOTA_WEIGHTS['output']}，"
+              f"Opus 每 token 再乘 {QUOTA_MODEL_FACTORS[0][1]}），依實驗比例推估、未驗證，僅供相對比較；"
+              "非快取輸入沒算進去，沒有係數的模型（例：Haiku）和 Claude 以外的引擎標「—」。")
 _remote_runner: Callable[..., tuple[int, str, str]] | None = None
 
 
@@ -105,6 +127,80 @@ def milestone_usage(files: Iterable[File], since: dt.datetime | None, unreadable
     return [(s, p, m, c) for (s, p, m), c in totals.items()]
 
 
+def usd(part: str, model: str, counts: list[int]) -> float | None:
+    """What these tokens would cost at API list price; None when the model's price is not in PRICES.
+
+ shortcut: a cache write is priced as 1-hour (2x input) in a main session and 5-minute (1.25x) elsewhere, and Haiku 5.5
+ at its price up to 100K-token prompts; price each reply by its own usage record if an exact figure is ever needed."""
+    name = MODEL_SUFFIX_RE.sub("", model)
+    if name not in PRICES:
+        return None
+    given, read, output = PRICES[name]
+    write = given * (2 if part == "主體" else 1.25)
+    return sum(n * price for n, price in zip(counts, (given, write, read, output))) / 1_000_000
+
+
+def quota_factor(model: str) -> float | None:
+    """The per-token factor of a model family (a release date or effort suffix dropped); None when not measured."""
+    name = MODEL_SUFFIX_RE.sub("", model)
+    return next((f for prefix, f in QUOTA_MODEL_FACTORS if name.startswith(prefix)), None)
+
+
+def quota_parts(part: str, model: str, counts: list[int]) -> tuple[float, float, float] | None:
+    """(cache read, cache write, output) of one row in QUOTA_UNIT; None without a coefficient: a model family not in
+ QUOTA_MODEL_FACTORS, a row of another engine (Antigravity, even running Claude), or non-cached input only."""
+    factor = quota_factor(model)
+    _, write, read, output = counts
+    if factor is None or part.startswith("Antigravity") or not (write or read or output):
+        return None
+    assert QUOTA_WEIGHTS["cache_write_1h"] == QUOTA_WEIGHTS["cache_write_5m"]  # else the split must be kept
+    return (read * QUOTA_WEIGHTS["cache_read"] * factor / 1_000_000,
+            write * QUOTA_WEIGHTS["cache_write_1h"] * factor / 1_000_000,
+            output * QUOTA_WEIGHTS["output"] * factor / 1_000_000)
+
+
+def _quota_cells(found: list[tuple[float, float, float]]) -> tuple[str, str]:
+    """The quota cell and the read/write/output share cell of the rows that have a coefficient."""
+    total = sum(sum(p) for p in found)
+    if not found or not total:
+        return "—", "—"
+    read, write, output = (sum(p[i] for p in found) / total for i in range(3))
+    return f"{total:.2f}", f"讀 {read:.1%}／寫 {write:.1%}／出 {output:.1%}"
+
+
+def engine_summary(rows: list[Row]) -> list[str]:
+    """The estimated cost and one table row per engine, whatever account the sessions ran under."""
+    total = sum(sum(counts) for *_, counts in rows)
+    table, cost, unpriced = [], 0.0, set()
+    for engine in ("Claude", "AGY"):
+        own = [row for row in rows if row[1].startswith("Antigravity") == (engine == "AGY") and sum(row[3])]
+        if not own:
+            continue
+        prices = [usd(part, model, counts) for _, part, model, counts in own]
+        unpriced |= {row[2] for row, price in zip(own, prices) if price is None}
+        known = [price for price in prices if price is not None]
+        cost += sum(known)
+        used = sum(sum(row[3]) for row in own)
+        money = f"${sum(known):,.2f}" if known else "無定價"
+        found = [q for q in (quota_parts(part, model, counts) for _, part, model, counts in own) if q is not None]
+        units, shares = _quota_cells(found)
+        table.append(f"| {engine} | {len({row[0] for row in own})} | {used:,} | {used / total:.1%} | {money} "
+                     f"| {units} | {shares} |")
+    if not table:
+        return []
+    note = f"；無定價、沒算進美金：{'、'.join(sorted(unpriced))}" if unpriced else ""
+    return [f"照 API 定價換算約 {cost:,.2f} 美元（官網 {PRICES_DATE} 的價格；訂閱方案不是這樣收費，只供比較{note}）", "",
+            "| 引擎 | session 數 | 總用量 | 占比 | 約美金 | 額度當量 | 讀／寫／出比重 |",
+            "|---|---:|---:|---:|---:|---:|---:|", *table, ""]
+
+
+def _no_quota_models(rows: list[Row]) -> str:
+    """The Claude models in the table that have no quota coefficient, named like the unpriced ones."""
+    missing = sorted({model for _, part, model, counts in rows
+                      if not part.startswith("Antigravity") and sum(counts) and quota_factor(model) is None})
+    return f"本表沒有額度係數的模型：{'、'.join(missing)}。" if missing else ""
+
+
 def render(rows: list[Row], uncounted: list[str], since_text: str, estimate: int | None = None,
            factor: float = 2) -> str:
     """factor is experiment.stop_factor, the same factor as run-experiment's stop rule."""
@@ -121,18 +217,23 @@ def render(rows: list[Row], uncounted: list[str], since_text: str, estimate: int
     lines = [
         f"花費：合計 {total:,} tokens（{sessions} 個 session，基準 {since_text} 之後，{scope}）",
         "",
-        "| session | 部分 | 模型 | input | cache 寫 | cache 讀 | output | 合計 |",
-        "|---|---|---|---:|---:|---:|---:|---:|",
+        *engine_summary(rows),
+        QUOTA_NOTE + _no_quota_models(rows),
+        "",
+        "| session | 部分 | 模型 | input | cache 寫 | cache 讀 | output | 合計 | 額度當量 |",
+        "|---|---|---|---:|---:|---:|---:|---:|---:|",
     ]
     for session, part, model, counts in rows:
         numbers = " | ".join(f"{n:,}" for n in counts)
-        lines.append(f"| {session} | {part} | {model} | {numbers} | {sum(counts):,} |")
+        found = quota_parts(part, model, counts)
+        units = _quota_cells([found])[0] if found else "—"
+        lines.append(f"| {session} | {part} | {model} | {numbers} | {sum(counts):,} | {units} |")
     for engine in uncounted:
         if "：" in engine and "未計入" in engine:
             label, note = engine.split("：", 1)
-            lines.append(f"| {label} | — | — | {note} | | | | |")
+            lines.append(f"| {label} | — | — | {note} | | | | | — |")
         else:
-            lines.append(f"| {engine} | — | — | 未計入（讀不到用量） | | | | |")
+            lines.append(f"| {engine} | — | — | 未計入（讀不到用量） | | | | | — |")
     if uncounted:
         lines.append(f"\n[WARN] 以下引擎或帳號未計入（讀不到逐字稿或尚未支援）：{'、'.join(uncounted)}")
     if estimate:
@@ -172,14 +273,8 @@ def config_dirs(root: Path, given: list[str], home: Path | None = None) -> tuple
     return _dedupe_paths(dirs), ""
 
 
-def _engines(cfg: dict) -> list[str]:
-    engines = cfg.get("engines") or {}
-    names = [engines.get("primary"), *(engines.get("workers") or [])]
-    return [name for name in dict.fromkeys(names) if name and name not in READABLE_ENGINES]
-
-
-def _configured_engines(cfg: dict, root: Path) -> tuple[list[str], list[str]]:
-    """(active engines from roles.yaml or workflow.yaml, all configured engines across both)."""
+def _configured_engines(cfg: dict, root: Path) -> list[str]:
+    """The engines roles.yaml names, because it decides who is spawned; workflow.yaml's only without a usable one."""
     engines = cfg.get("engines") or {}
     cfg_names = [n for n in [engines.get("primary"), *(engines.get("workers") or [])] if n]
     role_names: list[str] = []
@@ -192,27 +287,25 @@ def _configured_engines(cfg: dict, root: Path) -> tuple[list[str], list[str]]:
         if not validate_roles(roles_data):
             for entry in (roles_data.get("roles") or {}).values():
                 role_names += [r["engine"] for r in role_choices(entry) if r.get("engine")]
-    active = list(dict.fromkeys(role_names or cfg_names))
-    all_names = list(dict.fromkeys([*role_names, *cfg_names]))
-    return active, all_names
+    return list(dict.fromkeys(role_names or cfg_names))
 
 
 def uncounted_engines(cfg: dict, root: Path, has_claude: bool, has_agy: bool) -> tuple[list[str], bool]:
     """(uncounted engine names, whether project actively uses claude)."""
-    active_engines, all_engines = _configured_engines(cfg, root)
-    uncounted = [name for name in all_engines if name not in READABLE_ENGINES]
-    if "antigravity" in all_engines and not has_agy and "antigravity" not in uncounted:
+    engines = _configured_engines(cfg, root)
+    uncounted = [name for name in engines if name not in READABLE_ENGINES]
+    if "antigravity" in engines and not has_agy and "antigravity" not in uncounted:
         uncounted.append("antigravity")
-    if "claude" in active_engines and not has_claude and has_agy and "claude" not in uncounted:
+    if "claude" in engines and not has_claude and has_agy and "claude" not in uncounted:
         uncounted.append("claude")
-    return uncounted, ("claude" in active_engines)
+    return uncounted, ("claude" in engines)
 
 
 def _project_engines(cfg: dict, root: Path) -> tuple[list[str], bool]:
     """(uncounted unsupported engines, whether the project uses any readable engine)."""
-    active, all_names = _configured_engines(cfg, root)
-    uses_readable = any(name in READABLE_ENGINES for name in active)
-    uncounted = [name for name in all_names if name not in READABLE_ENGINES]
+    engines = _configured_engines(cfg, root)
+    uses_readable = any(name in READABLE_ENGINES for name in engines)
+    uncounted = [name for name in engines if name not in READABLE_ENGINES]
     return uncounted, uses_readable
 
 

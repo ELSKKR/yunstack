@@ -14,6 +14,13 @@ from typing import Callable
 GIT_MISSING = "找不到 git（沒裝或不在 PATH）"
 MISSING_CODE = 127  # what a shell gives for a command it cannot find
 STATE_REL = Path(".yunstack") / "state.json"
+WORKTREES_PREFIX = ".claude/worktrees/"  # workspaces inside the project are not part of its change
+
+
+def untracked_outside_workspaces(listed: list[str]) -> list[str]:
+    """The one filter for `git ls-files --others` output: drops workspaces under .claude/worktrees/ (ignored by the
+ project or not) and nested repositories (git lists those as a folder ending in "/", which is not a file)."""
+    return [p for p in listed if p and not p.endswith("/") and not (p + "/").startswith(WORKTREES_PREFIX)]
 
 
 def _find_dot_git(path: Path) -> Path | None:

@@ -210,6 +210,8 @@ main { margin-left: var(--rail-w); height: 100vh; display: flex; flex-direction:
 .meta { display: flex; flex-wrap: wrap; gap: 0.35rem 0.75rem; align-items: center; margin-top: 0.75rem; font-size: 0.8125rem; color: var(--ink-2); }
 .tag { display: inline-block; font-size: 0.75rem; font-weight: 600; padding: 0.05rem 0.45rem; border-radius: 999px; white-space: nowrap; }
 .tag.mod, .tag.kept { background: color-mix(in oklch, var(--st-mod) 14%, transparent); color: var(--st-mod); }
+.tag.noeffect { background: color-mix(in oklch, var(--ink-2) 14%, transparent); color: var(--ink-2); margin-left: 0.5rem; }
+.noeffect-note { margin: 0.5rem 0 0; max-width: 65ch; font-size: 0.8125rem; color: var(--ink-2); border-left: 3px solid var(--ink-2); padding-left: 0.6rem; }
 .tag.dirty { background: color-mix(in oklch, var(--st-dirty) 14%, transparent); color: var(--st-dirty); }
 
 .tag.rec, .pz.rec { background: oklch(94% 0.035 290); color: oklch(40% 0.12 290); border-color: oklch(85% 0.05 290); }
@@ -756,7 +758,7 @@ let pendingLoosen = null;  // the request to repeat once the user confirms loose
 /* ---------- 中英文字：畫面文字以繁中寫，英文版查這張表 ---------- */
 const EN = {
   "yunstack 設定面板": "yunstack settings", "搜尋設定": "Search settings", "搜尋設定（中文或英文）": "Search settings",
-  "專案改過": "Project set", "還沒存": "Unsaved", "有錯": "Error", "存檔": "Save", "放棄改動": "Discard",
+  "專案改過": "Project set", "此平台無作用": "No effect here", "還沒存": "Unsaved", "有錯": "Error", "存檔": "Save", "放棄改動": "Discard",
   "完成": "Done", "設定分頁": "Settings pages", "設定詳細": "Setting details", "深色": "Dark", "淺色": "Light",
   "深色模式": "Dark mode", "專案：": "Project: ", "開始": "Start", "確認切換": "Switch", "取消": "Cancel",
   "（沒設）": "(not set)", "（沒有）": "(none)", "開": "On", "關": "Off", "{n} 項": "{n} items", "{n} 條": "{n} rules",
@@ -968,7 +970,8 @@ function rowFor(item) {
     onfocus: () => select({ type: "item", path: item.path }),
     onclick: () => focusDetail(),
   }, [
-    el("span", { class: "name" }, [document.createTextNode(item.label), recOf(item.path) ? recTag() : null]),
+    el("span", { class: "name" }, [document.createTextNode(item.label), recOf(item.path) ? recTag() : null,
+      item.no_effect ? el("span", { class: "tag noeffect", text: T("此平台無作用") }) : null]),
     el("span", { class: "val" }),
     el("span", { class: "mark", "aria-hidden": "true" }),
   ]);
@@ -1258,6 +1261,7 @@ function renderDetail() {
   }
   fill(detail,
     ...detailHead(item.label, item.path, item.help, itemMeta(item, show(item.preset, item))),
+    item.no_effect ? el("p", { class: "noeffect-note", role: "note", text: item.no_effect }) : null,
     recBox(item.path),
     editor(item, false, false),
     item.module ? moduleCopy(item) : null,

@@ -191,9 +191,15 @@ class TestServer(PanelCase):
         self.serve()
         self.assertNotIn("testing.sandbox_driver", self.items())
 
+    def test_engines_setting_is_off_the_panel_because_roles_decide(self):
+        self.serve()
+        self.assertFalse([path for path in self.items() if path.startswith("engines.")])
+        with self.assertRaises(sp.PanelError):
+            sp.apply_settings(self.root, changes={"engines.primary": "antigravity"})
+
     def test_choice_options_match_what_the_config_check_allows(self):
         allowed = {
-            "runtime.platform": wc.ALLOWED_RUNTIME_PLATFORMS, "engines.primary": wc.ALLOWED_ENGINES,
+            "runtime.platform": wc.ALLOWED_RUNTIME_PLATFORMS,
             "review.acceptance": wc.ALLOWED_ACCEPTANCE, "review.human_merge_gate": wc.ALLOWED_HUMAN_GATES,
             "testing.sandbox_level": wc.ALLOWED_SANDBOX_LEVELS, "cicd.tier": wc.ALLOWED_CICD_TIERS,
             "cicd.trigger": wc.ALLOWED_CICD_TRIGGERS, "git.remote_mode": wc.ALLOWED_REMOTE_MODES,
@@ -882,6 +888,12 @@ class TestSetupWithExistingConfig(PanelCase):
         self.serve(setup=True)
         self.assertEqual(self.state()["recommendations"]["retro.max_human_items"]["value"], 4)
 
+    def test_recommendations_in_another_encoding_are_skipped_not_fatal(self):
+        (self.root / ".yunstack" / "recommendations.json").write_bytes(b"\xff\xfe")
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.serve(setup=True)
+        self.assertEqual(self.state()["recommendations"], {})
+
     def test_looser_safety_rule_still_asks(self):
         self.serve(setup=True)
         rule = self.items()["safety_hooks.rules.push_main"]["current"]
@@ -1061,6 +1073,21 @@ class TestHtmlSafeJson(PanelCase):
             self.assertNotIn(char, raw)
         self.assertIn(name, json.loads(raw)["error"])
 
+    def test_json_that_is_not_utf8_is_refused_with_a_reason(self):
+        self.serve()
+        request = urllib.request.Request(self.base + "/api/save", method="POST", data=b"\x80\x81",
+                                         headers={"X-Panel-Token": self.token})
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(urllib.error.HTTPError) as caught:
+            urllib.request.urlopen(request, timeout=10)
+        with caught.exception:
+            self.assertEqual(caught.exception.code, 400)
+
+    def test_from_json_file_that_is_not_utf8_is_refused_with_a_reason(self):
+        path = self.root / "changes.json"
+        path.write_bytes(b"\x80\x81")
+        with self.assertRaises(sp.PanelError):
+            sp._load_json_changes(str(path))
+
 
 class TestRetroRoleAndSwitchPanel(PanelCase):
     """ & settings panel exposes retro_writer and retro.auto_run, and dashes retro_writer when off."""
@@ -1216,6 +1243,26 @@ class TestUnattendedSetupApply(PanelCase):
         cfg = wc.load_valid_config(project_root=self.root)
         self.assertEqual(wc.safety_rules(cfg["safety_hooks"])["push_main"]["default"], "off")
 
+    def test_apply_settings_takes_the_one_word_form_of_a_safety_rule(self):
+        def saved(rule):
+            return wc.load_valid_config(project_root=self.root)["safety_hooks"]["rules"][rule]
+
+        sp.apply_settings(self.root, changes={"safety_hooks.rules.push_main": "block"})
+        self.assertEqual(saved("push_main"), {"default": "block", "sleep": "block", "limit": "block"})
+        # sleep has nobody to ask, so `ask` blocks there
+        sp.apply_settings(self.root, changes={"safety_hooks.rules.push_main": "ask"}, confirm_loosen=True)
+        self.assertEqual(saved("push_main"), {"default": "ask", "sleep": "block", "limit": "ask"})
+        sp.apply_settings(self.root, changes={"safety_hooks.rules.push_main": {"default": "block", "sleep": "block"}})
+        self.assertEqual(saved("push_main"), {"default": "block", "sleep": "block", "limit": "block"})
+
+        before = self.workflow()
+        with self.assertRaises(sp.PanelError):  # looser than the file, not confirmed
+            sp.apply_settings(self.root, changes={"safety_hooks.rules.push_main": "off"})
+        for bad in ("blok", None, 3, ["block"], {"default": "nope"}, {"night": "block"}, {}):
+            with self.subTest(bad=bad), self.assertRaisesRegex(sp.PanelError, "block、ask、off"):
+                sp.apply_settings(self.root, changes={"safety_hooks.rules.push_main": bad})
+        self.assertEqual(self.workflow(), before)
+
     def test_apply_settings_auto_selects_roles_template_using_fake_runner(self):
         folder = self._fresh_dir("auto-roles")
 
@@ -1277,6 +1324,62 @@ class TestYamlScalarReservedWords(unittest.TestCase):
         for word in ("main", "master", "personal-app", "off", "herdr"):
             with self.subTest(word=word):
                 self.assertEqual(sp.yaml_scalar(word), word)
+
+
+class TestNoEffectOnThisPlatform(PanelCase):
+    """Settings Mira never reads are marked on the panel when runtime.platform is mira."""
+
+    def rows(self, platform, lang="zh"):
+        (self.root / ".yunstack" / "workflow.yaml").write_text(
+            f"preset: personal-app\nruntime:\n  platform: {platform}\n", encoding="utf-8")
+        project = sp.Project(self.root)
+        return {i["path"]: i for s in project.state(lang, sp.Target(project))["sections"] for i in s["items"]}
+
+    def test_mira_marks_the_two_runtime_settings(self):
+        rows = self.rows("mira")
+        for path in ("runtime.autocompact_tokens", "runtime.auto_trust_worktree"):
+            with self.subTest(path=path):
+                self.assertIn("此平台無作用", rows[path]["no_effect"])
+        compact = rows["runtime.autocompact_tokens"]["no_effect"]
+        self.assertIn("Mira", compact)
+        self.assertIn("帳號", compact)
+        self.assertIn("doctor", compact)
+        self.assertIsNone(rows["runtime.auto_handoff"].get("no_effect"))
+        self.assertIn("Mira", self.rows("mira", lang="en")["runtime.autocompact_tokens"]["no_effect"])
+
+    def test_other_platforms_mark_nothing(self):
+        for platform in ("herdr", "none"):
+            with self.subTest(platform=platform):
+                rows = self.rows(platform)
+                self.assertFalse([p for p, r in rows.items() if r.get("no_effect")])
+
+    def test_the_page_shows_the_mark(self):
+        html = (Path(sp.__file__).parent / "panel" / "index.html").read_text(encoding="utf-8")
+        self.assertIn("no_effect", html)
+
+
+class TestWrittenPresetRule(PanelCase):
+    """審查第 1 輪：the panel reads the project's preset by the same rule as merge_config: only missing or null is
+ personal-app; an empty or falsy value is an unknown preset, not a quiet personal-app."""
+
+    def project_with(self, text):
+        (self.root / ".yunstack" / "workflow.yaml").write_text(text, encoding="utf-8")
+        return sp.Project(self.root)
+
+    def test_empty_preset_is_not_read_as_personal_app(self):
+        for text in ('preset: ""\n', "preset: 0\n"):
+            with self.subTest(text=text):
+                project = self.project_with(text)
+                self.assertNotEqual(project.preset_name(), "personal-app")
+                with self.assertRaisesRegex(FileNotFoundError, "Unknown preset"):
+                    sp.Target(project).base()
+
+    def test_missing_or_null_preset_is_personal_app(self):
+        for text in ("retro:\n  max_human_items: 4\n", "preset:\n", "preset: null\n"):
+            with self.subTest(text=text):
+                project = self.project_with(text)
+                self.assertEqual(project.preset_name(), "personal-app")
+                self.assertEqual(sp.Target(project).base()["preset"], "personal-app")
 
 
 if __name__ == "__main__":

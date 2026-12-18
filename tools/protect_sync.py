@@ -20,6 +20,7 @@ from typing import Any
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from tools.cli_args import parse_or_exit
 from tools.workflow_config import load_workflow_config, safety_rules
 
 SETTINGS_REL = Path(".claude") / "settings.json"
@@ -110,13 +111,13 @@ def main() -> None:
         sys.stdout.reconfigure(encoding="utf-8")
     except AttributeError:
         pass
-    args = sys.argv[1:]
-    if "-h" in args or "--help" in args:
+    parsed = parse_or_exit(sys.argv[1:], values={"--project": "專案資料夾"}, switches=("--check",), max_positionals=0)
+    if parsed.help:
         print(__doc__.strip())
         return
-    project = Path(args[args.index("--project") + 1]) if "--project" in args else Path.cwd()
+    project = Path(given) if (given := parsed.value("--project")) is not None else Path.cwd()
     try:
-        if "--check" in args:
+        if parsed.has("--check"):
             lines = drift(project)
             print("\n".join(lines) if lines else ".claude/settings.json 的規則和 protected_paths 一致")
             sys.exit(1 if lines else 0)

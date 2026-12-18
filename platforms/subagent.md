@@ -14,18 +14,22 @@
 | archive | 從 sessions 移除 |
 | rotate | 請使用者開新對話 |
 
-- **spawn**：model 與 effort 讀 `.yunstack/roles.yaml` 的崗位；prompt 先指定工作資料夾，再叫它讀任務單。
+- **spawn**：model 與 effort 讀 `.yunstack/roles.yaml` 的崗位；prompt 先指定工作資料夾，再叫它讀任務單。輸出會印「沒登記請手動寫進 `.yunstack/state.json` 的 `sessions`」，主 session 照此手動寫入。
 - **send**：子代理跑完就結束，收不到後續訊息，只能重派。
-- **rotate**：新對話第一句貼 `platform_ctl.py rotate` 印出的那句；使用者轉告「已接管」後，舊對話才停止派工。
+- **rotate／takeover**：統一回報「無法起新主，請使用者轉告」；新對話第一句貼 `platform_ctl.py rotate` 印出的那句，新對話單獨印一行「已接管」、使用者轉告後，舊對話才停止派工。
+- **wait_done／triage_auth／machines**：子代理跑完會自動通知，不用輪詢；不會產生認證阻塞通知，也不支援遠端機器清單（皆回報 `[INFO]` 與結束碼 0，加 `--json` 回合法 JSON）。
+- **capabilities**：支援 `helpers`；不支援 `auto_register_sessions`、`auto_rotate`、`multi_account`、`multi_engine`、`worktree_hooks`、`auth_triage`、`remote_machines`。
 
 ## 坑
 
 | 坑 | 處理 |
 |---|---|
-| 只能派 claude 引擎 | 崗位設 antigravity 時 spawn 拒絕 |
+| 只能派 claude 引擎 | 崗位設 antigravity 時 spawn 拒絕（`multi_engine` 為不支援） |
 | 子代理收不到訊息 | send、broadcast 改成重派或寫狀態檔 |
-| 起不了新主 session | rotate 交給使用者開新對話 |
-| 沒有子 session 位址 | sessions 的 address 填子代理的名稱或代號 |
+| 起不了新主 session | rotate 與 takeover 統一回報「無法起新主，請使用者轉告」，交給使用者開新對話 |
+| 沒有子 session 位址、不會自動登記 | spawn 印「沒登記請手動寫」，由主 session 手動補進 `sessions`，`address` 填子代理的名稱或代號 |
+| 無法在隔離 worktree 掛獨立 session 的讀檔前 hook | `capabilities --check worktree_hooks` 回報不支援，`blackbox-test` 改用交回後逐字稿檢查 |
+| 不支援多帳號派工 | `capabilities --check multi_account` 回報不支援，多帳號選配只在支援多帳號的平台有效 |
 
 ## 加新平台
 

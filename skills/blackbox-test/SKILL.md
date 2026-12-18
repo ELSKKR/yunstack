@@ -25,7 +25,7 @@ description: 結果驗收：另派一個崗位，不看程式碼，只照規格�
    - `testing.sandbox_level`。
    - 不給 diff、`review.blackbox.hidden_files` 列的檔（預設 `proof.md`）、implementer 的回報。
 3. 「不看程式碼」照引擎落實：
-   - `claude`：派工前在 worktree 的 `.claude/settings.local.json` 掛 `hooks/blackbox_guard.py --spec <規格>`（範例 `hooks/blackbox-hooks.json.example`），讀白名單外的檔前就擋下。hook 只對在該 worktree 開的獨立 session 有效；`runtime.platform` 是 `subagent` 時掛不上，改用下一條。
+   - `claude`：派工前先查 `python <yunstack>/tools/platform_ctl.py capabilities --check worktree_hooks`；若平台回報支援，於 worktree 的 `.claude/settings.local.json` 掛 `hooks/blackbox_guard.py --spec <規格>`（範例 `hooks/blackbox-hooks.json.example`），讀白名單外的檔前就擋下；若平台回報不支援，改用下一條（平台細節見 `platforms/<runtime.platform>.md`）。
    - 其他引擎、或沒掛上 hook：交回後由主 session 讀它的逐字稿（agent 每一步的紀錄），找讀過白名單外檔案的動作；有就這次作廢重跑。掃描程式尚未實作；Antigravity 逐字稿位置：資訊不足。查到該引擎有同類的動作前攔截機制，就改接那個。
 4. `<規格>/acceptance.md`：格式照零件 proof，一條 `情境：` 條件一段、標題寫 spec.md 上那條的 FR／NFR 編號，每段給「過」「不過」「待人工驗收」，附自己拍的截圖或輸出。
 5. 依 `testing.sandbox_level`：L1 跑指令看輸出；L2 再加無頭瀏覽器截圖；L0、L3 沒有能自動操作的情境，全部標「待人工驗收」。

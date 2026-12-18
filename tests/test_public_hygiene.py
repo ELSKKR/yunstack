@@ -513,5 +513,19 @@ class TestPublicCiWorkflow(unittest.TestCase):
             self.assertNotIn(forbidden, lower, f"Public CI workflow must not depend on {forbidden}")
 
 
+class TestWorktreesInsideRepoAreNotScanned(unittest.TestCase):
+    def test_whitelist_walk_skips_claude_worktrees(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tools").mkdir()
+            (root / "tools" / "ok.py").write_text("x = 1\n", encoding="utf-8")
+            leak = root / ".claude" / "worktrees" / "alpha" / "tools" / "leak.py"
+            leak.parent.mkdir(parents=True)
+            leak.write_text("p = 'C:/Users/someone/private'\n", encoding="utf-8")
+            files = [p.relative_to(root).as_posix() for p in iter_whitelist_files(root)]
+            self.assertEqual(files, ["tools/ok.py"])
+
+
 if __name__ == "__main__":
     unittest.main()

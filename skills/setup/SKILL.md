@@ -29,12 +29,19 @@ description: 建立或補齊專案的 yunstack 設定（workflow.yaml、roles.ya
 
 | 段 | 何時 | 問什麼 |
 |---|---|---|
-| 第一段 | start-project 前 | preset、roles.yaml、平台與引擎、遠端、工作區、要不要接 CI |
+| 第一段 | start-project 前 | preset、roles.yaml、平台與引擎、多帳號、遠端、工作區、要不要接 CI |
 | 第二段 | start-project 後 | 測試指令、constitution、AGENTS 索引、環境、保護路徑、沙盒、CI 細節、審查規則 |
 
 - 選值題（從選項挑一個值的設定）一律在設定面板問，不在對話裡問，讓使用者能一次總覽所有開關與預設值：兩段都由你直接跑 `python <yunstack>/tools/settings_panel.py --setup` 打開面板，不問要不要開，也不叫使用者自己跑；已有 `.yunstack/workflow.yaml`（bootstrap 安裝時就會建立）照樣開，現有的值與 `.yunstack/recommendations.json` 的推薦值會先填好。指令要等使用者按「完成」才結束，所以放背景執行並等它結束，同時告訴使用者面板已打開、網址、看完按「完成」；結束時指令印出填了哪些值。無瀏覽器或無人值守環境改跑 `python <yunstack>/tools/settings_panel.py --setup --apply --preset <preset> [--set key=value ...]` 直接寫入設定檔（也會自動對齊 git 預設分支到 `git.main_branch`）。再接著做要讀專案或動手的事（偵測沙盒並試跑、找測試指令、`git init` 前先問並在建立後確認 `git.main_branch` 與預設分支一致、constitution 與 REVIEW.md、接線），最後把填的值告訴使用者，不再問一次選值題。平常只想改一兩個值時，使用者自己跑 `python <yunstack>/tools/settings_panel.py`（或加 `--apply --set ...`）。
-- 第一段的「平台與引擎」：`runtime.platform`（herdr、subagent 或 none 不派工，差別見 `platforms/README.md`）與 `engines`；「遠端」是 `git.remote_mode`；「工作區」是 `workspace`。
+- 第一段的「平台與引擎」：`runtime.platform`（可選值與差別見 `platforms/README.md`，亦可用 `python <yunstack>/tools/platform_ctl.py capabilities` 查詢目前平台能力），引擎由 `roles.yaml` 的各崗位決定；「遠端」是 `git.remote_mode`；「工作區」是 `workspace`。
 - 第二段的「測試指令」是 `verification.checks`，跑很久的（例：沙盒試跑、整套 E2E）再列進 `verification.slow_checks`：每回合 Stop hook 不跑，ship 與 CI 才跑，避免每回合都卡在慢速測試；「環境」是 `environment`；「保護路徑」是 `safety_hooks.protected_paths`；「沙盒」是 `testing.sandbox_level`；「CI 細節」是 `cicd`。
+
+### 多帳號（第一段）
+
+- 每個專案只問一次：已有 `.yunstack/state/multi-account-asked.txt` 或 `.yunstack/accounts.local.yaml` 就不問。不是設定值，所以在對話裡問，不在面板問；無人值守時不問、不寫檔，留給下次。
+- 問兩件事：有沒有同一家的多個帳號要輪流用；有的話是哪幾家（Claude、Antigravity，可複選）、各幾個。不偵測帳號、不讀登入憑證。
+- 問完把答案寫進 `.yunstack/state/multi-account-asked.txt`（一行，例「沒有」「claude 2、antigravity 2」），不寫帳號名稱或信箱；不寫在 `workflow.yaml`，換 preset 時註解會被洗掉。
+- 沒有：不再提。有：先講輪流用多個訂閱帳號可能違反服務條款、風險自負，再請使用者照 `<yunstack>/extras/multi-account/README.md` 的「設定步驟」做他選的那幾家；不自動設定。若 `python <yunstack>/tools/platform_ctl.py capabilities --check multi_account` 回報不支援，照其輸出說明須改用支援多帳號的平台才有效（支援清單見 `platforms/README.md`）。
 
 ### 審查規則（第二段）
 

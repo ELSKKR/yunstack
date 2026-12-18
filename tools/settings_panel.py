@@ -65,6 +65,21 @@ class PanelError(Exception):
 
 #---------- texts ----------
 
+# (runtime.platform, setting) -> why the setting does nothing there; the panel shows it beside the setting
+NO_EFFECT = {
+    ("mira", "runtime.autocompact_tokens"): {
+        "zh": "此平台無作用：Mira 開對話時傳不進壓縮門檻，要改 Mira 各 claude 帳號自己的設定"
+              "（settings.json 的 autoCompactWindow）；python tools/doctor.py 會比對兩邊是否一致。",
+        "en": "No effect on this platform: Mira cannot pass the threshold to a new conversation. Change each Mira claude "
+              "account's own setting (autoCompactWindow in its settings.json); python tools/doctor.py compares the two.",
+    },
+    ("mira", "runtime.auto_trust_worktree"): {
+        "zh": "此平台無作用：Mira 不會問工作資料夾要不要信任。",
+        "en": "No effect on this platform: Mira never asks whether to trust a work folder.",
+    },
+}
+
+
 def lang_of(value: str | None) -> str:
     """'zh' for any Chinese browser or setting, else 'en'."""
     if value and value.lower().startswith("zh"):
@@ -558,7 +573,7 @@ class Target:
     def base(self, text: str | None = None) -> dict[str, Any]:
         """What the values fall back to: the project's preset, or the preset's own base."""
         if self.preset is None:
-            name = wc.resolve_preset(str(self.raw(text).get("preset") or "personal-app"))
+            name = wc.resolve_preset(wc.written_preset(self.raw(text)))
             return wc.load_preset(name)
         base = str(wc.parse_yaml_text(self.text() if text is None else text).get("base") or self.preset)
         return wc.load_base(self.preset, base)
@@ -608,7 +623,7 @@ class Project:
 
     #----- state for the page -----
     def preset_name(self) -> str:
-        return str(wc.parse_yaml_text(Target(self).text()).get("preset") or "personal-app").removeprefix("beta/")
+        return wc.written_preset(wc.parse_yaml_text(Target(self).text())).removeprefix("beta/")
 
     def state(self, lang: str, target: Target) -> dict[str, Any]:
         text = target.text()
@@ -700,6 +715,9 @@ class Project:
             row["fields"] = [{"key": f["key"], "label": f[lang], "number": bool(f.get("number"))} for f in spec["fields"]]
         if kind == "bool" and path.startswith("modules."):
             row["module"] = keys[1]
+        platform = (merged.get("runtime") or {}).get("platform")
+        note = NO_EFFECT.get((platform, path)) if isinstance(platform, str) else None
+        row["no_effect"] = note[lang] if note else None
         return row
 
     #----- saving -----
@@ -728,8 +746,10 @@ class Project:
                     roles_changed.append(path)
                 elif isinstance(value, dict) and value.get("$reset"):
                     text = delete_setting(text, path)  # back to the preset value, old switch included
+                elif kind == "rule" and not (value and wc._valid_action(value)):
+                    return 400, {"errors": {path: "要是 block、ask、off 其中一個，或 {default: …, sleep: …, limit: …}"}}
                 else:  # an old switch would override (or contradict) the new value, so it goes
-                    text = set_yaml_value(delete_setting(text, path, keep_own=True), keys, normalize(value, kind), kind)
+                    text = set_yaml_value(delete_setting(text, path, keep_own=True), keys, normalize(value, kind, path), kind)
             for path in adopt or []:  # take the new preset's value for a setting the project had changed
                 if kind_of(path) in (None, "role"):
                     return 400, {"errors": {path: "不認得這個設定"}}
@@ -826,7 +846,9 @@ class Project:
         return filled
 
 
-def normalize(value: Any, kind: str) -> Any:
+def normalize(value: Any, kind: str, path: str = "") -> Any:
+    if kind == "rule" and not (isinstance(value, dict) and set(value) == set(wc.SAFETY_MODES)):
+        return wc.rule_modes(value, wc.SAFETY_RULE_DEFAULTS[path.split(".")[2]])  # `block` or some modes -> every mode
     if kind in ("number", "count"):
         if value is None or (isinstance(value, str) and value.strip() == ""):
             return None
@@ -907,7 +929,7 @@ def load_recommendations(path: Path) -> dict[str, dict[str, Any]]:
         return {}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError) as exc:  # broken JSON or not UTF-8
         print(f"推薦檔讀不了，略過：{exc}", file=sys.stderr)
         return {}
     result = {}
@@ -986,7 +1008,7 @@ def make_handler(project: Project, token: str, on_ready, on_finish):
                 return self._send(403, {"error": "pass code"})
             try:
                 body = json.loads(raw or b"{}")
-            except json.JSONDecodeError:
+            except ValueError:  # broken JSON or not UTF-8
                 return self._send(400, {"error": "JSON"})
             if not isinstance(body, dict):
                 return self._send(400, {"error": "JSON"})
@@ -1119,7 +1141,7 @@ def apply_settings(
     if project.setup and "git.main_branch" not in combined:
         detected = detect_default_branch(project.root)
         if detected:
-            target_preset = str(combined.get("preset") or "personal-app")
+            target_preset = wc.written_preset(combined)
             try:
                 preset_main = (wc.load_preset(wc.resolve_preset(target_preset)).get("git") or {}).get("main_branch")
             except (FileNotFoundError, ValueError):
@@ -1157,7 +1179,7 @@ def _load_json_changes(source: str) -> dict[str, Any]:
     try:
         raw = sys.stdin.read() if source == "-" else Path(source).read_text(encoding="utf-8")
         data = json.loads(raw)
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError) as exc:
         raise PanelError(f"無法讀取 --from-json {source}：{exc}") from exc
     if not isinstance(data, dict):
         raise PanelError("--from-json 內容必須是 JSON 物件（{\"設定路徑\": 值}）")

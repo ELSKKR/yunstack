@@ -320,5 +320,26 @@ class TestHookWithoutGit(unittest.TestCase):
         self.assertEqual(self.end_turn(FAILING_CHECK).returncode, 2)  # no tree id: nothing to call "unchanged"
 
 
+class TestChangedFilesLeaveOutWorkspaces(unittest.TestCase):
+    """The related-tests reading of the working tree leaves out .claude/worktrees/ like every other reader of
+ untracked files, even when the project does not ignore that folder."""
+
+    def test_worktree_files_are_not_changed_files(self):
+        from hooks.stop_checks import changed_working_files
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = make_repo(Path(tmp) / "p", files={"app.py": "1\n"})
+            wt = repo / ".claude" / "worktrees" / "a"
+            subprocess.run(["git", "-C", str(repo), "worktree", "add", "-q", "-b", "sandbox/a", str(wt)],
+                           check=True, capture_output=True)
+            loose = repo / ".claude" / "worktrees" / "b" / "tests"
+            loose.mkdir(parents=True)
+            (loose / "test_x.py").write_text("1\n", encoding="utf-8")
+            (repo / "app.py").write_text("2\n", encoding="utf-8")
+            try:
+                self.assertEqual(changed_working_files(repo), ["app.py"])
+            finally:
+                subprocess.run(["git", "-C", str(repo), "worktree", "remove", "--force", str(wt)], capture_output=True)
+
+
 if __name__ == "__main__":
     unittest.main()

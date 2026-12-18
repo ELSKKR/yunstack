@@ -10,7 +10,7 @@ description: 主 session 換手與安全暫停：把進行中的狀態寫進 sta
 ## 何時用
 
 - start-project 開工完成後換手，讓後續派工在乾淨脈絡開始。
-- 每份規格 ship 完（已合併或列進「等你測」）且 `runtime.auto_handoff` 是 `true`；不看上下文用量。`false` 時 dispatch 只提醒，人說換才用；但同一主 session 連續交付達 2 份規格後，`state_ctl.py` 會強制提醒換手（`handoff` 執行後計數歸零重新起算）。
+- 每份規格 ship 完（已合併或列進「等你測」）且 `runtime.auto_handoff` 是 `true`；不看上下文用量。`false` 時人說換才用；但每次合併成功 `state_ctl.py` 都會印換手提醒（不會被關掉；`handoff` 執行後計數歸零重新起算）。
 - 額度到門檻要等。
 - 使用者說「我要關機了」。
 
@@ -24,8 +24,8 @@ description: 主 session 換手與安全暫停：把進行中的狀態寫進 sta
 
 1. `.yunstack/state.json` 已更新：里程碑基準、模式與排程叫醒時間（額度要等時一定要填，避免 App 關掉後排程失效）、sleep 時的合約（set-mode）、規格相依與推定、進行中子 session 的位址與分支、已改成白話的待問清單、下一棒第一步。
 2. 指令：`python <yunstack>/tools/state_ctl.py handoff` 通過，產生 `HANDOFF.md`（會先驗證狀態檔，並自動查開啟中 PR 的 CI 結果寫進去）；有 `[FAIL]` 時先處理，或寫進下一棒第一步。
-3. 指令：`<平台> rotate` 起新主；新主先巡檢全部子 session 確認現場狀態，再回「已接管」。
-4. 新主回「已接管」後舊主才退出，避免交接失敗時無人接手：herdr 用 `<平台> takeover <新主位址>` 結束碼 0；subagent、none 由使用者轉告。
+3. 指令：`<平台> rotate` 起新主；若平台回報「無法起新主，請使用者轉告」，依平台輸出請使用者開新對話並貼上交接提示；若已自動起新主，新主先巡檢全部子 session 確認現場狀態，執行 `<平台> takeover`（不給位址）回報已接管，同一回合直接照 `HANDOFF.md` 的「下一棒第一步」往下做，不等使用者說繼續；只有要使用者決定或驗收的事才停下來問。
+4. 新主回報已接管後舊主才退出，避免交接失敗時無人接手：若 `<平台> rotate` 已起新主，在背景跑 `<平台> takeover <新主位址> --timeout 900`，等到結束碼 0 才退出；若 `<平台> rotate` 或 `<平台> takeover` 回報「無法起新主，請使用者轉告」，等使用者轉告新對話已單獨印出「已接管」後舊主才停止派工（各平台細節見 `platforms/<runtime.platform>.md`）。
 5. 只是要等（額度、關機），不換人時，做完第 1、2 點就停。
 
 ## 限制

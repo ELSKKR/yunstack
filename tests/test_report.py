@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from tests.cli_bad_inputs import assert_bad_inputs, bad_cases, run_tool
 from tools.report import build_report
 
 SPEC = (
@@ -188,6 +189,18 @@ class TestReportRiskAndRevert(unittest.TestCase):
         self.assertRegex(risk, r"變數名可更清楚</td><td>[^<]*</td><td>已修 def5678")
         self.assertRegex(risk, r"註解過時</td><td>[^<]*</td><td>未修")
 
+    def test_importants_turned_into_todos_are_listed_as_known_limits(self):
+        text = REVIEW + "| 3 | reviewer_bugs | important | 正確性 | app.py:40 | 大檔案很慢 | 轉待辦：下一份規格改串流 |\n"
+        (self.spec / "review.md").write_text(text, encoding="utf-8")
+        risk = section(build_report(self.spec), "risk")
+        self.assertIn("已知限制", risk)
+        self.assertRegex(risk, r"app.py:40</td><td>大檔案很慢</td><td>[^<]*</td><td>轉待辦：下一份規格改串流")
+        self.assertNotIn("少判斷空值", risk)
+
+    def test_no_todo_no_known_limit_table(self):
+        (self.spec / "review.md").write_text(REVIEW, encoding="utf-8")
+        self.assertNotIn("已知限制", section(build_report(self.spec), "risk"))
+
     def test_risk_without_review_file_says_so(self):
         self.assertIn("沒有審查紀錄", section(build_report(self.spec), "risk"))
 
@@ -297,6 +310,13 @@ class TestPostMergeMarkerReport(unittest.TestCase):
             self.assertIn("NFR-001", ask)
             proof = section(html, "proof")
             self.assertIn('class="badge postmerge">合併後驗證', proof)
+
+
+class TestCommandLine(unittest.TestCase):
+    def test_bad_command_lines_exit_2_without_writing(self):
+        cases = bad_cases(("--out", "--merge-commit"), "--merge-commit", prefix=["specs/001-demo"])
+        cases += [(["specs/a", "specs/b"], "specs/b"), (["--out", "x.html"], "規格資料夾")]
+        assert_bad_inputs(self, "report.py", cases)
 
 
 if __name__ == "__main__":

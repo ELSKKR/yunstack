@@ -199,5 +199,40 @@ class TestCliTailAndSummary(unittest.TestCase):
         self.assertNotIn("Traceback", res.stderr)
 
 
+class TestTreeIdIgnoresWorkspaces(unittest.TestCase):
+    def test_worktree_inside_repo_keeps_tree_id(self):
+        import subprocess, tempfile
+        from pathlib import Path
+        from tools.run_checks import verification_tree_id, working_tree_ids
+        with tempfile.TemporaryDirectory() as tmp:
+            from tests.git_repo import make_repo
+            r = make_repo(Path(tmp) / "p", files={"app.py": "1\n"})
+            g = lambda *a: subprocess.run(["git", "-C", str(r), *a], check=True, capture_output=True, text=True)
+            before, pair = verification_tree_id(r), working_tree_ids(r)
+            wt = r / ".claude" / "worktrees" / "rev"
+            g("worktree", "add", "-q", "-b", "sandbox/rev", str(wt))
+            (r / ".claude" / "worktrees" / "loose.txt").write_text("x", encoding="utf-8")
+            try:
+                self.assertEqual(verification_tree_id(r), before)
+                self.assertEqual(working_tree_ids(r), pair)
+            finally:
+                subprocess.run(["git", "-C", str(r), "worktree", "remove", "--force", str(wt)], capture_output=True)
+
+
+class TestTreeIdWhenWorkspacesIgnored(unittest.TestCase):
+    def test_ignored_workspaces_folder_does_not_break_tree_id(self):
+        import tempfile
+        from pathlib import Path
+        from tests.git_repo import make_repo
+        from tools.run_checks import verification_tree_id, working_tree_ids
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_repo(Path(tmp) / "p", files={".gitignore": ".claude/worktrees/\n", "app.py": "1\n"})
+            before, pair = verification_tree_id(r), working_tree_ids(r)
+            (r / ".claude" / "worktrees" / "x").mkdir(parents=True)
+            (r / ".claude" / "worktrees" / "x" / "a.txt").write_text("x", encoding="utf-8")
+            self.assertEqual(verification_tree_id(r), before)
+            self.assertEqual(working_tree_ids(r), pair)
+
+
 if __name__ == "__main__":
     unittest.main()

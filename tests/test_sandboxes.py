@@ -184,7 +184,7 @@ class TestWorktreeSandbox(WorktreeRepoCase):
         alpha, beta = self._created("alpha"), self._created("beta")
         a, b = Path(alpha["path"]), Path(beta["path"])
         self.assertNotEqual(a, b)
-        self.assertEqual(a.parent, self.repo.parent / "proj-sandboxes")
+        self.assertEqual(a.parent, self.repo / ".claude" / "worktrees")
         self.assertEqual((alpha["branch"], beta["branch"]), ("sandbox/alpha", "sandbox/beta"))
         self.assertTrue(1 <= int(alpha["port"]) <= 65535)
 
@@ -366,7 +366,7 @@ class TestBlackboxHiddenFiles(WorktreeRepoCase):
             ("non_utf8", b"\xff\xfe\x00\x01"),
             ("unknown_preset", b"preset: nonexistent-preset-xyz\n"),
         ]
-        wt_path = self.repo.parent / "proj-sandboxes" / "bad-cfg"
+        wt_path = self.repo / ".claude" / "worktrees" / "bad-cfg"
         for label, payload in bad_configs:
             with self.subTest(case=label):
                 (self.repo / ".yunstack" / "workflow.yaml").write_bytes(payload)
@@ -430,7 +430,7 @@ class TestBlackboxHiddenFiles(WorktreeRepoCase):
         _git(self.repo, "add", "-A")
         _git(self.repo, "commit", "-q", "-m", "add spec")
 
-        wt_path = self.repo.parent / "proj-sandboxes" / "oob"
+        wt_path = self.repo / ".claude" / "worktrees" / "oob"
         bad_specs = [
             "../escape",
             "specs/../../escape",
@@ -583,7 +583,7 @@ class TestCloneWorkspaceAndIndexLockRetry(WorktreeRepoCase):
         self.assertEqual(len(sleeps2), 2)
 
     def test_clone_create_cleans_up_directory_when_checkout_fails(self):
-        bad_path = self.repo.parent / "proj-sandboxes" / "bad-branch-clone"
+        bad_path = self.repo / ".claude" / "worktrees" / "bad-branch-clone"
         res = self._create("bad-branch-clone", "--mode", "clone", "--branch", "bad..name")
         self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertFalse(bad_path.exists(), "failed clone create must clean up partial directory")
@@ -603,7 +603,7 @@ class TestCloneWorkspaceAndIndexLockRetry(WorktreeRepoCase):
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         info = dict(line.split("=", 1) for line in res.stdout.splitlines() if "=" in line)
         clone_path = Path(info["path"])
-        self.assertEqual(clone_path.parent, self.repo.parent / "proj-sandboxes")
+        self.assertEqual(clone_path.parent, self.repo / ".claude" / "worktrees")
 
         (clone_path / "from_wt_clone.txt").write_text("ok\n", encoding="utf-8")
         _git(clone_path, "add", "from_wt_clone.txt")
@@ -623,6 +623,137 @@ class TestCloneWorkspaceAndIndexLockRetry(WorktreeRepoCase):
         )
         self.assertEqual(rm_res.returncode, 0, rm_res.stdout + rm_res.stderr)
         self.assertFalse(clone_path.exists())
+
+
+class TestWorktreesInsideRepo(WorktreeRepoCase):
+    """New workspaces live in <repo>/.claude/worktrees/<name>; ones left in the old <repo>-sandboxes/<name> still work."""
+
+    def _run(self, *args, cwd=None):
+        return subprocess.run([sys.executable, str(WORKTREE_SCRIPT), *args], cwd=cwd or self.repo,
+                              capture_output=True, text=True, encoding="utf-8")
+
+    def _branch_exists(self, name):
+        return subprocess.run(["git", "-C", str(self.repo), "rev-parse", "--verify", "--quiet", f"refs/heads/{name}"],
+                              capture_output=True).returncode == 0
+
+    def test_both_modes_are_created_inside_the_repo_and_nothing_next_to_it(self):
+        inside = self.repo / ".claude" / "worktrees"
+        for name, mode in (("wt-a", "worktree"), ("clone-a", "clone")):
+            info = self._created(name, "--mode", mode)
+            self.assertEqual(Path(info["path"]), inside / name)
+            self.assertTrue((inside / name / "app.txt").is_file())
+        self.assertFalse((self.repo.parent / "proj-sandboxes").exists())
+        self.assertEqual(_git(self.repo, "status", "--porcelain"), "")  # the main repo does not see them
+
+    def test_a_repo_that_already_ignores_the_folder_gets_no_extra_exclude_line(self):
+        (self.repo / ".gitignore").write_text(".claude/worktrees/\n", encoding="utf-8")
+        _git(self.repo, "add", ".gitignore")
+        _git(self.repo, "commit", "-qm", "ignore worktrees")
+        self._created("alpha")
+        exclude = self.repo / ".git" / "info" / "exclude"
+        text = exclude.read_text(encoding="utf-8") if exclude.is_file() else ""
+        self.assertNotIn(".claude/worktrees/", text)
+
+    def test_exclude_line_is_written_once(self):
+        self._created("alpha")
+        self._created("beta")
+        text = (self.repo / ".git" / "info" / "exclude").read_text(encoding="utf-8")
+        self.assertEqual(text.count(".claude/worktrees/"), 1)
+
+    def test_unreadable_exclude_file_fails_and_leaves_nothing_behind(self):
+        exclude = self.repo / ".git" / "info" / "exclude"
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+        exclude.write_bytes(b"\xff\xfe not utf-8\n")
+        for mode in ("worktree", "clone"):
+            result = self._create("alpha", "--mode", mode)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn("exclude", result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+            self.assertFalse((self.repo / ".claude" / "worktrees" / "alpha").exists(), mode)
+            self.assertFalse(self._branch_exists("sandbox/alpha"), mode)
+        self.assertEqual(exclude.read_bytes(), b"\xff\xfe not utf-8\n")
+
+    def test_failed_create_does_not_write_the_exclude_line(self):
+        _git(self.repo, "branch", "sandbox/alpha")  # git worktree add fails: the branch is taken
+        for args in (("alpha", "--base", "no-such-commit"), ("alpha",), ("alpha", "--mode", "clone", "--branch", "a..b")):
+            result = self._create(*args)
+            self.assertNotEqual(result.returncode, 0, args)
+            self.assertNotIn("Traceback", result.stderr, args)
+        exclude = self.repo / ".git" / "info" / "exclude"
+        self.assertNotIn(".claude/worktrees/", exclude.read_text(encoding="utf-8") if exclude.is_file() else "")
+
+    def test_failed_blackbox_hiding_does_not_write_the_exclude_line(self):
+        # hiding the blackbox files fails on a workflow.yaml naming no real preset: the workspace is cleaned up,
+        # and the exclude line must not stay behind either
+        for rel, text in ((".yunstack/workflow.yaml", "preset: nope\n"), ("specs/001-d/proof.md", "x\n")):
+            (self.repo / rel).parent.mkdir(parents=True, exist_ok=True)
+            (self.repo / rel).write_text(text, encoding="utf-8")
+        _git(self.repo, "add", "-A")
+        _git(self.repo, "commit", "-qm", "blackbox setup")
+        result = self._create("bb", "--blackbox-spec", "specs/001-d")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertFalse((self.repo / ".claude" / "worktrees" / "bb").exists())
+        self.assertFalse(self._branch_exists("sandbox/bb"))
+        exclude = self.repo / ".git" / "info" / "exclude"
+        self.assertNotIn(".claude/worktrees/", exclude.read_text(encoding="utf-8") if exclude.is_file() else "")
+
+    def test_bad_names_fail_without_leaving_a_folder_or_branch(self):
+        for bad in ("a..b", "x/y", "x\\y", "..", ".hidden", ""):
+            result = self._create(bad)
+            self.assertNotEqual(result.returncode, 0, bad)
+            self.assertNotIn("Traceback", result.stderr, bad)
+            self.assertFalse(self._branch_exists(f"sandbox/{bad}"), bad)
+        inside = self.repo / ".claude" / "worktrees"
+        self.assertEqual(list(inside.iterdir()) if inside.exists() else [], [])
+        self.assertFalse((self.repo / ".claude" / "x").exists())
+
+    def test_library_create_rejects_a_name_that_leaves_the_folder(self):
+        spec = importlib.util.spec_from_file_location("sandbox_worktree_mod", WORKTREE_SCRIPT)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        for bad in ("../escape", "a..b", "x/y", None, 5):
+            with self.assertRaises(RuntimeError, msg=repr(bad)):
+                mod.create(self.repo, bad)
+        self.assertFalse((self.repo / ".claude" / "escape").exists())
+        self.assertFalse((self.repo.parent / "escape").exists())
+        self.assertFalse(self._branch_exists("sandbox/../escape"))
+
+    def test_old_location_linked_worktree_is_still_removed(self):
+        old = self.repo.parent / "proj-sandboxes" / "old-wt"
+        _git(self.repo, "worktree", "add", "-q", "-b", "sandbox/old-wt", str(old))
+        result = self._run("remove", str(old))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse(old.exists())
+
+    def test_old_location_managed_clone_is_still_fetched_and_removed(self):
+        import json
+        old = self.repo.parent / "proj-sandboxes" / "old-clone"
+        subprocess.run(["git", "clone", "-q", str(self.repo), str(old)], check=True, capture_output=True)
+        _git(old, "checkout", "-q", "-b", "sandbox/old-clone")
+        _git(old, "config", "user.name", "t")
+        _git(old, "config", "user.email", "t@example.com")
+        (old / ".git" / "yunstack-sandbox-clone.json").write_text(json.dumps(
+            {"managed": True, "mode": "clone", "main_repo": str(self.repo.resolve()), "name": "old-clone",
+             "branch": "sandbox/old-clone"}), encoding="utf-8")
+        (old / "old.txt").write_text("x\n", encoding="utf-8")
+        _git(old, "add", "old.txt")
+        _git(old, "commit", "-qm", "old clone work")
+        sha = _git(old, "rev-parse", "HEAD")
+        fetched = self._run("fetch", str(old))
+        self.assertEqual(fetched.returncode, 0, fetched.stdout + fetched.stderr)
+        self.assertEqual(_git(self.repo, "rev-parse", "sandbox/old-clone"), sha)
+        removed = self._run("remove", str(old))
+        self.assertEqual(removed.returncode, 0, removed.stdout + removed.stderr)
+        self.assertFalse(old.exists())
+
+    def test_unmarked_folder_inside_the_new_location_is_refused(self):
+        stray = self.repo / ".claude" / "worktrees" / "stray"
+        stray.mkdir(parents=True)
+        (stray / "keep.txt").write_text("keep\n", encoding="utf-8")
+        result = self._run("remove", str(stray))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue((stray / "keep.txt").is_file())
 
 
 if __name__ == "__main__":

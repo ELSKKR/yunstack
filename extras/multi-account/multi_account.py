@@ -584,7 +584,7 @@ def collect_remote_agy_usage(
                     continue
                 rows.append((
                     str(item.get("session") or acct_id),
-                    f"Antigravity ({acct_id}@{machine})",
+                    "Antigravity",  # the local label: one engine, however many accounts
                     str(item.get("model") or "?"),
                     parsed_counts,
                 ))

@@ -22,8 +22,17 @@ from pathlib import Path
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from tools.git_cmd import GIT_MISSING, git_missing, run_git
+from tools.git_cmd import GIT_MISSING, WORKTREES_PREFIX, git_missing, run_git
 from tools.workflow_config import load_workflow_config, validate_config
+
+WORKSPACES_EXCLUDE = f":(exclude){WORKTREES_PREFIX.rstrip('/')}"
+
+
+def _workspaces_pathspec(repo: Path) -> list[str]:
+    """Extra `git add` arguments that keep workspaces inside the project out of the tree. When git already ignores the
+ folder, `add -A` skips it and naming it in a pathspec would fail ("paths are ignored"), so nothing is added."""
+    ignored = run_git(repo, "check-ignore", "-q", WORKTREES_PREFIX)
+    return [] if ignored.returncode == 0 else ["--", ".", WORKSPACES_EXCLUDE]
 
 TAIL_LINES = 20
 STATE_FILE = Path(".yunstack") / "state" / "stop_checks.json"
@@ -81,7 +90,7 @@ def working_tree_id(repo: Path, *, ignore_evidence: bool = False) -> str:
             return result.stdout.strip()
 
         git("read-tree", "HEAD")
-        git("add", "-A")
+        git("add", "-A", *_workspaces_pathspec(repo))  # workspaces inside the project are not its change
         if ignore_evidence and (repo / "specs").is_dir():
             listed = git("ls-files", "--", "specs").splitlines()
             evidence = [p for p in listed if is_evidence_path(p)]
@@ -104,7 +113,7 @@ def working_tree_ids(repo: Path) -> tuple[str, str]:
             return result.stdout.strip()
 
         git("read-tree", "HEAD")
-        git("add", "-A")
+        git("add", "-A", *_workspaces_pathspec(repo))  # workspaces inside the project are not its change
         full = git("write-tree")
         if (repo / "specs").is_dir():
             listed = git("ls-files", "--", "specs").splitlines()

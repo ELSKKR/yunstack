@@ -8,19 +8,27 @@
 
 With --spec (item 6):
 - check_spec --stage post runs first; when it fails the plan is not printed and the exit code is 1.
-- <spec>/review.md headings `## 第 N 輪（<commit>）` say which rounds ran; a round whose next line
- `審查等級：…` says 修正輪 was a fix round. The next round is a full review when there is no round yet or
- spec.md changed since the last round's commit (amend); otherwise it is a fix round:
+- <spec>/review.md headings `## 第 N 輪（<commit>）` say which rounds ran; the next line `審查等級：…` says
+ 修正輪 (a fix round) or 收斂輪 (the convergence round); anything else was a full review.
+- A round with an important marked 已修, and the convergence round, need `### 根因掃描（第 N 輪）` (every call site of
+ the same check, fixed or why not); without it no round is planned, exit code 1.
+- The next round is a full review when there is no round yet or spec.md changed since the last round's commit
+ (amend). After a full review it is a fix round. After a fix round it is a fix round while the importants shrink
+ (that round had fewer than the one before, or none, and no row opens its note with 修正帶出：) and fewer than
+ FIX_ROUND_LIMIT fix rounds ran since the last full review; otherwise the convergence round. A fix round:
  - no code changed since that commit (docs, evidence, config, the spec folder): no reviewer, tests + check_spec only;
  - code changed: one reviewer_bugs set like round 1's first one, plus reviewer_verifier when the level has one,
- sent only for findings without a reproduction;
- - more than FIX_ROUND_LIMIT fix rounds since the last full review: stop, exit code 1.
+ sent only for findings without a reproduction.
+- Full reviews at review.max_rounds with an important still open: the convergence round too.
+- The convergence round: a root-cause scan over the whole change first, then one reviewer_bugs in a new session
+ (plus the verifier as in a fix round) over the whole change, base to HEAD. Once per spec.
+- After it (whatever changed since, an amend too): triage, no reviewer. An important still open (or turned into
+ a todo) that reviewer_security reported, that is in category 安全, or that sits in a review.sensitive_paths file
+ stops, exit code 1, for the user to decide; the rest become known limits and todos, exit code 0, can merge.
 
 
 - base defaults to verification.review_rules_ref (unwritten: git.main_branch), the same ref the reviewers read
  REVIEW.md from.
-- With --spec, full reviews already at review.max_rounds and an important still open in review.md: no next round,
- exit code 1, back to the main session.
 - --write-tasks writes one task file per reviewer under .yunstack/state/review/<spec>/ and adds its path as
  `task`: range, what the role looks at, the reproduction it must attach, the spec, and the scan of this
  PR from every review.static_analysis tool, or why it could not be read.
@@ -47,20 +55,21 @@ if __package__ in (None, ""):
 from tools.change_scope import (
     GitMissing, PlanError, _git, branch_files, changed_code_since, changed_lines, changed_since, sensitive_paths,
 )
-from tools.check_spec import HANDLED_RE, REVIEW_CATEGORIES, REVIEW_FILE, check, evidence_freshness, read_text, review_findings
-from tools.git_cmd import run_git
+from tools.check_spec import (
+    BROUGHT_IN, CONVERGE_LEVEL_RE, FIX_LEVEL_RE, HANDLED_RE, REVIEW_CATEGORIES, REVIEW_FILE, ROUND_RE, TODO_REFUSED_PREFIX,
+    UNHANDLED_PREFIX, check, evidence_freshness, missing_scan_problems, read_text, review_findings, stop_reasons,
+)
+from tools.git_cmd import run_git, untracked_outside_workspaces
 from tools.workflow_config import (
     ANALYZERS_DIR, BY_RISK, load_valid_config, parse_yaml_text, role_choices, validate_roles,
 )
 
-FIX_ROUND_LIMIT = 2  # (Claude 加 default the user accepted)
+FIX_ROUND_LIMIT = 4  # fix rounds since the last full review before the convergence round
 FIX_FOCUS = "這次修正新碰到哪些輸入、檔案、呼叫處？每一個異常時會怎樣？"
 VERIFIER_NOTE = "只在有發現沒附重現時派"
-ROUND_RE = re.compile(r"^##[ \t]*第[ \t]*(\d+)[ \t]*輪(.*)$", re.M)
 ROUND_COMMIT_RE = re.compile(r"[（(]\s*([0-9a-fA-F]{7,40})\s*[）)]")
-# A fix round's note starts with 修正輪 (「lite（修正輪）」「lite（修正輪第 1 次，…）」); a full review's note may
-# mention the word later (「lite（第 3 輪修正輪後 amend，完整審查）」).
-FIX_LEVEL_RE = re.compile(r"審查等級[：:]\s*(?:[^（(\s]+\s*)?[（(]\s*修正輪")  # no two \s* side by side (S8786)
+BROUGHT_IN_ASK = (f"- 每條發現寫明是不是上一輪修正帶出的：是就在說明欄開頭寫 `{BROUGHT_IN}`，不是就照常寫；"
+                  "主 session 照抄，程式靠它判斷修正有沒有在收斂。")
 TASKS_DIR = Path(".yunstack") / "state" / "review"  # .gitignore leaves .yunstack/state/ out
 UNVERIFIED_PREFIX = "未驗證："
 # what each role looks at and the reproduction it attaches (moved here from the review Skill).
@@ -104,29 +113,53 @@ def _roles(root: Path) -> dict[str, Any]:
     return data
 
 
-def _rounds(text: str) -> list[tuple[int, str, bool]]:
-    """(round number, commit, was a fix round) for every round heading in review.md, oldest first."""
+def _rounds(text: str) -> list[tuple[int, str, str]]:
+    """(round number, commit, kind) for every round heading in review.md, oldest first; kind is
+ 完整審查, 修正輪 or 收斂輪."""
     rounds = []
     for found in ROUND_RE.finditer(text):
         commit = ROUND_COMMIT_RE.search(found.group(2))
         if commit is None:
             raise PlanError(f"{REVIEW_FILE} 的「第 {found.group(1)} 輪」標題沒有 commit（格式：## 第 N 輪（<commit>））")
         level_line = text[found.end():].lstrip().split("\n", 1)[0]  # blank or whitespace-only lines skipped
-        rounds.append((int(found.group(1)), commit.group(1), FIX_LEVEL_RE.match(level_line) is not None))
+        kind = ("修正輪" if FIX_LEVEL_RE.match(level_line)
+                else "收斂輪" if CONVERGE_LEVEL_RE.match(level_line) else "完整審查")
+        rounds.append((int(found.group(1)), commit.group(1), kind))
     return sorted(rounds)
+
+
+def _importants(findings: list[dict[str, str]], number: int) -> list[dict[str, str]]:
+    return [row for row in findings if row["等級"] == "important" and row["輪次"].strip() == str(number)]
+
+
+def _converge_why(rounds: list[tuple[int, str, str]], findings: list[dict[str, str]], fixes: int) -> str | None:
+    """why the round after a fix round is the convergence round; None while the fix rounds still converge."""
+    if fixes >= FIX_ROUND_LIMIT:
+        return f"上次完整審查後已有 {fixes} 個修正輪，到了上限 {FIX_ROUND_LIMIT}"
+    last = rounds[-1][0]
+    previous = rounds[-2][0] if len(rounds) > 1 else 0  # a review.md that starts with a fix round: nothing before
+    brought = [row for row in findings if row["輪次"].strip() == str(last) and row["說明"].startswith(BROUGHT_IN)]
+    if brought:
+        return f"第 {last} 輪有 {len(brought)} 條是上一輪修正帶出的"
+    now, before = len(_importants(findings, last)), len(_importants(findings, previous))
+    if now and now >= before:
+        return f"第 {last} 輪 {now} 條 important，沒有比第 {previous} 輪的 {before} 條少"
+    return None
 
 
 def _next_round(
     root: Path, spec_path: Path, own: str, untracked: list[str], head_sha: str | None = None,
+    findings: list[dict[str, str]] | None = None,
 ) -> dict[str, Any]:
     """Which round comes next for this spec: number, kind, and for a fix round the commit it starts from
  and the paths changed since (`changed`, read once for both the amend check and the code check)."""
     review = spec_path / REVIEW_FILE
     rounds = _rounds(read_text(review)) if review.exists() else []
-    full = sum(1 for _, _, fix in rounds if not fix)
+    findings = findings or []
+    full = sum(1 for _, _, kind in rounds if kind == "完整審查")
     fixes = 0
-    for _, _, fix in rounds:
-        fixes = fixes + 1 if fix else 0  # fix rounds since the last full review
+    for _, _, kind in rounds:
+        fixes = fixes + 1 if kind == "修正輪" else 0  # fix rounds since the last full review
     info = {"round": (rounds[-1][0] if rounds else 0) + 1, "kind": "完整審查", "since": None,
             "full_rounds": full, "fix_rounds": fixes}
     if not rounds:
@@ -142,33 +175,33 @@ def _next_round(
     changed = changed_since(root, since, untracked)
     if f"{own}/spec.md" in changed:
         return info  # amend changed the spec: a full review again
-    if fixes >= FIX_ROUND_LIMIT:
-        raise PlanError(
-            f"已超過修正輪上限：上次完整審查後已有 {fixes} 個修正輪（上限 {FIX_ROUND_LIMIT}），"
-            "這次不派審查者；交主 session 重想做法"
-        )
+    if rounds[-1][2] == "修正輪" and (why := _converge_why(rounds, findings, fixes)):
+        info.update(kind="收斂輪", why=why)
+        return info
     info.update(kind="修正輪", since=since, changed=changed)
     return info
 
 
-def _open_importants_at_limit(spec_path: Path, max_rounds: int) -> str | None:
-    """why no next round is planned, when full reviews reached review.max_rounds and review.md still holds
- an important finding without 「已修 <commit>」 or 「關掉：理由」; None otherwise."""
-    review = spec_path / REVIEW_FILE
-    if not review.exists():
-        return None
-    try:
-        text = read_text(review)
-    except ValueError as exc:
-        raise PlanError(str(exc)) from None
-    full = sum(1 for _, _, fix in _rounds(text) if not fix)
-    findings, _ = review_findings(text)
-    open_rows = [row for row in findings if row["等級"] == "important" and not HANDLED_RE.match(row["處理"])]
-    if full < max_rounds or not open_rows:
-        return None
-    listed = "；".join(f"第 {row['輪次']} 輪 {row['位置']} {row['說明']}" for row in open_rows)
-    return (f"完整審查已 {full} 輪，到了 review.max_rounds（{max_rounds}），{REVIEW_FILE} 還有 {len(open_rows)} 條沒處理的 "
-            f"important：不排下一輪，交主 session 重想做法：{listed}")
+def _stop_loss(text: str, findings: list[dict[str, str]], max_rounds: int) -> str | None:
+    """分流 when the convergence round already ran; 收斂輪 when full reviews reached review.max_rounds with an
+ important still open; None otherwise."""
+    rounds = _rounds(text)
+    if any(kind == "收斂輪" for _, _, kind in rounds):
+        return "分流"
+    full = sum(1 for _, _, kind in rounds if kind == "完整審查")
+    if full >= max_rounds and any(row["等級"] == "important" and not HANDLED_RE.match(row["處理"]) for row in findings):
+        return "收斂輪"
+    return None
+
+
+def _triage(findings: list[dict[str, str]], sensitive_globs: list[str]) -> tuple[list[dict[str, str]], list[str]]:
+    """the importants still open after the convergence round, and the ones of them that must stop."""
+    left = [row for row in findings if row["等級"] == "important" and not HANDLED_RE.match(row["處理"])]
+    stops = []
+    for row in left:
+        if reasons := stop_reasons(row, sensitive_globs):
+            stops.append(f"第 {row['輪次']} 輪 {row['崗位']} {row['位置']} {row['說明']}：{'、'.join(reasons)}")
+    return left, stops
 
 
 def review_plan(root: Path | str, base: str | None = None, high_risk: bool = False,
@@ -188,11 +221,20 @@ def review_plan(root: Path | str, base: str | None = None, high_risk: bool = Fal
             own = spec_path.resolve().relative_to(root.resolve()).as_posix()
         except ValueError:
             raise PlanError(f"規格資料夾 {spec} 不在專案 {root} 裡") from None
-        stop = _open_importants_at_limit(spec_path, review["max_rounds"])
-        if stop:
-            raise PlanError(stop)
+        review_path = spec_path / REVIEW_FILE
+        try:
+            text = read_text(review_path) if review_path.exists() else ""
+        except ValueError as exc:
+            raise PlanError(str(exc)) from None
+        findings, _ = review_findings(text) if text else ([], [])
+        missing = missing_scan_problems(text, findings)
+        if missing:
+            raise PlanError("根因掃描沒寫，不排下一輪：\n" + "\n".join("- " + p for p in missing))
+        stop_loss = _stop_loss(text, findings, review["max_rounds"])
         _, problems = evidence_freshness(spec_path, root)  # reruns stale command evidence before the check reads it
         problems += check(spec_path, config=config, project_root=root, stage="post", _git_ctx=git_ctx)  # reports unreadable files itself
+        if stop_loss:  # the open importants are what the convergence round and triage are for
+            problems = [p for p in problems if not p.startswith((UNHANDLED_PREFIX, TODO_REFUSED_PREFIX))]
         if problems:
             raise PlanError("check_spec --stage post 沒過，先修好再送審：\n" + "\n".join("- " + p for p in problems))
     # change_scope's pieces, not all of it: a plan needs the sensitive files, and the line count only for by-risk
@@ -209,9 +251,19 @@ def review_plan(root: Path | str, base: str | None = None, high_risk: bool = Fal
         files = sorted(set(git_ctx[("diff_files", merge_base)] + untracked))
     else:
         merge_base, files, untracked = branch_files(root, base)
-    if spec is not None:
+    if spec is not None and stop_loss:
+        rounds = _rounds(text)
+        round_info = {"round": rounds[-1][0] + 1, "kind": stop_loss, "since": None,
+                      "full_rounds": sum(1 for _, _, kind in rounds if kind == "完整審查"),
+                      "fix_rounds": sum(1 for _, _, kind in rounds if kind == "修正輪")}
+        if stop_loss == "分流":
+            round_info["round"] = None
+        else:
+            round_info["why"] = f"完整審查已到 review.max_rounds（{review['max_rounds']}），還有沒處理的 important"
+    elif spec is not None:
         try:
-            round_info = _next_round(root, spec_path, own, untracked, head_sha=git_ctx.get("head_sha"))
+            round_info = _next_round(root, spec_path, own, untracked, head_sha=git_ctx.get("head_sha"),
+                                     findings=findings)
         except ValueError as exc:  # check_spec.read_text: review.md changed or unreadable since
             raise PlanError(str(exc)) from None
     roles = _roles(root)
@@ -240,6 +292,27 @@ def review_plan(root: Path | str, base: str | None = None, high_risk: bool = Fal
     if plan["kind"] == "完整審查":
         for role, count in review["levels"][level].items():
             plan["reviewers"].extend(reviewer(role, index) for index in range(1, count + 1))
+        return plan
+    if plan["kind"] == "分流":
+        left, stops = _triage(findings, review["sensitive_paths"])
+        if stops:
+            raise PlanError("停下等使用者：收斂輪之後還有一定要人看的 important，程式不會轉成待辦；"
+                            "由使用者決定修（回到修正）或關掉（處理欄寫「關掉：<理由>（使用者定 <日期>）」）：\n"
+                            + "\n".join("- " + s for s in stops))
+        plan.update(merge=True, todos=[{k: row[k] for k in ("輪次", "崗位", "類別", "位置", "說明", "處理")} for row in left])
+        plan["note"] = ("可以合併：收斂輪已用過，不再排審查。" + (
+            f"下面 {len(left)} 條 important 寫成已知限制、轉成待辦：處理欄寫「轉待辦：<一句話>」，"
+            "合併後主 session 把它們記進狀態檔的待辦" if left else "沒有要轉待辦的 important"))
+        return plan
+    if plan["kind"] == "收斂輪":
+        plan["fresh_session"] = True
+        plan["note"] = (
+            f"收斂輪（{plan.pop('why')}）：先做一次涵蓋整份改動的根因掃描，寫進 {REVIEW_FILE} 這一輪標題底下的"
+            f"「### 根因掃描（第 {plan['round']} 輪）」；再派 1 個新開的審查員（不沿用之前任何一輪的審查 session），"
+            "範圍是整份改動（比對基準到 HEAD），不是只看修正那段。每份規格只有一次收斂輪")
+        plan["reviewers"].append(reviewer("reviewer_bugs", 1))
+        if review["levels"][level].get("reviewer_verifier", 0) > 0:
+            plan["reviewers"].append({**reviewer("reviewer_verifier", 1), "note": VERIFIER_NOTE})
         return plan
     code = changed_code_since(root, plan["since"], own, plan.pop("changed"))
     if not code:
@@ -359,8 +432,8 @@ def _pack_diff(root: Path, plan: dict[str, Any]) -> str:
     stat = _git(root, "diff", "--stat", "--no-renames", ref).rstrip()
     diff = _git(root, "diff", "--no-renames", ref).rstrip()
     untracked = [
-        rel for rel in _git(root, "ls-files", "--others", "--exclude-standard").splitlines()
-        if rel and not rel.startswith(".yunstack/state/")
+        rel for rel in untracked_outside_workspaces(_git(root, "ls-files", "--others", "--exclude-standard").splitlines())
+        if not rel.startswith(".yunstack/state/")
     ]
     parts = ["# 改動摘要（--stat）", "", stat or "（無追蹤檔差異）", "", "# 差異內容（含未 commit 改動）", "", diff or "（無）"]
     if untracked:
@@ -431,6 +504,22 @@ def task_text(plan: dict[str, Any], reviewer: dict[str, Any], title: str, scan: 
             range_line,
             f"- 重點：{plan['focus']}",
             f"- 上一輪已報的在 `{spec}/{REVIEW_FILE}`：不重報；上一輪的 important 有沒有修好也要看。",
+            BROUGHT_IN_ASK,
+        ]
+    elif plan["kind"] == "收斂輪":
+        range_line = (
+            f"- 改動範圍：整份改動，直接讀 `{diff_file}`（程式已打包 `git diff $(git merge-base {base} HEAD)` 加上還沒 commit 的改動"
+            "與未追蹤新檔，不需執行 git）。"
+            if diff_file
+            else f"- 改動範圍：整份改動，`git diff $(git merge-base {base} HEAD)` 加上 "
+                 "`git ls-files --others --exclude-standard` 列出的新檔。"
+        )
+        lines += [
+            range_line,
+            "- 這是收斂輪：修正輪沒在收斂，範圍是整份改動（比對基準到 HEAD），不是只看修正那段；"
+            "找同一個根因在其他呼叫處還會不會壞。",
+            f"- 之前各輪已報的在 `{spec}/{REVIEW_FILE}`：不重報；之前的 important 有沒有修好也要看。",
+            BROUGHT_IN_ASK,
         ]
     else:
         range_line = (
@@ -486,6 +575,8 @@ def render_text(plan: dict[str, Any]) -> str:
         lines.append(f"第 {plan['round']} 輪：{plan['kind']}")
     if plan["note"]:
         lines.append(plan["note"])
+    for row in plan.get("todos", []):
+        lines.append(f"- 轉待辦：第 {row['輪次']} 輪 {row['崗位']} {row['位置']}（{row['類別']}）{row['說明']}")
     if plan["focus"]:
         lines.append("重點：" + plan["focus"])
     for r in plan["reviewers"]:

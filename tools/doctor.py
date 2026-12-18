@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -17,6 +18,8 @@ from typing import Any, Callable, Mapping
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from tools import platform_mira
+from tools.cli_args import parse_or_exit
 from tools.platform_ctl import parse_herdr_machines
 from tools.protect_sync import drift
 from tools.run_checks import fast_checks
@@ -29,6 +32,7 @@ from tools.workflow_config import (
     load_workflow_config,
     module_sha,
     parse_yaml_text,
+    role_choices,
     safety_rules,
     validate_config,
 )
@@ -274,6 +278,228 @@ def _skill_plugin_checks(
     return found
 
 
+def _herdr_checks(level: int, runner: CommandRunner, herdr_app_detector: Callable[[], str | None] | None,
+                  target_os: str | None) -> list[dict[str, str]]:
+    checks: list[dict[str, str]] = []
+    # Herdr desktop app check (advisory WARN when absent, never FAIL)
+    os_key = target_os or _detect_os_key()
+    app_path = herdr_app_detector() if herdr_app_detector is not None else detect_herdr_app(target_os=os_key)
+    if app_path:
+        checks.append(_record("herdr-app", "OK", f"已安裝 Herdr 桌面 App（{app_path}）"))
+    else:
+        install_cmd = HERDR_APP_INSTALL_CMD.get(os_key, HERDR_APP_INSTALL_CMD["linux"])
+        checks.append(
+            _record(
+                "herdr-app",
+                "WARN",
+                "尚未安裝 Herdr 桌面 App（會一併安裝 herdr-core）",
+                f"執行官方安裝指令：{install_cmd}",
+            )
+        )
+
+    # Level 2: Herdr CLI + registered machines
+    if level >= 2:
+        hc_rc, hc_out, _ = runner(["hc", "--version"])
+        if hc_rc == 0:
+            checks.append(_record("herdr-cli", "OK", hc_out.splitlines()[0] if hc_out else "hc available"))
+            m_rc, m_out, m_err = runner(["hc", "machine", "ls", "--json"])
+            if m_rc != 0:
+                m_rc, m_out, m_err = runner(["hc", "machine", "ls"])
+            if m_rc == 0:
+                machines = parse_herdr_machines(m_out)
+                summary = (
+                    "已註冊 herdr 機器：" + "、".join(machines)
+                    if machines
+                    else "已註冊 herdr 機器：（無遠端機器，僅本機）"
+                )
+                checks.append(_record("herdr-machines", "OK", summary))
+            else:
+                checks.append(
+                    _record(
+                        "herdr-machines",
+                        "WARN",
+                        f"查不到 herdr 已註冊機器清單（{m_err or f'結束碼 {m_rc}'}）",
+                        "確認 herdr 背景服務已啟動後再跑 hc machine ls",
+                    )
+                )
+        else:
+            checks.append(
+                _record(
+                    "herdr-cli",
+                    "FAIL",
+                    "Level 2 需要 Herdr (hc)，但找不到 hc 指令",
+                    "安裝 herdr-core 並確認 hc 在 PATH 中，或先以 --level 1 使用",
+                )
+            )
+    return checks
+
+
+def _runtime_platform(root: Path) -> str | None:
+    """runtime.platform, or None when workflow.yaml is missing or unreadable (reported by the workflow-yaml check)."""
+    path = root / ".yunstack" / "workflow.yaml"
+    if not path.exists():
+        return None
+    try:
+        runtime = load_workflow_config(config_path=path).get("runtime")
+    except (OSError, ValueError):
+        return None
+    return runtime.get("platform") if isinstance(runtime, dict) else None
+
+
+MIRA_CLAUDE_ACCOUNTS = Path(".mirasim") / "agent-accounts" / "claude"  # under the home folder; antigravity is not checked
+PLUGIN_NAME = "yunstack"
+
+
+def _runtime(root: Path) -> dict[str, Any]:
+    try:
+        runtime = load_workflow_config(config_path=root / ".yunstack" / "workflow.yaml").get("runtime")
+    except (OSError, ValueError):
+        return {}
+    return runtime if isinstance(runtime, dict) else {}
+
+
+def _claude_models(root: Path) -> list[str]:
+    """The claude models .yunstack/roles.yaml uses, in order; none when the file is missing or unreadable."""
+    try:
+        roles = parse_yaml_text((root / ".yunstack" / "roles.yaml").read_text(encoding="utf-8")).get("roles")
+    except (OSError, UnicodeDecodeError, ValueError):
+        return []
+    models: list[str] = []
+    for role in (roles.values() if isinstance(roles, dict) else []):
+        if not isinstance(role, (dict, list)):
+            continue
+        for entry in role_choices(role):
+            if not isinstance(entry, dict) or entry.get("engine") != "claude":
+                continue
+            model = entry.get("model")
+            if isinstance(model, str) and model and model not in models:
+                models.append(model)
+    return models
+
+
+def _settings_file(path: Path) -> tuple[dict[str, Any] | None, str]:
+    """A Claude settings file as an object, or why it cannot be used; read only."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None, "沒有 settings.json"
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None, "settings.json 讀不了或不是合法 JSON"
+    if not isinstance(data, dict):
+        return None, "settings.json 最外層不是物件"
+    return data, ""
+
+
+def _account_settings(folder: Path) -> tuple[dict[str, Any] | None, str]:
+    """An account's own settings.json; nothing else in the account folder is ever read (no credentials)."""
+    return _settings_file(folder / "settings.json")
+
+
+def _mira_accounts(home: Path) -> list[tuple[str, dict[str, Any] | None, str]] | None:
+    """(name, settings or None, why) per Mira claude account; None when Mira keeps no claude account here."""
+    folder = home / MIRA_CLAUDE_ACCOUNTS
+    try:
+        entries = sorted(entry for entry in folder.iterdir() if entry.is_dir())
+    except OSError:
+        return None
+    return [(entry.name, *_account_settings(entry)) for entry in entries] or None
+
+
+def _model_key(model: str, settings: dict[str, Any]) -> str | None:
+    """modelSettings key for a roles.yaml model: the full name itself, or an alias's newest version (opus -> claude-opus-5-5)."""
+    if model in settings:
+        return model
+    pattern = re.compile(rf"claude-{re.escape(model)}((?:-\d+)*)")
+    versions = [(tuple(int(n) for n in hit.group(1).split("-")[1:]), key)
+                for key in settings if isinstance(key, str) and (hit := pattern.fullmatch(key))]
+    return max(versions)[1] if versions else None
+
+
+def _compact_window(data: dict[str, Any], model: str | None) -> tuple[Any, str, str]:
+    """(value, where it was read, problem) for one model in one account's settings."""
+    per_model = data.get("modelSettings")
+    if per_model is not None and not isinstance(per_model, dict):
+        return None, "", "modelSettings 不是物件"
+    key = _model_key(model, per_model) if model and per_model else None
+    if key is not None:
+        entry = per_model[key]
+        if not isinstance(entry, dict):
+            return None, "", f"modelSettings.{key} 不是物件"
+        if entry.get("autoCompactWindow") is not None:  # null falls back to the top level, as it does there
+            return entry["autoCompactWindow"], f"modelSettings.{key}", ""
+    if data.get("autoCompactWindow") is None:
+        return None, "", "沒有設定 autoCompactWindow"
+    return data["autoCompactWindow"], "頂層", ""
+
+
+def _mira_compact_check(root: Path, home: Path) -> dict[str, str]:
+    """Each Mira claude account's own compact window against runtime.autocompact_tokens: Mira never passes the latter on."""
+    want = _runtime(root).get("autocompact_tokens")
+    accounts = _mira_accounts(home)
+    fix = ("Mira 不會套用 runtime.autocompact_tokens：到 Mira 各 claude 帳號自己的設定改壓縮門檻"
+           "（settings.json 的 modelSettings.<模型>.autoCompactWindow 或頂層 autoCompactWindow）")
+    if accounts is None:
+        return _record("mira-compact", "WARN", f"找不到 Mira 的 claude 帳號資料夾（家目錄的 {MIRA_CLAUDE_ACCOUNTS.as_posix()}）", fix)
+    models = _claude_models(root) or [None]
+    problems: list[str] = []
+    for name, data, why in accounts:
+        if data is None:
+            problems.append(f"{name}：{why}")
+            continue
+        for model in models:
+            value, where, problem = _compact_window(data, model)
+            label = f"{name} {model or '（roles.yaml 沒有 claude 模型）'}"
+            if problem:
+                problems.append(f"{label}：{problem}")
+            elif isinstance(value, bool) or value != want:
+                problems.append(f"{label}：{value}（{where}）")
+    model_text = "、".join(m for m in models if m) or "頂層設定"
+    if problems:
+        return _record("mira-compact", "WARN",
+                       f"Mira 帳號的壓縮門檻和 runtime.autocompact_tokens（{want}）不一致：" + "；".join(problems), fix)
+    return _record("mira-compact", "OK", f"Mira {len(accounts)} 個 claude 帳號的壓縮門檻都是 {want}（模型：{model_text}）")
+
+
+def _plugin_on(data: Any) -> bool:
+    plugins = data.get("enabledPlugins") if isinstance(data, dict) else None
+    return isinstance(plugins, dict) and any(
+        isinstance(key, str) and key.split("@")[0] == PLUGIN_NAME and value is True for key, value in plugins.items())
+
+
+def _mira_plugin_check(root: Path, home: Path) -> dict[str, str]:
+    """The yunstack plugin, enabled in the project's own settings or in every Mira claude account's settings."""
+    for name in ("settings.json", "settings.local.json"):
+        if _plugin_on(_settings_file(root / ".claude" / name)[0]):
+            return _record("mira-plugin", "OK", f"專案層 .claude/{name} 已啟用 yunstack 外掛，Mira 每個帳號都會載入")
+    fix = ('在專案層 .claude/settings.json 的 enabledPlugins 啟用 yunstack 外掛（例 "yunstack@yunstack": true），'
+           "或在缺的 Mira 帳號裡安裝並啟用；只裝在使用者層 ~/.claude 不算")
+    accounts = _mira_accounts(home)
+    if accounts is None:
+        return _record("mira-plugin", "WARN",
+                       f"專案層沒啟用 yunstack 外掛，也找不到 Mira 的 claude 帳號資料夾（家目錄的 {MIRA_CLAUDE_ACCOUNTS.as_posix()}）", fix)
+    missing = [name + (f"（{why}）" if why else "") for name, data, why in accounts if not _plugin_on(data)]
+    if missing:
+        return _record("mira-plugin", "WARN", "專案層沒啟用 yunstack 外掛，這些 Mira 帳號也沒啟用：" + "、".join(missing), fix)
+    return _record("mira-plugin", "OK", f"Mira {len(accounts)} 個 claude 帳號都已啟用 yunstack 外掛")
+
+
+def _mira_check(runner: CommandRunner) -> dict[str, str]:
+    """runtime.platform: mira needs its CLI and a running Mira that answers."""
+    if not os.environ.get(platform_mira.HOST_ENV):
+        return _record("mira", "WARN", platform_mira.HOST_HINT, "在 Mira 對話裡重跑 doctor.py")
+    try:
+        rc, out, err = runner([platform_mira.executable(), "ui-cli", "agents"])  # the same choice the actions make
+        if rc != 0:
+            raise platform_mira.MiraError(f"Mira 沒有回應（{err or out or f'結束碼 {rc}'}）")
+        agents = platform_mira.installed_agents(out)
+    except (platform_mira.MiraError, OSError) as exc:  # OSError: the file is there but cannot be run
+        return _record("mira", "FAIL", str(exc),
+                       f"確認 Mira 已安裝並開著；CLI 不在 PATH 時用 {platform_mira.CLI_ENV} 指定完整路徑")
+    if not agents:
+        return _record("mira", "FAIL", "Mira 裡沒有任何已安裝的引擎", "在 Mira 的設定安裝至少一個引擎")
+    return _record("mira", "OK", "Mira 已就緒，已安裝引擎：" + "、".join(agents))
+
+
 def run_doctor(
     project_root: Path | str | None = None,
     level: int = 1,
@@ -331,7 +557,9 @@ def run_doctor(
                 "至少安裝其中一個並登入（引擎清單在 engines/*.yaml）",
             )
         )
-    checks.extend(_skill_plugin_checks(installed_engines, runner=runner, home=home))
+    on_mira = _runtime_platform(root) == "mira"
+    # on Mira the user-level install record says nothing about its accounts: mira-plugin checks those instead
+    checks.extend(_skill_plugin_checks(installed_engines - ({"claude"} if on_mira else set()), runner=runner, home=home))
 
     # Level 1: Project AGENTS.md & CLAUDE.md
     agents_file = root / "AGENTS.md"
@@ -407,56 +635,13 @@ def run_doctor(
     # Level 1: project copies of modules
     checks.extend(_module_copies(root))
 
-    # Herdr desktop app check (advisory WARN when absent, never FAIL)
-    os_key = target_os or _detect_os_key()
-    app_path = herdr_app_detector() if herdr_app_detector is not None else detect_herdr_app(target_os=os_key)
-    if app_path:
-        checks.append(_record("herdr-app", "OK", f"已安裝 Herdr 桌面 App（{app_path}）"))
+    if on_mira:
+        checks.append(_mira_check(runner))
+        user_home = Path.home() if home is None else home
+        checks.append(_mira_compact_check(root, user_home))
+        checks.append(_mira_plugin_check(root, user_home))
     else:
-        install_cmd = HERDR_APP_INSTALL_CMD.get(os_key, HERDR_APP_INSTALL_CMD["linux"])
-        checks.append(
-            _record(
-                "herdr-app",
-                "WARN",
-                "尚未安裝 Herdr 桌面 App（會一併安裝 herdr-core）",
-                f"執行官方安裝指令：{install_cmd}",
-            )
-        )
-
-    # Level 2: Herdr CLI + registered machines
-    if level >= 2:
-        hc_rc, hc_out, _ = runner(["hc", "--version"])
-        if hc_rc == 0:
-            checks.append(_record("herdr-cli", "OK", hc_out.splitlines()[0] if hc_out else "hc available"))
-            m_rc, m_out, m_err = runner(["hc", "machine", "ls", "--json"])
-            if m_rc != 0:
-                m_rc, m_out, m_err = runner(["hc", "machine", "ls"])
-            if m_rc == 0:
-                machines = parse_herdr_machines(m_out)
-                summary = (
-                    "已註冊 herdr 機器：" + "、".join(machines)
-                    if machines
-                    else "已註冊 herdr 機器：（無遠端機器，僅本機）"
-                )
-                checks.append(_record("herdr-machines", "OK", summary))
-            else:
-                checks.append(
-                    _record(
-                        "herdr-machines",
-                        "WARN",
-                        f"查不到 herdr 已註冊機器清單（{m_err or f'結束碼 {m_rc}'}）",
-                        "確認 herdr 背景服務已啟動後再跑 hc machine ls",
-                    )
-                )
-        else:
-            checks.append(
-                _record(
-                    "herdr-cli",
-                    "FAIL",
-                    "Level 2 需要 Herdr (hc)，但找不到 hc 指令",
-                    "安裝 herdr-core 並確認 hc 在 PATH 中，或先以 --level 1 使用",
-                )
-            )
+        checks.extend(_herdr_checks(level, runner, herdr_app_detector, target_os))
 
     # Level 3: Dual-engine + GitHub CLI
     if level >= 3:
@@ -507,17 +692,19 @@ def _reconfigure_utf8() -> None:
 
 def main() -> None:
     _reconfigure_utf8()
-    args = sys.argv[1:]
-    if "-h" in args or "--help" in args:
+    parsed = parse_or_exit(sys.argv[1:], values={"--level": "等級 1、2 或 3", "--project": "專案資料夾"},
+                           switches=("--json",), max_positionals=0)
+    if parsed.help:
         print(__doc__.strip())
         return
     level = 1
-    project: Path | None = None
-    as_json = "--json" in args
-    if "--level" in args:
-        level = int(args[args.index("--level") + 1])
-    if "--project" in args:
-        project = Path(args[args.index("--project") + 1])
+    if (given := parsed.value("--level")) is not None:
+        if given not in ("1", "2", "3"):
+            print(f"[FAIL] --level 必須是 1、2 或 3，收到：{given}")
+            sys.exit(2)
+        level = int(given)
+    project = Path(given) if (given := parsed.value("--project")) is not None else None
+    as_json = parsed.has("--json")
 
     report = run_doctor(project_root=project, level=level)
     if as_json:

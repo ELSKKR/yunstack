@@ -30,6 +30,11 @@ import sys
 from pathlib import Path
 from typing import Any, Callable
 
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from tools.cli_args import parse_or_exit
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PRESETS_DIR = REPO_ROOT / "presets"
 ENGINES_DIR = REPO_ROOT / "engines"
@@ -48,7 +53,7 @@ ALLOWED_STOP_HOOK_FREQUENCIES = {"full", "related", "delivery"}
 DEFAULT_STOP_HOOK_FREQUENCY = "related"
 ALLOWED_MATURITIES = {"stable", "beta"}
 ALLOWED_REMOTE_MODES = {"local-only", "pr-workflow", "upstream-fork"}
-ALLOWED_RUNTIME_PLATFORMS = {"subagent", "herdr", "none"}  # none: no helpers, the main session works itself
+ALLOWED_RUNTIME_PLATFORMS = {"subagent", "herdr", "mira", "none"}  # none: no helpers, the main session works itself
 RUNTIME_KEYS = ("platform", "auto_handoff", "auto_trust_worktree", "autocompact_tokens")
 WORKSPACE_KEYS = ("decisions_doc",)
 REMOVED_KEYS = {  # settings taken out; a config that still has one fails with this reason
@@ -123,6 +128,7 @@ SAFETY_RULE_DEFAULTS = {  # rule -> (default, sleep); limit follows default unle
     "destructive_rm": ("block", "block"),
     "protected_paths": ("block", "block"),
     "publish": ("ask", "block"),
+    "direct_merge": ("block", "block"),
     "outbound_write": ("off", "block"),
 }
 OLD_SAFETY_SWITCHES = {  # compat: old switch -> (rule, value when true, value when false)
@@ -305,10 +311,15 @@ def preset_index() -> dict[str, Any]:
         data = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         data = {}
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError) as exc:
         raise ValueError(f"{path} 讀不了：{exc}") from exc
-    renamed = data.get("renamed") if isinstance(data.get("renamed"), dict) else {}
-    hidden = data.get("hidden") if isinstance(data.get("hidden"), list) else []
+    if not isinstance(data, dict):
+        raise ValueError(f"{path} 讀不了：最外層不是 JSON 物件")
+    renamed, hidden = data.get("renamed", {}), data.get("hidden", [])
+    if not isinstance(renamed, dict) or not isinstance(hidden, list):
+        raise ValueError(f"{path} 讀不了：renamed 要是物件、hidden 要是清單")
+    if not all(isinstance(value, str) for value in [*renamed.values(), *hidden]):
+        raise ValueError(f"{path} 讀不了：renamed 和 hidden 裡的名稱都要是字串")
     return {"renamed": renamed, "hidden": hidden}
 
 
@@ -427,12 +438,21 @@ def load_workflow_config(
                         cfg_file.parent / REPORT_OVERVIEW_NOTICE)
 
 
+def written_preset(cfg: dict[str, Any]) -> str:
+    """The preset a settings layer names: personal-app only when the key is missing or null. Every reader of a
+ project's `preset:` goes through here, so "" or 0 fails as an unknown preset instead of quietly becoming personal-app."""
+    value = cfg.get("preset")
+    return "personal-app" if value is None else str(value)
+
+
 def merge_config(
     override: dict[str, Any], notice_file: Path | None = None, preset_override: str | None = None,
     overview_notice: Path | None = None,
 ) -> dict[str, Any]:
     """The project's parsed workflow.yaml merged onto its preset; load_workflow_config without reading a file."""
-    preset_name = str(preset_override or override.get("preset") or "personal-app").removeprefix("beta/")
+    # "" was given and is wrong: it fails as an unknown preset instead of quietly falling back (only None means not given)
+    chosen = preset_override if preset_override is not None else written_preset(override)
+    preset_name = str(chosen).removeprefix("beta/")
     new_name = resolve_preset(preset_name)
     if new_name != preset_name:
         print(f"! 注意：preset {preset_name} 已改名為 {new_name}，這次照新名字讀；"
@@ -1307,32 +1327,59 @@ def _reconfigure_utf8() -> None:
         pass
 
 
+CLI_COMMANDS = ("--list", "--show", "--validate", "--modules", "--roles", "--roles-templates", "--init-roles",
+                "--detect-sandbox", "--check-complete")  # plus --preset NAME and --customize NAME, which take a value
+
+
 def main() -> None:
     _reconfigure_utf8()
     args = sys.argv[1:]
-    if not args or args[0] in ("-h", "--help"):
+    parsed = parse_or_exit(args, values={"--preset": "preset 名稱", "--customize": "零件名",
+                                         "--roles-template": "崗位範本名（auto 或內建範本）"},
+                           switches=(*CLI_COMMANDS, "--force"))
+    if not args or parsed.help:
         print(__doc__.strip())
         return
-    if args[0] == "--list":
+    commands = [flag for flag in ("--preset", "--customize", *CLI_COMMANDS)
+                if parsed.has(flag) or parsed.value(flag) is not None]
+    for flag in ("--roles-template", "--force"):
+        if "--init-roles" not in commands and (parsed.has(flag) or parsed.value(flag) is not None):
+            print(f"[FAIL] {flag} 只能和 --init-roles 一起用")
+            sys.exit(2)
+    if len(commands) != 1:
+        print(f"[FAIL] 一次只能給一個指令，收到：{'、'.join(commands) or '沒有指令'}（用法見 --help）")
+        sys.exit(2)
+    command = commands[0]
+    takes_folder = command not in ("--list", "--preset", "--roles-templates")
+    if len(parsed.positionals) > int(takes_folder):
+        extra = parsed.positionals[int(takes_folder):]
+        print(f"[FAIL] 多了參數：{' '.join(extra)}（{command} 最多接 {int(takes_folder)} 個位置參數）")
+        sys.exit(2)
+    folder = Path(parsed.positionals[0]) if parsed.positionals else None
+    root = folder or Path.cwd()
+    if command == "--list":
         catalog = list_presets()
         print("Stable presets: " + ", ".join(catalog["stable"]))
         print("Beta presets:   " + ", ".join(catalog["beta"]))
         return
-    if args[0] == "--preset" and len(args) == 2:
-        cfg = load_preset(args[1])
+    if command == "--preset":
+        try:
+            cfg = load_preset(parsed.value("--preset"))
+        except (FileNotFoundError, ValueError) as exc:
+            print(f"[FAIL] {exc}")
+            sys.exit(1)
         if cfg.get("maturity") == "beta":
             print(f"! 注意：{cfg['preset']} 目前為 Beta 測試版，歡迎實測後回報調整。", file=sys.stderr)
         print(json.dumps(cfg, ensure_ascii=False, indent=2))
         return
-    if args[0] == "--show":
-        root = Path(args[1]) if len(args) > 1 else Path.cwd()
+    if command == "--show":
         cfg = load_workflow_config(project_root=root)
         if cfg.get("maturity") == "beta":
             print(f"! 注意：{cfg['preset']} 目前為 Beta 測試版，歡迎實測後回報調整。", file=sys.stderr)
         print(json.dumps(cfg, ensure_ascii=False, indent=2))
         return
-    if args[0] == "--validate":
-        target = Path(args[1]) if len(args) > 1 else Path.cwd() / ".yunstack" / "workflow.yaml"
+    if command == "--validate":
+        target = folder or Path.cwd() / ".yunstack" / "workflow.yaml"
         try:
             cfg = load_workflow_config(config_path=target)
         except (FileNotFoundError, ValueError) as exc:
@@ -1346,8 +1393,7 @@ def main() -> None:
         note = "（Beta 測試版）" if cfg.get("maturity") == "beta" else "（Stable）"
         print(f"[OK] {target} 驗證通過（preset={cfg['preset']} {note}）")
         return
-    if args[0] == "--modules":
-        root = Path(args[1]) if len(args) > 1 else Path.cwd()
+    if command == "--modules":
         cfg = load_workflow_config(project_root=root)
         errors = _validate_modules(cfg.get("modules"))
         if errors:
@@ -1360,17 +1406,15 @@ def main() -> None:
             else:
                 print(f"{path}  # 專案版，取代 modules/{Path(path).name}")
         return
-    if args[0] == "--customize" and len(args) >= 2:
-        root = Path(args[2]) if len(args) > 2 else Path.cwd()
+    if command == "--customize":
         try:
-            target = customize_module(root, args[1])
+            target = customize_module(root, parsed.value("--customize"))
         except ValueError as exc:
             print(f"[FAIL] {exc}")
             sys.exit(1)
         print(f"[OK] 已複製到 {target.relative_to(root).as_posix()}；改這份就好，doctor 會提醒預設版更新")
         return
-    if args[0] == "--roles":
-        root = Path(args[1]) if len(args) > 1 else Path.cwd()
+    if command == "--roles":
         roles_file = root / ".yunstack" / "roles.yaml"
         if not roles_file.is_file():
             print(f"[FAIL] 缺 {roles_file}")
@@ -1383,30 +1427,13 @@ def main() -> None:
             sys.exit(1)
         print(roles_diagram(data))
         return
-    if args[0] == "--roles-templates":
+    if command == "--roles-templates":
         print("Roles templates: " + ", ".join(ROLES_TEMPLATE_NAMES))
         return
-    if args[0] == "--init-roles":
-        rest = args[1:]
-        template = "auto"
-        overwrite = False
-        root = Path.cwd()
-        idx = 0
-        while idx < len(rest):
-            if rest[idx] == "--roles-template" and idx + 1 < len(rest):
-                template = rest[idx + 1]
-                idx += 2
-            elif rest[idx] == "--force":
-                overwrite = True
-                idx += 1
-            elif not rest[idx].startswith("-"):
-                root = Path(rest[idx])
-                idx += 1
-            else:
-                print(f"[FAIL] 不認識的參數：{rest[idx]}")
-                sys.exit(2)
+    if command == "--init-roles":
         try:
-            roles_path, chosen, created = init_roles_file(root, template=template, overwrite=overwrite)
+            roles_path, chosen, created = init_roles_file(
+                root, template=parsed.value("--roles-template") or "auto", overwrite=parsed.has("--force"))
         except (ValueError, FileNotFoundError) as exc:
             print(f"[FAIL] {exc}")
             sys.exit(1)
@@ -1415,24 +1442,19 @@ def main() -> None:
         else:
             print(f"[OK] 保留既有 {roles_path}（要覆寫可加 --force）")
         return
-    if args[0] == "--detect-sandbox":
-        root = Path(args[1]) if len(args) > 1 else Path.cwd()
+    if command == "--detect-sandbox":
         found = detect_sandbox_drivers(root)
         for driver, files in found.items():
             print(f"{driver}: {', '.join(files)}")
         if not found:
             print("none: 沒有符合的特徵檔")
         return
-    if args[0] == "--check-complete":
-        root = Path(args[1]) if len(args) > 1 else Path.cwd()
-        problems = check_complete(root)
-        if problems:
-            for problem in problems:
-                print(f"[FAIL] {problem}")
-            sys.exit(1)
-        print(f"[OK] {root} 設定完整，可以派工")
-        return
-    sys.exit(__doc__)
+    problems = check_complete(root)  # --check-complete, the last command
+    if problems:
+        for problem in problems:
+            print(f"[FAIL] {problem}")
+        sys.exit(1)
+    print(f"[OK] {root} 設定完整，可以派工")
 
 
 if __name__ == "__main__":

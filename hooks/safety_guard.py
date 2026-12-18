@@ -9,6 +9,7 @@ default, sleep, limit; sleep turns ask into block). The rules:
 - `destructive_rm`: a recursive delete that reaches the repo root or a parent of it, the home folder or `.git`;
 - `protected_paths`: any command that deletes or rewrites a `protected_paths` entry;
 - `publish`: gh release, npm / pnpm / yarn publish, twine upload, cargo publish, docker push, gem push;
+- `direct_merge`: gh pr merge (or its gh api call), which skips the review and CI checks of state_ctl.py merge;
 - `outbound_write`: other writes that leave the machine (gh comments and PRs, gh api writes, curl / wget /
  Invoke-WebRequest sending data, git send-email);
 - `safety_hooks.custom`: any command whose text contains `match`.
@@ -414,6 +415,11 @@ def _toplevel(cwd: str | None) -> str | None:
 
 
 #---------- the guard ----------
+
+def _gh_words(args: list[str]) -> list[str]:
+    """gh's command words and arguments without its flags; -R / --repo may stand anywhere and takes a value."""
+    return [a for k, a in enumerate(args) if not a.startswith("-") and (k == 0 or args[k - 1] not in ("-R", "--repo"))]
+
 
 class Guard:
     def __init__(self, safety: dict[str, Any], mode: str, project: Path | str, home: Path | str, main_branch: str):
@@ -932,6 +938,10 @@ class Guard:
         if prog == "gh":
             what = self._gh(args)
             rule = "publish" if what and what.startswith("gh release") else rule
+            if what and self._merges_pr(args):
+                self._hit("direct_merge", "直接合併 PR，跳過「有沒有審過、CI 有沒有過」的檢查",
+                          "改用 python <yunstack>/tools/state_ctl.py merge <規格> <commit>；不屬於規格的分支用 "
+                          "merge-pr <commit> --review <審查紀錄檔>")
         elif prog == "curl":
             what = self._curl(args)
         elif prog == "wget" and any(a.startswith(("--post-", "--method", "--body-")) for a in args):
@@ -946,18 +956,28 @@ class Guard:
             self._hit(rule, f"對外動作：{what}", "先只做本機的事，請人確認後自己執行")
 
     @staticmethod
+    def _merges_pr(args: list[str]) -> bool:
+        words = _gh_words(args)
+        if words[:1] == ["api"]:
+            return any(re.search(r"pulls/[^/]+/merge/?(\?.*)?$", w) for w in words)
+        return words[:2] == ["pr", "merge"]
+
+    @staticmethod
     def _gh(args: list[str]) -> str | None:
-        words = [a for a in args if not a.startswith("-")]
+        words = _gh_words(args)
         if not words or words[0] in GH_READ_COMMANDS or words[:2] == ["auth", "status"]:
             return None
         if words[0] == "api":
             for k, arg in enumerate(args):
+                arg = re.sub(r"^-i+(?=[XfF])", "-", arg)  # -i takes no value, so gh accepts -iXPUT
                 method = args[k + 1] if arg in ("-X", "--method") and k + 1 < len(args) else None
                 if arg.startswith("--method="):
                     method = arg.split("=", 1)[1]
+                elif arg.startswith("-X") and arg != "-X":  # gh also takes -XPUT and -X=PUT
+                    method = arg[2:].lstrip("=")
                 if (method is not None and method.upper() not in SAFE_METHODS) or arg in (
                     "-f", "-F", "--field", "--raw-field", "--input"
-                ) or arg.startswith(("--field=", "--raw-field=", "--input=")):
+                ) or arg.startswith(("--field=", "--raw-field=", "--input=", "-f", "-F")):
                     return "gh api 寫入"
             return None
         if len(words) > 1 and words[1] in GH_READ_ACTIONS:

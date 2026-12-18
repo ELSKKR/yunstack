@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from tests.cli_bad_inputs import assert_bad_inputs, bad_cases, run_tool
 from tools.check_spec import LITE_CATEGORIES
 from tools.workflow_config import (
     check_complete,
@@ -477,6 +478,16 @@ class TestCheckComplete(unittest.TestCase):
             (root / ".yunstack" / "roles.yaml").write_text(roles_yaml(broken), encoding="utf-8")
             self.assertTrue(any("roles.advisor.effort" in p for p in check_complete(root)))
 
+    def test_mira_is_an_allowed_platform_with_every_engine(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".yunstack").mkdir()
+            (root / ".yunstack" / "workflow.yaml").write_text(
+                "preset: personal-app\nruntime:\n  platform: mira\n", encoding="utf-8")
+            self.assertEqual(load_workflow_config(project_root=root)["runtime"]["platform"], "mira")
+            self.assertEqual(validate_config(load_workflow_config(project_root=root)), [])
+        self.assertIn("mira.md", (Path(__file__).resolve().parent.parent / "platforms" / "README.md").read_text(encoding="utf-8"))
+
     def test_subagent_platform_rejects_roles_it_cannot_spawn(self):
         """subagent can only spawn claude (platforms/subagent.md); catch it at setup, not at ship."""
         with tempfile.TemporaryDirectory() as tmp:
@@ -511,6 +522,69 @@ class TestLoadValidConfig(unittest.TestCase):
     def test_valid_config_is_returned(self):
         with tempfile.TemporaryDirectory() as tmp:
             self.assertEqual(load_valid_config(project_root=tmp)["preset"], "personal-app")
+
+
+class TestEmptyPresetOverride(unittest.TestCase):
+    """An empty preset was given and is wrong, so it fails like an unknown one; None still reads the project."""
+
+    def test_empty_preset_fails_like_an_unknown_preset(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / ".yunstack").mkdir()
+            (Path(tmp) / ".yunstack" / "workflow.yaml").write_text("preset: prototype\n", encoding="utf-8")
+            for loader in (load_workflow_config, load_valid_config):
+                with self.subTest(loader=loader.__name__), self.assertRaisesRegex(FileNotFoundError, "Unknown preset"):
+                    loader(project_root=tmp, preset_override="")
+
+    def test_no_preset_override_reads_the_project_preset(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / ".yunstack").mkdir()
+            (Path(tmp) / ".yunstack" / "workflow.yaml").write_text("preset: prototype\n", encoding="utf-8")
+            self.assertEqual(load_valid_config(project_root=tmp, preset_override=None)["preset"], "prototype")
+
+
+class TestWrittenPresetInProjectFile(unittest.TestCase):
+    """審查第 1 輪：the project file's preset follows the --preset rule; only a missing key or null means personal-app."""
+
+    def write(self, tmp, text):
+        (Path(tmp) / ".yunstack").mkdir(exist_ok=True)
+        (Path(tmp) / ".yunstack" / "workflow.yaml").write_text(text, encoding="utf-8")
+
+    def test_empty_or_falsy_preset_fails_like_an_unknown_one(self):
+        from tools.workflow_config import merge_config
+        for value in ("", "  ", 0, False):
+            with self.subTest(value=value), self.assertRaisesRegex(FileNotFoundError, "Unknown preset"):
+                merge_config({"preset": value})
+        for text in ('preset: ""\n', "preset: ''\n", "preset: 0\n"):
+            with self.subTest(text=text), tempfile.TemporaryDirectory() as tmp:
+                self.write(tmp, text)
+                for loader in (load_workflow_config, load_valid_config):
+                    with self.subTest(loader=loader.__name__), self.assertRaisesRegex(FileNotFoundError, "Unknown preset"):
+                        loader(project_root=tmp)
+
+    def test_missing_key_or_null_falls_back_to_personal_app(self):
+        from tools.workflow_config import merge_config
+        self.assertEqual(merge_config({})["preset"], "personal-app")
+        self.assertEqual(merge_config({"preset": None})["preset"], "personal-app")
+        for text in ("review:\n  depth: by-risk\n", "preset:\n", "preset: null\n", "preset: ~\n"):
+            with self.subTest(text=text), tempfile.TemporaryDirectory() as tmp:
+                self.write(tmp, text)
+                self.assertEqual(load_valid_config(project_root=tmp)["preset"], "personal-app")
+
+    def test_validate_cli_fails_on_an_empty_preset(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.write(tmp, 'preset: ""\n')
+            result = run_tool("workflow_config.py", "--validate", cwd=Path(tmp))
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertNotIn("[OK]", result.stdout)
+            self.assertNotIn("Traceback", result.stderr)
+
+    def test_written_preset_is_the_one_reader(self):
+        from tools.workflow_config import written_preset
+        self.assertEqual(written_preset({}), "personal-app")
+        self.assertEqual(written_preset({"preset": None}), "personal-app")
+        self.assertEqual(written_preset({"preset": ""}), "")
+        self.assertEqual(written_preset({"preset": 0}), "0")
+        self.assertEqual(written_preset({"preset": "beta/team-prod"}), "beta/team-prod")
 
 
 class TestDecisionsSectionRemoved(unittest.TestCase):
@@ -905,10 +979,6 @@ class TestAnalyzers(unittest.TestCase):
                 wc.ANALYZERS_DIR = old
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TestQuotedScalars(unittest.TestCase):
     def test_doubled_single_quote_becomes_one(self):
         from tools.workflow_config import parse_yaml_text
@@ -953,7 +1023,7 @@ class TestSafetyHooksSection(unittest.TestCase):
             "push_main": {"default": "ask", "sleep": "block", "limit": "ask"},
             "publish": {"default": "ask", "sleep": "block", "limit": "ask"},
             **{r: {"default": "block", "sleep": "block", "limit": "block"} for r in (
-                "push_blocked_branch", "push_blocked_remote", "force_push_protected", "destructive_rm", "protected_paths")},
+                "push_blocked_branch", "push_blocked_remote", "force_push_protected", "destructive_rm", "protected_paths", "direct_merge")},
             **{r: {"default": "off", "sleep": "block", "limit": "off"} for r in (
                 "push_other", "delete_branch", "outbound_write")},
         }
@@ -1069,6 +1139,16 @@ class TestUserPresets(unittest.TestCase):
         import json
 
         (self.presets / "_index.json").write_text(json.dumps(data), encoding="utf-8")
+
+    def test_unreadable_preset_index_names_the_file(self):
+        from tools.workflow_config import preset_index, user_presets_dir
+        path = user_presets_dir() / "_index.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        for raw in (b"\x80\x81", b"[]", b"{", b'{"renamed": {"a": ["b"]}}', b'{"hidden": [{}]}',
+                    b'{"renamed": ["a"]}', b'{"hidden": "research"}'):
+            path.write_bytes(raw)
+            with self.assertRaisesRegex(ValueError, "_index.json 讀不了"):
+                preset_index()
 
     def test_user_preset_is_base_plus_changes_and_follows_the_base(self):
         self.write("mine", "# yunstack preset: mine (我的)\nbase: personal-app\nreview:\n  depth: deep\n")
@@ -1349,3 +1429,39 @@ class TestAllFieldsWrongTypes(unittest.TestCase):
                         self.assertTrue(validate_roles({"roles": roles}))
                     else:
                         self.assertIsInstance(validate_roles({"roles": roles}), list)
+
+
+class TestCommandLine(unittest.TestCase):
+    COMMANDS = ("--list", "--show", "--validate", "--modules", "--roles", "--roles-templates", "--init-roles",
+                "--detect-sandbox", "--check-complete")
+
+    def test_bad_command_lines_exit_2_without_working(self):
+        cases = bad_cases(("--preset", "--customize"), "--show")
+        cases += bad_cases(("--roles-template",), "--force", switches=self.COMMANDS + ("--force",), prefix=["--init-roles"])
+        cases += [(["--show", "--modules"], "--modules"), (["--force"], "--force"), (["--list", "extra"], "extra"),
+                  (["--show", "a", "b"], "b"), (["--preset", "personal-app", "extra"], "extra")]
+        assert_bad_inputs(self, "workflow_config.py", cases)
+
+    def test_equals_form_and_folder_before_the_command(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for argv in (["--preset=personal-app"], ["--preset", "personal-app"]):
+                with self.subTest(argv=argv):
+                    result = run_tool("workflow_config.py", *argv)
+                    self.assertEqual(result.returncode, 0, result.stdout)
+                    self.assertIn('"preset": "personal-app"', result.stdout)
+            for argv in (["--show", tmp], [tmp, "--show"]):
+                with self.subTest(argv=argv):
+                    result = run_tool("workflow_config.py", *argv)
+                    self.assertEqual(result.returncode, 0, result.stdout)
+                    self.assertIn('"preset": "personal-app"', result.stdout)
+
+    def test_help_prints_the_usage(self):
+        for argv in ([], ["-h"], ["--show", "--help"]):
+            with self.subTest(argv=argv):
+                result = run_tool("workflow_config.py", *argv)
+                self.assertEqual(result.returncode, 0, result.stdout)
+                self.assertTrue(result.stdout.startswith("Load, merge, and validate"), result.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

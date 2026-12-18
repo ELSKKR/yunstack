@@ -290,5 +290,91 @@ class TestDiscoverClaudeConfigDirs(unittest.TestCase):
             self.assertEqual(before_snapshots, after_snapshots)
 
 
+class TestSessionTimes(unittest.TestCase):
+    """Every listed conversation gets its first and last time, or says why it has none."""
+
+    def test_times_or_the_reason_there_are_none(self):
+        from tools.transcripts import parse_time, session_times
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            ok, old, untimed, odd, empty = (base / f"{n}.jsonl" for n in ("ok", "old", "untimed", "odd", "empty"))
+            write_jsonl(ok, [{"step_index": 0, "type": "USER_INPUT", "created_at": "2026-12-14T03:00:00+08:00"},
+                             {"step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2026-12-13T20:00:00Z"}], mtime=1)
+            write_jsonl(old, [{"step_index": 0, "created_at": "2026-12-01T02:00:00Z"},
+                              {"step_index": 1, "created_at": "2026-12-01T05:00:00Z"}], mtime=2)
+            write_jsonl(untimed, [{"step_index": 0, "type": "USER_INPUT"}], mtime=3)
+            write_jsonl(odd, [{"step_index": 0, "created_at": "yesterday"}], mtime=4)
+            empty.write_text("not json\n", encoding="utf-8")
+            missing = base / "gone.jsonl"
+            files = [("ok", "Antigravity", ok), ("old", "Antigravity", old), ("untimed", "Antigravity", untimed),
+                     ("odd", "Antigravity", odd), ("empty", "Antigravity", empty), ("gone", "Antigravity", missing)]
+            rows = {r["session"]: r for r in session_times(files, parse_time("2026-12-10T00:00:00Z"), [])}
+
+            self.assertEqual((rows["ok"]["count"], rows["ok"]["first"], rows["ok"]["last"], rows["ok"]["why"]),
+                             (2, "2026-12-14T03:00:00+08:00", "2026-12-13T20:00:00Z", ""))  # compared as times, not text
+            self.assertEqual((rows["old"]["count"], rows["old"]["first"], rows["old"]["last"]),
+                             (0, "2026-12-01T02:00:00Z", "2026-12-01T05:00:00Z"))
+            self.assertIn("基準", rows["old"]["why"])
+            self.assertIn("created_at", rows["untimed"]["why"])
+            self.assertIn("yesterday", rows["odd"]["why"])
+            self.assertIn("JSON", rows["empty"]["why"])
+            self.assertIn("讀不了", rows["gone"]["why"])
+            for name in ("untimed", "odd", "empty", "gone"):
+                self.assertEqual((rows[name]["first"], rows[name]["last"]), (None, None), name)
+
+    def test_cli_prints_the_reason_column(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            project = base / "proj"
+            project.mkdir()
+            (base / "empty-claude").mkdir()
+            agy_dir = base / "fake-agy"
+            log_path = agy_dir / "brain" / "conv-1" / ".system_generated" / "logs" / "transcript.jsonl"
+            write_jsonl(log_path, [{"step_index": 0, "type": "USER_INPUT", "content": f"Work in {project.resolve().as_posix()}"}],
+                        mtime=2000)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = main(["--project", str(project), "--config-dir", str(base / "empty-claude"), "--agy-dir", str(agy_dir)])
+            self.assertEqual(code, 0, out.getvalue())
+            self.assertIn("| conv-1 | Antigravity | 1 | — | — | 讀不到時間", out.getvalue())
+
+
+class TestDiscoverWorktreesInsideRepo(unittest.TestCase):
+    """Worktrees under <repo>/.claude/worktrees/ are found next to the old <repo>-sandboxes/* ones, once each."""
+
+    def test_new_and_old_locations_are_both_found_without_duplicates(self):
+        import subprocess
+        from tests.git_repo import make_repo
+        from tools.transcripts import discover_related_worktrees, expand_projects
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = make_repo(Path(tmp) / "proj", files={"a.txt": "1\n"})
+            inside = repo / ".claude" / "worktrees"
+            linked = inside / "001"
+            subprocess.run(["git", "-C", str(repo), "worktree", "add", "-q", "-b", "feat/001-demo", str(linked)],
+                           check=True, capture_output=True)
+            clone = inside / "review-bugs"  # a standalone clone: git does not list it
+            clone.mkdir(parents=True)
+            old = Path(tmp) / "proj-sandboxes" / "old-review"
+            old.mkdir(parents=True)
+            (inside / "note.txt").write_text("not a folder\n", encoding="utf-8")
+            found = [p.resolve() for p in discover_related_worktrees(repo)]
+            for folder in (linked, clone, old):
+                self.assertIn(folder.resolve(), found)
+            self.assertEqual(len(found), len(set(str(p).casefold() for p in found)))
+            self.assertNotIn((inside / "note.txt").resolve(), found)
+            expanded = [str(p.resolve()).casefold() for p in expand_projects(repo)]
+            self.assertEqual(expanded.count(str(linked.resolve()).casefold()), 1)
+
+    def test_missing_worktrees_folder_is_fine(self):
+        from tests.git_repo import make_repo
+        from tools.transcripts import discover_related_worktrees
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = make_repo(Path(tmp) / "proj", files={"a.txt": "1\n"})
+            (repo / ".claude").mkdir()
+            (repo / ".claude" / "worktrees").write_text("a file, not a folder\n", encoding="utf-8")
+            self.assertEqual(discover_related_worktrees(repo), [])
+
+
 if __name__ == "__main__":
     unittest.main()

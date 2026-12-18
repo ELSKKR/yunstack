@@ -26,7 +26,7 @@ from typing import Any
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from tools.git_cmd import run_git
+from tools.git_cmd import run_git, untracked_outside_workspaces
 from tools.run_checks import (
     STATE_FILE,
     fast_checks,
@@ -102,6 +102,7 @@ def changed_working_files(repo: Path) -> list[str] | None:
         raw = raw.strip('"').replace("\\", "/")
         if raw and not is_evidence_path(raw):
             paths.append(raw)
+    paths = untracked_outside_workspaces(paths)
     if paths:
         return sorted(set(paths))
     diff_last = run_git(repo, "diff", "--no-renames", "--name-only", "HEAD~1..HEAD")

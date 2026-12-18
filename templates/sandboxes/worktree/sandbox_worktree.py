@@ -1,10 +1,14 @@
 """Give each agent its own git worktree and a free port, so parallel agents never touch each other's files.
 
-The worktree goes next to the project, in <project>-sandboxes/<name>, on a new branch sandbox/<name>.
+The worktree goes inside the project, in .claude/worktrees/<name> (where Claude Code puts its own worktrees),
+on a new branch sandbox/<name>. That folder is added to .git/info/exclude unless git already ignores it, so the
+main checkout's `git status` stays clean. Workspaces older versions made one level above the project can still
+be fetched and removed; they are never moved or deleted on their own.
 --base checks out an older commit instead of HEAD: that is how "before" screenshots are taken.
 
 Usage (in the project root):
   python sandbox_worktree.py create <name> [--base <commit>]
+  python sandbox_worktree.py fetch <path> [--branch <name>] [--force]
   python sandbox_worktree.py remove <path>
 create prints path=, branch= and port= lines. remove clears read-only marks first (a synced folder may set them),
 then says 已移除 only when both the folder and git's worktree entry are gone; otherwise it exits 1 naming
@@ -29,6 +33,8 @@ from pathlib import Path
 NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 CLONE_MARKER_NAME = "yunstack-sandbox-clone.json"
 VALID_MODES = ("worktree", "clone")
+WORKTREES_DIR = (".claude", "worktrees")  # inside the project, one level: <project>/.claude/worktrees/<name>
+LEGACY_DIR_SUFFIX = "-sandboxes"  # older versions put workspaces in a folder beside the project
 
 
 def free_port() -> int:
@@ -192,6 +198,51 @@ def _cleanup_failed_create(root: Path, path: Path, branch: str, *, mode: str = "
             pass
 
 
+def worktrees_dir(root: Path) -> Path:
+    return root.joinpath(*WORKTREES_DIR)
+
+
+def _check_name(name: object) -> str:
+    """One folder name: letters, digits, '.', '_', '-'; no leading dot, no '..', no path separator."""
+    if not isinstance(name, str) or not NAME_RE.fullmatch(name) or ".." in name:
+        raise RuntimeError(f"工作區名稱不合法：{name!r}（只能用英數字、點、底線、連字號，不能以點開頭、不能含 ..）")
+    return name
+
+
+def _workspace_path(root: Path, name: str) -> Path:
+    parent = worktrees_dir(root)
+    path = parent / _check_name(name)
+    if path.resolve().parent != parent.resolve():
+        raise RuntimeError(f"工作區名稱會跑出 {parent}：{name!r}")
+    return path
+
+
+def _ensure_excluded(root: Path, name: str) -> None:
+    """Add `.claude/worktrees/` to the repo's local .git/info/exclude unless git already ignores the folder.
+
+    Local only (never committed), so a workspace inside the project neither shows in `git status` nor gets
+    picked up by `git add -A` in the main checkout."""
+    rel = "/".join((*WORKTREES_DIR, name))
+    try:
+        probe = subprocess.run(["git", "-C", str(root), "check-ignore", "-q", rel], capture_output=True)
+    except OSError as exc:
+        raise RuntimeError(f"找不到 git（沒裝或不在 PATH）：{exc}") from None
+    if probe.returncode == 0:
+        return
+    common = Path(git(root, "rev-parse", "--git-common-dir"))
+    exclude = (common if common.is_absolute() else root / common) / "info" / "exclude"
+    line = "/" + "/".join(WORKTREES_DIR) + "/"
+    try:
+        text = exclude.read_text(encoding="utf-8") if exclude.is_file() else ""
+        if line in text.splitlines():
+            return
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+        with exclude.open("a", encoding="utf-8") as fh:
+            fh.write(("" if not text or text.endswith("\n") else "\n") + line + "\n")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise RuntimeError(f"無法把 {line} 寫進 {exclude}：{exc}") from None
+
+
 def _resolve_mode(mode: str | None, engine: str | None) -> str:
     if mode is not None:
         if mode not in VALID_MODES:
@@ -207,15 +258,13 @@ def _clone_marker_path(target: Path) -> Path:
 
 
 def _is_managed_clone(main: Path, target: Path) -> bool:
-    """True only when `target` is a standalone clone inside `<main>-sandboxes` stamped for `main`."""
+    """True only when `target` is a standalone clone directly inside `<main>/.claude/worktrees` (or the older
+ folder beside the project) stamped for `main`."""
     resolved_main = main.resolve()
     resolved_target = target.resolve()
-    sandbox_parent = (resolved_main.parent / f"{resolved_main.name}-sandboxes").resolve()
-    try:
-        resolved_target.relative_to(sandbox_parent)
-    except ValueError:
-        return False
-    if resolved_target == sandbox_parent or not (resolved_target / ".git").is_dir():
+    parents = (worktrees_dir(resolved_main).resolve(),
+               (resolved_main.parent / f"{resolved_main.name}{LEGACY_DIR_SUFFIX}").resolve())
+    if resolved_target.parent not in parents or not (resolved_target / ".git").is_dir():
         return False
     marker = _clone_marker_path(resolved_target)
     if not marker.is_file():
@@ -322,7 +371,7 @@ def create(
 ) -> dict[str, str]:
     root = _registered(cwd)[0]
     effective_mode = _resolve_mode(mode, engine)
-    path = root.parent / f"{root.name}-sandboxes" / name
+    path = _workspace_path(root, name)
     branch = branch_name or f"sandbox/{name}"
     if blackbox_spec is not None:
         _blackbox_spec_dir(path, blackbox_spec)
@@ -335,6 +384,7 @@ def create(
         info = {"path": str(path), "branch": branch, "port": str(free_port()), "mode": effective_mode}
         if blackbox_spec is not None:
             info["hidden"] = ",".join(hide_blackbox_files(path, blackbox_spec))
+        _ensure_excluded(root, name)  # the last step that can fail: a failed create leaves no exclude line behind
     except Exception:
         _cleanup_failed_create(root, path, branch, mode=effective_mode)
         raise
@@ -404,15 +454,17 @@ def remove(cwd: Path, path: str) -> list[str]:
 
 
 def _name(value: str) -> str:
-    if not NAME_RE.fullmatch(value):
-        raise argparse.ArgumentTypeError("只能用英數字、點、底線、連字號，且不能以點開頭")
-    return value
+    try:
+        return _check_name(value)
+    except RuntimeError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
 
 
 def main(argv: list[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(encoding="utf-8")  # Chinese messages stay readable when a Windows parent reads the pipe
-    parser = argparse.ArgumentParser(description="每個 agent 一個獨立的 git worktree 或完整複本（clone）")
+    parser = argparse.ArgumentParser(
+        description="每個 agent 一個獨立的 git worktree 或完整複本（clone），建在專案裡的 .claude/worktrees/<名稱>")
     sub = parser.add_subparsers(dest="action", required=True)
     make = sub.add_parser("create")
     make.add_argument("name", type=_name)

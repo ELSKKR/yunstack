@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from tests.cli_bad_inputs import assert_bad_inputs, bad_cases, run_tool
 from tests.test_workflow_config import write_typo_workflow
 from tools.lint_context import check_consistency, discover_default_files, inventory, lint_files
 
@@ -54,6 +55,30 @@ class TestLintContext(unittest.TestCase):
             codes = {issue["code"] for issue in report["issues"]}
             self.assertIn("SSOT_COUNT_DRIFT", codes)
 
+    def test_lint_files_rejects_a_bad_ssot_like_the_command_line_does(self):
+        from tools.lint_context import load_ssot
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            doc = root / "workflow.md"
+            doc.write_text("目前有 3 個 Claude Pro 帳號。\n", encoding="utf-8")
+            (root / "bad.json").write_bytes(b"\xff{")
+            (root / "oops.json").write_text("{oops", encoding="utf-8")
+            (root / "list.json").write_text("[]", encoding="utf-8")
+            (root / "null.json").write_text("null", encoding="utf-8")
+            for name in ("nope.json", ".", "bad.json", "oops.json", "list.json", "null.json"):
+                bad = root / name
+                with self.subTest(ssot=name):
+                    with self.assertRaises(ValueError) as caught:
+                        lint_files([doc], root=root, ssot_path=bad)
+                    self.assertIn("ssot", str(caught.exception))
+                    self.assertIn(str(bad), str(caught.exception))
+                    with self.assertRaises(ValueError):
+                        load_ssot(bad)
+            good = root / "ok.json"
+            good.write_text('{"accounts": {"1": {}}}', encoding="utf-8")
+            self.assertEqual(load_ssot(good), {"accounts": {"1": {}}})
+
     def test_clean_l0_file_passes_with_zero_issues(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -96,6 +121,58 @@ class TestCliFailures(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("[FAIL]", result.stdout)
         self.assertIn("review.acceptance", result.stdout)
+
+
+class TestWorktreesInsideRepoAreNotLinted(unittest.TestCase):
+    def test_default_scan_skips_files_inside_claude_worktrees(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "skills" / "a").mkdir(parents=True)
+            (root / "skills" / "a" / "SKILL.md").write_text("---\nname: a\ndescription: 做某件事。\n---\n# a\n",
+                                                           encoding="utf-8")
+            copy = root / ".claude" / "worktrees" / "alpha"
+            for rel in ("AGENTS.md", "skills/b/SKILL.md", "modules/m.md", "platforms/p.md"):
+                path = copy / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("x\n" * 500, encoding="utf-8")
+            names = [p.relative_to(root).as_posix() for p in discover_default_files(root)]
+            self.assertEqual(names, ["skills/a/SKILL.md"])
+
+
+class TestReviewStopLossSkillText(unittest.TestCase):
+    """the review and ship Skills describe the stop-loss flow, not the old stop for the main session to rethink."""
+
+    def read(self, name):
+        return (REPO / "skills" / name / "SKILL.md").read_text(encoding="utf-8")
+
+    def test_review_and_ship_describe_the_stop_loss_flow(self):
+        both = self.read("review") + self.read("ship")
+        for piece in ("根因掃描", "### 根因掃描（第 N 輪）", "修正帶出：", "收斂輪", "分流", "轉待辦",
+                      "reviewer_security", "類別「安全」", "review.sensitive_paths", "停下等使用者"):
+            self.assertIn(piece, both)
+        for old in ("重想做法", "修正輪另外最多 2 次", "修正輪上限"):
+            self.assertNotIn(old, both)
+
+    def test_dispatch_asks_about_todos_before_the_next_spec(self):
+        text = self.read("dispatch")
+        self.assertIn("todos", text)
+        self.assertIn("要不要", text)
+
+
+
+class TestCommandLine(unittest.TestCase):
+    def test_bad_command_lines_exit_2_without_linting(self):
+        assert_bad_inputs(self, "lint_context.py", bad_cases(
+            ("--root", "--ssot", "--files"), "--json", switches=("--json", "--inventory")))
+
+    def test_files_before_or_after_flags_and_equals_forms(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "a.md").write_text("# a\n", encoding="utf-8")
+            for argv in (["--root", tmp, "a.md"], ["a.md", f"--root={tmp}"], [f"--root={tmp}", "--files=a.md"]):
+                with self.subTest(argv=argv):
+                    result = run_tool("lint_context.py", *argv, cwd=Path(tmp))
+                    self.assertEqual(result.returncode, 0, result.stdout)
+                    self.assertIn("檢查 1 份檔案", result.stdout)
 
 
 if __name__ == "__main__":
@@ -265,3 +342,139 @@ class TestConsistencyWiring(unittest.TestCase):
 
     def test_this_repo_is_consistent(self):
         self.assertEqual([i["message"] for i in check_consistency(REPO)], [])
+
+
+class TestSkillPlatformLeakCheck(unittest.TestCase):
+    """skills/*/SKILL.md must not mention registered platform names or known platform CLIs; platforms/ is exempt."""
+
+    def _minimal_repo(self, root: Path, skill_body: str, skill_name: str = "demo") -> Path:
+        write(root / "modules" / "proof.md", "# proof\n")
+        help_map = (
+            "\n## 流程地圖\n\n| Skill | 類 |\n|---|---|\n"
+            f"| `{skill_name}` | 主線 |\n| `yun-help` | 獨立 |\n"
+        )
+        write(root / "skills" / "yun-help" / "SKILL.md", skill("yun-help", help_map))
+        skill_path = root / "skills" / skill_name / "SKILL.md"
+        write(skill_path, skill(skill_name, skill_body))
+        return skill_path
+
+    def test_catches_registered_platforms_and_known_clis_with_file_line_and_token(self):
+        from tools.lint_context import KNOWN_PLATFORM_CLIS
+        from tools.workflow_config import ALLOWED_RUNTIME_PLATFORMS
+
+        self.assertIn("hc", KNOWN_PLATFORM_CLIS)
+        self.assertIn("mirasim", KNOWN_PLATFORM_CLIS)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            body = "\n".join([
+                "## 目標",
+                "使用 herdr 開終端機。",
+                "改用 `subagent` 或 `none` 退路。",
+                "背景跑 hc wait 或 mirasim send。",
+                "大小寫與中文相鄰：用Herdr和HC讀畫面。",
+            ]) + "\n"
+            skill_path = self._minimal_repo(root, body)
+            issues = [i for i in check_consistency(root) if i["code"] == "SKILL_PLATFORM_LEAK"]
+            self.assertTrue(issues, "expected platform leak findings")
+            self.assertTrue(all(i["severity"] == "FAIL" for i in issues))
+            self.assertTrue(all(Path(i["file"]) == skill_path for i in issues))
+            lines_seen = {i["line"] for i in issues}
+            # skill() adds 6 header lines before body lines
+            self.assertEqual(lines_seen, {8, 9, 10, 11})
+            joined_msgs = "\n".join(i["message"].lower() for i in issues)
+            for term in (*ALLOWED_RUNTIME_PLATFORMS, *KNOWN_PLATFORM_CLIS):
+                self.assertIn(term.lower(), joined_msgs)
+
+    def test_exempts_platforms_dir_generic_placeholders_and_substrings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            body = (
+                "## 目標\n\n"
+                "- 動作說明見 `platforms/<runtime.platform>.md` 與 `platforms/README.md`。\n"
+                "- 正常字詞：anyone, nonetheless, hcmd, platform_ctl.py, thirdparty_tool。\n"
+            )
+            self._minimal_repo(root, body)
+            write(root / "platforms" / "README.md", "# 平台層\n")
+            write(root / "platforms" / "herdr.md", "# herdr\n使用 hc run 與 subagent、none、mirasim 對照。\n")
+            write(root / "platforms" / "subagent.md", "# subagent\n")
+            write(root / "platforms" / "none.md", "# none\n")
+
+            self.assertEqual(check_consistency(root), [])
+            plat_report = lint_files([root / "platforms" / "herdr.md"], root=root)
+            self.assertEqual(plat_report["fail_count"], 0, plat_report["issues"])
+
+            result = subprocess.run(
+                [sys.executable, str(REPO / "tools" / "lint_context.py"), "--root", str(root)],
+                capture_output=True, text=True, encoding="utf-8",
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("FAIL 0", result.stdout)
+
+    def test_cli_reports_leak_without_duplicates_and_supports_flag_equals_and_bad_flags(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            skill_path = self._minimal_repo(root, "## 目標\n\n派工用 `hc` 指令。\n")
+
+            default_run = subprocess.run(
+                [sys.executable, str(REPO / "tools" / "lint_context.py"), f"--root={root}", "--json"],
+                capture_output=True, text=True, encoding="utf-8",
+            )
+            self.assertEqual(default_run.returncode, 1, default_run.stdout + default_run.stderr)
+            data = json.loads(default_run.stdout)
+            leaks = [i for i in data["issues"] if i["code"] == "SKILL_PLATFORM_LEAK"]
+            self.assertEqual(len(leaks), 1, leaks)
+            self.assertEqual(Path(leaks[0]["file"]).resolve(), skill_path.resolve())
+            self.assertEqual(leaks[0]["line"], 9)
+
+            explicit_run = subprocess.run(
+                [sys.executable, str(REPO / "tools" / "lint_context.py"), f"--root={root}", str(skill_path)],
+                capture_output=True, text=True, encoding="utf-8",
+            )
+            self.assertEqual(explicit_run.returncode, 1, explicit_run.stdout + explicit_run.stderr)
+            self.assertIn("SKILL_PLATFORM_LEAK", explicit_run.stdout)
+
+            # Non-UTF-8 bytes in a skill file still fail cleanly without Traceback
+            skill_path.write_bytes(b"---\nname: demo\ndescription: x\n---\n# demo\n\xff\xfe herdr\n")
+            non_utf8 = subprocess.run(
+                [sys.executable, str(REPO / "tools" / "lint_context.py"), f"--root={root}", str(skill_path)],
+                capture_output=True, text=True, encoding="utf-8",
+            )
+            self.assertEqual(non_utf8.returncode, 1, non_utf8.stdout + non_utf8.stderr)
+            self.assertIn("SKILL_PLATFORM_LEAK", non_utf8.stdout)
+            self.assertNotIn("Traceback", non_utf8.stderr)
+
+            # Missing flag value fails explicitly instead of silently defaulting
+            clean = root / "clean"
+            clean.mkdir()
+            (clean / "bad.json").write_bytes(b"\xff{")
+            (clean / "list.json").write_text("[]", encoding="utf-8")
+            for bad_args, code in (
+                # a bad command line is exit 2, like every tool on the shared flag rule
+                (["--root"], 2), (["--root="], 2), (["--ssot"], 2), (["--ssot="], 2), (["--files="], 2),
+                # A following flag is not a value; empty space-form --files must not fall back to defaults
+                (["--root", "--json"], 2), (["--root", "--files", str(skill_path)], 2), (["--ssot", "--json"], 2),
+                (["--files", "--json"], 2), (["--json", "--files"], 2),
+                (["--root=--json"], 2), ([f"--root={clean}", "--ssot=--json"], 2),
+                # The path itself is checked after parsing, whatever form the flag took
+                (["--root", str(root / "nope")], 1), (["--root", str(skill_path)], 1),
+                # clean root (no leak) so only the --ssot check can fail
+                ([f"--root={clean}", "--ssot", str(clean / "nope.json")], 1),
+                ([f"--root={clean}", "--ssot", str(clean)], 1),
+                ([f"--root={clean}", "--ssot", str(clean / "bad.json")], 1),
+                ([f"--root={clean}", "--ssot", str(clean / "list.json")], 1),
+            ):
+                with self.subTest(bad_args=bad_args):
+                    bad = subprocess.run(
+                        [sys.executable, str(REPO / "tools" / "lint_context.py"), *bad_args],
+                        capture_output=True, text=True, encoding="utf-8",
+                    )
+                    self.assertEqual(bad.returncode, code, bad.stdout + bad.stderr)
+                    self.assertIn("[FAIL] --", bad.stdout)
+                    self.assertNotIn("Traceback", bad.stderr)
+
+            files_eq = subprocess.run(
+                [sys.executable, str(REPO / "tools" / "lint_context.py"), f"--root={root}", f"--files={skill_path}"],
+                capture_output=True, text=True, encoding="utf-8",
+            )
+            self.assertEqual(files_eq.returncode, 1, files_eq.stdout + files_eq.stderr)
+            self.assertIn("SKILL_PLATFORM_LEAK", files_eq.stdout)

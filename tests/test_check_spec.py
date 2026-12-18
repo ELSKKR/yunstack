@@ -13,6 +13,7 @@ from tools.check_spec import (
     REVIEW_CATEGORIES, SCENARIO_RE, check, collect_proof, condition_command, file_mentions, main, warnings,
 )
 from tools.run_checks import record_full_green, working_tree_id
+from tests.cli_bad_inputs import assert_bad_inputs, bad_cases, run_tool
 from tests.git_repo import TemplateRepoCase
 from tests.test_workflow_config import write_typo_workflow
 from tools.workflow_config import load_preset
@@ -590,7 +591,7 @@ class TestStaleCommits(TemplateRepoCase):
 
     def write_review(self, commit, fixed):
         (self.spec_dir / "review.md").write_text(
-            f"## 第 1 輪（{commit}）\n審查等級：lite\n\n{REVIEW_HEAD}"
+            f"## 第 1 輪（{commit}）\n審查等級：lite\n\n### 根因掃描（第 1 輪）\n\n- app.py:1：不用修：唯一呼叫處\n\n{REVIEW_HEAD}"
             f"| 1 | reviewer_bugs | important | 正確性 | `app.py:1` | 少判斷 | 已修 {fixed} |\n", encoding="utf-8")
 
     def test_commits_on_the_branch_pass(self):
@@ -626,7 +627,7 @@ class TestStaleCommits(TemplateRepoCase):
     def test_uuids_and_hex_quoted_in_a_finding_are_not_commits(self):
         """Review round 1 #6: a UUID's pieces, or hex a finding quotes in its 說明, were taken for stale commits."""
         (self.spec_dir / "review.md").write_text(
-            f"## 第 1 輪（{self.head}）\n審查等級：lite\n\n{REVIEW_HEAD}"
+            f"## 第 1 輪（{self.head}）\n審查等級：lite\n\n### 根因掃描（第 1 輪）\n\n- app.py:1：不用修：唯一呼叫處\n\n{REVIEW_HEAD}"
             "| 1 | reviewer_bugs | important | 正確性 | `app.py:1` | UUID 片段（550e8400）、['446655440000'] 被當 commit"
             f" | 已修 {self.head} |\n", encoding="utf-8")
         (self.spec_dir / "proof.md").write_text(
@@ -1014,6 +1015,7 @@ class TestUnreadableSpecFiles(unittest.TestCase):
 
 
 REVIEW_HEAD = "| 輪次 | 崗位 | 等級 | 類別 | 位置 | 說明 | 處理 |\n|---|---|---|---|---|---|---|\n"
+SCAN_1 = "### 根因掃描（第 1 輪）\n\n- app.py:12：已修 abc1234\n- export.py:40：不用修：已先檢查空值\n\n"
 
 
 class TestCheckSpecReview(unittest.TestCase):
@@ -1029,7 +1031,7 @@ class TestCheckSpecReview(unittest.TestCase):
 
     def test_handled_findings_pass(self):
         review = (
-            "審查等級：lite\n\n" + REVIEW_HEAD
+            "審查等級：lite\n\n" + SCAN_1 + REVIEW_HEAD
             + "| 1 | reviewer_bugs | important | 正確性 | `app.py:12` | 少判斷空值 | 已修 abc1234 |\n"
             + "| 1 | reviewer_bugs | important | 正確性 | app.py:30-34 | 誤報？ | 關掉：呼叫端已檢查 |\n"
             + "| 1 | reviewer_spec | nit | 違反規則 | app.py:3 | 名稱可更清楚 | |\n"
@@ -1056,15 +1058,184 @@ class TestCheckSpecReview(unittest.TestCase):
 
     def test_spec_axis_rows_name_numbers_that_exist(self):
         """the Spec axis matches conditions by FR/NFR number; a number spec.md lacks is a mistake."""
-        good = REVIEW_HEAD + "| 1 | reviewer_spec | important | 規格不過 | spec.md:5 | FR-002 不過：截圖是舊版 | 已修 abc1234 |\n"
+        good = SCAN_1 + REVIEW_HEAD + "| 1 | reviewer_spec | important | 規格不過 | spec.md:5 | FR-002 不過：截圖是舊版 | 已修 abc1234 |\n"
         self.assertEqual(self._post(good), [])
-        bad = REVIEW_HEAD + "| 1 | reviewer_spec | important | 規格不過 | spec.md:5 | NFR-009 不過：太慢 | 已修 abc1234 |\n"
+        bad = SCAN_1 + REVIEW_HEAD + "| 1 | reviewer_spec | important | 規格不過 | spec.md:5 | NFR-009 不過：太慢 | 已修 abc1234 |\n"
         problems = self._post(bad)
         self.assertEqual(len(problems), 1, problems)
         self.assertIn("NFR-009", problems[0])
 
     def test_pre_stage_ignores_review(self):
         self.assertEqual(self._post(REVIEW_HEAD + "| 1 | reviewer_bugs | important | 正確性 | a.py:1 | x | |\n", stage="pre"), [])
+
+
+class TestCheckSpecStopLoss(unittest.TestCase):
+    """root-cause scans for fixed importants, and 「轉待辦」 only after a convergence round and never for the stops."""
+
+    FIXED = "| 1 | reviewer_bugs | important | 正確性 | app.py:12 | 少判斷空值 | 已修 abc1234 |\n"
+    CONVERGED = "## 第 2 輪（abc1234）\n審查等級：lite（收斂輪）\n\n### 根因掃描（第 2 輪）\n\n- app.py:1：不用修：唯一入口\n\n"
+
+    def _post(self, review, config=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            spec_dir = make_lite_spec(Path(tmp), {"review.md": review})
+            return check(spec_dir, config=config or load_preset("personal-app"), stage="post")
+
+    def todo_row(self, role="reviewer_bugs", category="正確性", location="app.py:9", handling="轉待辦：下一份規格改串流"):
+        return f"| 2 | {role} | important | {category} | {location} | 大檔案很慢 | {handling} |\n"
+
+    def test_fixed_important_without_scan_fails_naming_round_and_finding(self):
+        problems = self._post(REVIEW_HEAD + self.FIXED)
+        self.assertEqual(len(problems), 1, problems)
+        for piece in ("根因掃描", "第 1 輪", "app.py:12"):
+            self.assertIn(piece, problems[0])
+
+    def test_scan_section_needs_a_fixed_form_line(self):
+        for body in ("", "都看過了\n", "- app.py:12 已修 abc1234\n", "- app.py:12：修好了\n", "- 已修 abc1234\n"):
+            review = "### 根因掃描（第 1 輪）\n\n" + body + "\n" + REVIEW_HEAD + self.FIXED
+            self.assertEqual(len(self._post(review)), 1, body)
+
+    def test_scan_under_another_name_or_round_does_not_count(self):
+        for heading in ("### 根因（第 1 輪）", "### 根因掃描（第 2 輪）", "## 根因掃描", "根因掃描（第 1 輪）"):
+            review = f"{heading}\n\n- app.py:12：已修 abc1234\n\n" + REVIEW_HEAD + self.FIXED
+            self.assertEqual(len(self._post(review)), 1, heading)
+
+    def test_closed_or_minor_findings_need_no_scan(self):
+        review = REVIEW_HEAD + (
+            "| 1 | reviewer_bugs | important | 正確性 | app.py:3 | 誤報 | 關掉：呼叫端已檢查 |\n"
+            "| 1 | reviewer_bugs | nit | 正確性 | app.py:4 | 名稱 | 已修 abc1234 |\n")
+        self.assertEqual(self._post(review), [])
+
+    def test_convergence_round_needs_its_scan(self):
+        review = "## 第 2 輪（abc1234）\n審查等級：lite（收斂輪）\n\n" + REVIEW_HEAD
+        problems = self._post(review)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("根因掃描（第 2 輪）", problems[0])
+
+    def test_todo_after_convergence_counts_as_handled(self):
+        self.assertEqual(self._post(self.CONVERGED + REVIEW_HEAD + self.todo_row()), [])
+
+    def test_todo_without_convergence_round_fails(self):
+        problems = self._post(REVIEW_HEAD + self.todo_row())
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("收斂輪", problems[0])
+
+    def test_todo_without_text_is_not_handled(self):
+        problems = self._post(self.CONVERGED + REVIEW_HEAD + self.todo_row(handling="轉待辦："))
+        self.assertEqual(len(problems), 1, problems)
+
+    def test_each_stop_condition_alone_blocks_a_todo(self):
+        rows = {
+            "reviewer_security": self.todo_row(role="reviewer_security"),
+            "類別「安全」": self.todo_row(category="安全"),
+            "review.sensitive_paths": self.todo_row(location="install.sh:3"),
+        }
+        for reason, row in rows.items():
+            problems = self._post(self.CONVERGED + REVIEW_HEAD + row)
+            self.assertEqual(len(problems), 1, (reason, problems))
+            self.assertIn(reason, problems[0])
+            self.assertIn("轉待辦", problems[0])
+
+    def test_project_sensitive_paths_block_a_todo(self):
+        config = load_preset("personal-app")
+        config["review"]["sensitive_paths"] = [*config["review"]["sensitive_paths"], "hooks/*"]
+        self.assertEqual(len(self._post(self.CONVERGED + REVIEW_HEAD + self.todo_row(location="hooks/a.py:1"), config)), 1)
+        self.assertEqual(self._post(self.CONVERGED + REVIEW_HEAD + self.todo_row(location="tools/a.py:1"), config), [])
+
+    def test_sensitive_location_written_other_ways_still_blocks_a_todo(self):
+        config = load_preset("personal-app")
+        config["review"]["sensitive_paths"] = [*config["review"]["sensitive_paths"], "hooks/safety_guard.py"]
+        for location in ("hooks\\safety_guard.py:10", "./install.sh:1", "tools/a.py:2、hooks/safety_guard.py:10",
+                         "`./hooks/safety_guard.py:3-9`", "`hooks/safety_guard.py`:10", "hooks/safety_guard.py:10:5"):
+            problems = self._post(self.CONVERGED + REVIEW_HEAD + self.todo_row(location=location), config)
+            self.assertEqual(len(problems), 1, (location, problems))
+            self.assertIn("review.sensitive_paths", problems[0])
+
+
+class TestProjectFlag(unittest.TestCase):
+    """--project DIR: the spec folder is read relative to that project, as review_plan --project does."""
+
+    def run_cli(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        code = 0
+        with mock.patch.object(sys, "argv", ["check_spec.py", *args]), redirect_stdout(out), redirect_stderr(err):
+            try:
+                main()
+            except SystemExit as exc:
+                code = exc.code
+        return SimpleNamespace(returncode=code, stdout=out.getvalue(), stderr=err.getvalue())
+
+    def test_spec_relative_to_the_project(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            make_lite_spec(Path(tmp))
+            for args in (["--project", tmp], [f"--project={tmp}"]):
+                result = self.run_cli("specs/001-demo", "--stage", "pre", *args)
+                self.assertEqual(result.returncode, 0, result.stdout)
+                self.assertIn("通過", result.stdout)
+
+    def test_project_before_the_spec_folder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            make_lite_spec(Path(tmp))
+            for args in (["--project", tmp, "specs/001-demo", "--stage", "pre"],
+                         [f"--project={tmp}", "--stage", "pre", "specs/001-demo"]):
+                result = self.run_cli(*args)
+                self.assertEqual(result.returncode, 0, (args, result.stdout))
+                self.assertIn("通過", result.stdout)
+
+    def test_stage_and_preset_written_with_equals(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            make_lite_spec(Path(tmp))
+            (Path(tmp) / "specs/001-demo/proof.md").unlink(missing_ok=True)
+            result = self.run_cli(f"--project={tmp}", "--stage=pre", "specs/001-demo")
+            self.assertEqual(result.returncode, 0, result.stdout)
+            result = self.run_cli(f"--project={tmp}", "--stage=later", "specs/001-demo")
+            self.assertEqual(result.returncode, 2, result.stdout)
+
+    def test_project_without_a_value_fails(self):
+        for args in (["--project"], ["--project="]):
+            result = self.run_cli("specs/001-demo", "--stage", "pre", *args)
+            self.assertEqual(result.returncode, 2, result.stdout)
+            self.assertIn("--project", result.stdout)
+
+    def test_preset_without_a_value_fails_before_checking(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            make_lite_spec(Path(tmp))
+            for args in (["--preset"], ["--preset="], ["--preset", "--stage", "pre"]):
+                with self.subTest(args=args):
+                    result = self.run_cli("specs/001-demo", f"--project={tmp}", *args)
+                    self.assertEqual(result.returncode, 2, result.stdout)
+                    self.assertIn("--preset", result.stdout)
+                    self.assertIn("preset 名稱", result.stdout)
+                    self.assertNotIn("[OK]", result.stdout)
+
+    def test_missing_project_folder_fails_without_traceback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self.run_cli("specs/001-demo", "--stage", "post", "--project", str(Path(tmp) / "nosuch"))
+            self.assertEqual(result.returncode, 1, result.stdout)
+            self.assertIn("[FAIL]", result.stdout)
+            self.assertNotIn("Traceback", result.stderr)
+
+
+class TestCommandLine(unittest.TestCase):
+    """The shared flag rule: a bad command line is exit 2 and nothing is checked or collected."""
+
+    def test_bad_command_lines_exit_2(self):
+        assert_bad_inputs(self, "check_spec.py", bad_cases(
+            ("--project", "--stage", "--preset"), "--collect", switches=("--collect", "--selftest"),
+            prefix=["specs/001-demo"]))
+
+    def test_without_a_spec_folder_or_with_two(self):
+        for argv, needle in ((["--stage", "pre"], "規格資料夾"), (["specs/a", "specs/b"], "specs/b")):
+            with self.subTest(argv=argv), tempfile.TemporaryDirectory() as tmp:
+                result = run_tool("check_spec.py", *argv, cwd=Path(tmp))
+                self.assertEqual(result.returncode, 2, result.stdout)
+                self.assertIn(needle, result.stdout)
+
+    def test_help_prints_the_usage(self):
+        for argv in ([], ["-h"], ["specs/001-demo", "--help"]):
+            with self.subTest(argv=argv):
+                result = run_tool("check_spec.py", *argv)
+                self.assertEqual(result.returncode, 0, result.stdout)
+                self.assertTrue(result.stdout.startswith("Config-driven mechanical spec checker."), result.stdout)
 
 
 class TestFullChecks(TemplateRepoCase):

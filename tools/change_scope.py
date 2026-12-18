@@ -25,7 +25,7 @@ from typing import Any
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from tools.git_cmd import _find_dot_git, fast_git_head, fast_ref_sha, git_missing, run_git
+from tools.git_cmd import _find_dot_git, fast_git_head, fast_ref_sha, git_missing, run_git, untracked_outside_workspaces
 from tools.workflow_config import load_valid_config
 
 # shortcut: a fixed list; a language missing here counts as "not readable code", so add it when a project needs it.
@@ -81,7 +81,8 @@ def _merge_base(root: Path, base: str) -> str:
 
 
 def _untracked(root: Path) -> list[str]:
-    return _git(root, "ls-files", "--others", "--exclude-standard").splitlines()
+    """Untracked new files, minus workspaces and nested repositories (git_cmd.untracked_outside_workspaces)."""
+    return untracked_outside_workspaces(_git(root, "ls-files", "--others", "--exclude-standard").splitlines())
 
 
 def _info_attr_has_rules(path: Path) -> bool:
@@ -253,8 +254,15 @@ def branch_files(root: Path | str, base: str) -> tuple[str, list[str], list[str]
     return merge_base, files, untracked
 
 
+def repo_path(path: str) -> str:
+    """a path as git lists it: forward slashes, no leading ./ (removeprefix keeps the dot of .github/)."""
+    return str(path).strip().replace("\\", "/").removeprefix("./")
+
+
 def sensitive_paths(files: list[str], review: dict[str, Any]) -> list[str]:
-    return [p for p in files if any(fnmatch.fnmatchcase(p, g) for g in review["sensitive_paths"])]
+    """files matching review.sensitive_paths; globs written with \\ or a leading ./ match like the plain form."""
+    globs = [repo_path(g) for g in review["sensitive_paths"]]
+    return [p for p in files if any(fnmatch.fnmatchcase(repo_path(p), g) for g in globs)]
 
 
 def changed_lines(root: Path | str, merge_base: str, files: list[str], untracked: list[str]) -> int:

@@ -10,6 +10,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from tools import state_ctl
 from tools.state_ctl import dispatchable, render_handoff, validate_state
 from tools.state_ctl import main as state_main
 from tests.test_completion_report import ReadyCase, _git
@@ -197,6 +198,11 @@ class TestDispatchable(unittest.TestCase):
 
 
 class TestHandoff(unittest.TestCase):
+    def test_next_step_is_done_without_waiting_for_the_user(self):
+        first = render_handoff(VALID).split("## 下一棒第一步")[1].split("## ")[0]
+        self.assertIn("不用等使用者", first)
+        self.assertIn(VALID["next_step"], first)
+
     def test_handoff_has_every_section_and_next_step_first(self):
         text = render_handoff(VALID)
         for piece in (
@@ -214,6 +220,43 @@ class TestHandoff(unittest.TestCase):
 
     def test_temporary_decisions_are_left_out(self):
         self.assertNotIn("今晚先跳過截圖", render_handoff(VALID))
+
+
+class TestReviewTodos(unittest.TestCase):
+    """todos: findings a convergence round left, written on the main branch after merging."""
+
+    TODO = {"text": "大檔案匯出很慢，改串流", "from_spec": "001-login", "finding": "第 3 輪 app.py:9"}
+
+    def test_old_state_without_todos_still_passes(self):
+        self.assertNotIn("todos", VALID)
+        self.assertEqual(validate_state(VALID), [])
+
+    def test_well_formed_todos_pass(self):
+        self.assertEqual(validate_state(state(todos=[self.TODO])), [])
+        self.assertEqual(validate_state(state(todos=[])), [])
+
+    def test_missing_fields_and_unknown_spec_are_listed(self):
+        errors = validate_state(state(todos=[{"text": "x"}, {**self.TODO, "from_spec": "999-nosuch"}]))
+        for piece in ("todos[0].from_spec 缺少", "todos[0].finding 缺少", "todos[1].from_spec 指到不存在的規格"):
+            self.assertTrue(any(piece in e for e in errors), (piece, errors))
+
+    def test_wrong_types_are_listed(self):
+        self.assertTrue(validate_state(state(todos={"text": "x"})))
+        self.assertTrue(validate_state(state(todos=["x"])))
+        errors = validate_state(state(todos=[{**self.TODO, "text": None, "finding": ["x"]}]))
+        self.assertTrue(any("todos[0].text" in e for e in errors), errors)
+        self.assertTrue(any("todos[0].finding" in e for e in errors), errors)
+        self.assertTrue(validate_state(state(todos=[{**self.TODO, "text": "長" * 301}])))
+
+    def test_handoff_lists_every_todo(self):
+        text = render_handoff(state(todos=[self.TODO, {**self.TODO, "text": "錯誤訊息改白話"}]))
+        section = text.split("## 待辦（審查留下）")[1].split("\n## ")[0]
+        for piece in ("大檔案匯出很慢，改串流", "錯誤訊息改白話", "001-login", "第 3 輪 app.py:9"):
+            self.assertIn(piece, section)
+
+    def test_handoff_without_todos_says_none(self):
+        section = render_handoff(VALID).split("## 待辦（審查留下）")[1].split("\n## ")[0]
+        self.assertEqual(section.strip(), "無")
 
 
 class TestCli(unittest.TestCase):
@@ -524,6 +567,25 @@ class TestReadyRemoteMode(ReadyCase):
         self.assertEqual(code, 1, out)
         self.assertIn("CI", out)
 
+    def test_odd_gh_output_blocks_without_a_crash(self):
+        self.prs[0]["statusCheckRollup"] = 3
+        code, out = self.ready()
+        self.assertEqual(code, 1, out)
+        self.assertIn("CI", out)
+        for self.prs in (3, None, {}, "x"):
+            code, out = self.ready()
+            self.assertEqual(code, 1, out)
+            self.assertIn("不是 JSON 清單", out)
+
+    def test_state_file_in_another_encoding_says_why(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = state_ctl.state_path(Path(tmp))
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b"\xff\xfe")
+            data, problems = state_ctl._load(Path(tmp))
+        self.assertIsNone(data)
+        self.assertIn("不是合法 JSON", problems[0])
+
     def test_quality_gate_provider_needs_its_check(self):
         self.write_workflow("", extra="cicd:\n  quality_gate:\n    provider: sonarcloud\n")
         code, out = self.ready()
@@ -599,6 +661,7 @@ class TestPrOpenAsDraft(ReadyCase):
         code, out = self.run_state("open-pr", "003-report")
         self.assertEqual(code, 0, out)
         self.assertNotIn("--draft", self.created())
+        self.assertEqual([e for e in state_ctl.read_timeline_events(self.root) if e["event"] == "ci_start"], [])
 
     def test_open_as_draft_existing_pr_is_not_opened_again(self):
         self.existing = 7
@@ -720,6 +783,29 @@ class TestUnreviewedCode(ReadyCase):
         code, out = self.run_state("merge-pr", head, "--review", str(record))
         self.assertEqual(code, 0, out)
         self.assertIn(head, self.merged()[0])
+
+    def test_merging_records_how_long_ci_ran_not_how_long_the_pr_was_open(self):
+        head = self.commit("tools/a.py")
+        record = self.review_md(head)
+        self.prs[0]["statusCheckRollup"] = [
+            {"name": "fast", "status": "COMPLETED", "conclusion": "SUCCESS",
+             "startedAt": "2026-12-16T05:30:40Z", "completedAt": "2026-12-16T05:32:40Z"},
+            {"name": "slow", "status": "COMPLETED", "conclusion": "SUCCESS",
+             "startedAt": "2026-12-16T05:32:44Z", "completedAt": "2026-12-16T05:33:55Z"},
+            {"context": "no times", "state": "SUCCESS"},
+            {"name": "unset", "status": "COMPLETED", "conclusion": "SUCCESS", "startedAt": "0001-01-01T00:00:00Z",
+             "completedAt": "0001-01-01T00:00:00Z"},
+            {"name": "no end", "status": "COMPLETED", "conclusion": "SUCCESS", "startedAt": "2026-12-16T05:30:00Z",
+             "completedAt": "0001-01-01T00:00:00Z"},  # out of range for this machine's clock: must not crash after the merge
+        ]
+        for args, spec in ((("merge", "003-report", head), "003-report"), (("merge-pr", head, "--review", str(record)), None)):
+            state_ctl.timeline_path(self.root).unlink(missing_ok=True)
+            code, out = self.run_state(*args)
+            self.assertEqual(code, 0, out)
+            ci = [e for e in state_ctl.read_timeline_events(self.root) if e["event"].startswith("ci_")]
+            self.assertEqual([(e["event"], e["_dt"].timestamp(), e.get("spec")) for e in ci],
+                             [("ci_start", state_ctl.parse_time("2026-12-16T05:30:40Z").timestamp(), spec),
+                              ("ci_end", state_ctl.parse_time("2026-12-16T05:33:55Z").timestamp(), spec)])
 
     def test_merge_pr_waits_for_green_ci_and_for_the_user_on_sensitive_files(self):
         head = self.commit("bootstrap.py")
@@ -1109,6 +1195,87 @@ class TestConsecutiveSpecsHandoffReminder(ReadyCase):
         self.assertNotIn("handoff", out_r2)
 
 
+class TestHandoffCountsFixPrs(unittest.TestCase):
+    """Small fix PRs merged with merge-pr count toward the handoff reminder together with delivered specs."""
+
+    def data(self, specs=0, prs=0):
+        data = state(specs=[{"id": f"00{n}-x", "status": "done", "depends_on": []} for n in range(specs)],
+                     assumptions=[], sessions=[], questions=[])
+        data["milestone"]["handoff_done_specs"] = []
+        data["milestone"]["prs_merged_since_handoff"] = prs
+        return data
+
+    def test_one_spec_and_one_pr_reach_the_limit_and_both_counts_are_named(self):
+        warnings = state_ctl.consecutive_handoff_warnings(self.data(specs=1, prs=1))
+        self.assertEqual(len(warnings), 1, warnings)
+        self.assertIn("handoff", warnings[0])
+        self.assertIn("規格 1 次", warnings[0])
+        self.assertIn("PR 1 次", warnings[0])
+
+    def test_two_prs_alone_reach_the_limit_one_alone_does_not(self):
+        self.assertTrue(state_ctl.consecutive_handoff_warnings(self.data(prs=2)))
+        self.assertEqual(state_ctl.consecutive_handoff_warnings(self.data(prs=1)), [])
+        self.assertEqual(state_ctl.consecutive_handoff_warnings(self.data(specs=1)), [])
+        self.assertIn("規格 2 次", state_ctl.consecutive_handoff_warnings(self.data(specs=2))[0])
+
+    def test_the_pr_counter_is_validated(self):
+        for bad in (-1, True, "2", None, 1.5):
+            with self.subTest(bad=bad):
+                errors = validate_state(self.data(prs=bad))
+                self.assertTrue(any("prs_merged_since_handoff" in e for e in errors), errors)
+        self.assertEqual(validate_state(self.data(prs=3)), [])
+
+
+class TestMergePrCountsTowardHandoff(ReadyCase):
+    extra = "runtime:\n  auto_handoff: false\n"
+
+    def run_state(self, *args):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            code = state_main([*args, "--project", str(self.root)])
+        return code, out.getvalue()
+
+    def test_merge_pr_adds_one_warns_with_both_counts_and_handoff_resets(self):
+        target = self.root / "hooks" / "fix.py"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("x = 1\n", encoding="utf-8")
+        _git(self.root, "add", "hooks/fix.py")
+        _git(self.root, "commit", "-q", "-m", "fix")
+        head = _git(self.root, "rev-parse", "HEAD")
+        self.prs[0]["headRefOid"] = head
+        record = self.root / "review-of-fix.md"
+        record.write_text(f"# 審查\n\n## 第 1 輪（{head[:7]}）\n審查等級：lite\n", encoding="utf-8")
+        state_file = self.root / ".yunstack" / "state.json"
+        before = json.loads(state_file.read_text(encoding="utf-8"))
+        specs_before = state_ctl.consecutive_delivered_count(before)
+
+        code, out = self.run_state("merge-pr", head, "--review", str(record))
+        self.assertEqual(code, 0, out)
+        after = json.loads(state_file.read_text(encoding="utf-8"))
+        self.assertEqual(after["milestone"]["prs_merged_since_handoff"], 1)
+        if specs_before + 1 >= state_ctl.CONSECUTIVE_SPECS_HANDOFF_LIMIT:
+            self.assertIn("handoff", out)
+            self.assertIn(f"規格 {specs_before} 次", out)
+            self.assertIn("PR 1 次", out)
+
+        code_h, out_h = self.run_state("handoff", "--out", str(self.root / "HANDOFF.md"))
+        self.assertEqual(code_h, 0, out_h)
+        reset = json.loads(state_file.read_text(encoding="utf-8"))
+        self.assertEqual(reset["milestone"]["prs_merged_since_handoff"], 0)
+        code_v, out_v = self.run_state("validate")
+        self.assertEqual(code_v, 0, out_v)
+        self.assertNotIn("handoff", out_v)
+
+    def test_a_refused_merge_pr_does_not_count(self):
+        head = _git(self.root, "rev-parse", "HEAD")
+        self.prs[0]["statusCheckRollup"][0]["conclusion"] = "FAILURE"
+        code, out = self.run_state("merge-pr", head, "--review", str(self.root / "missing-review.md"))
+        self.assertEqual(code, 1, out)
+        state_file = self.root / ".yunstack" / "state.json"
+        data = json.loads(state_file.read_text(encoding="utf-8"))
+        self.assertEqual(data["milestone"].get("prs_merged_since_handoff", 0), 0, out)
+
+
 class TestUsageBaselineIso(unittest.TestCase):
     """state_ctl init and baseline always store an ISO 8601 timestamp (keeping optional note), and validate warns on invalid baseline."""
 
@@ -1206,6 +1373,136 @@ class TestUsageBaselineIso(unittest.TestCase):
             ghost = Path(tmp) / "missing-project"
             self.assertEqual(read_timeline_events(ghost), [])
             self.assertFalse(ghost.exists())
+
+
+class TestHandoffReminderAfterMerge(ReadyCase):
+    """Every successful merge ends with a separate handoff block naming the handoff command; failures and
+ nothing-to-merge print none. runtime.auto_handoff only changes the wording, never silences it."""
+
+    def run_state(self, *args):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            code = state_main([*args, "--project", str(self.root)])
+        return code, out.getvalue()
+
+    def assert_reminder_last(self, out, now):
+        self.assertIn(state_ctl.HANDOFF_REMINDER_MARK, out)
+        tail = out[out.rindex(state_ctl.HANDOFF_REMINDER_MARK):]
+        self.assertNotIn("[OK]", tail, out)
+        self.assertNotIn("[INFO]", tail, out)
+        self.assertIn("state_ctl.py handoff", tail)
+        self.assertIn("起新主 session 接手", tail)
+        if now:
+            self.assertIn("現在換手", tail)
+            self.assertNotIn("建議現在換手", tail)
+        else:
+            self.assertIn("建議現在換手", tail)
+
+    def test_pr_workflow_merge_ends_with_the_reminder_on_and_off(self):
+        for flag, now in (("true", True), ("false", False)):
+            with self.subTest(auto_handoff=flag):
+                self.write_workflow("", extra=f"runtime:\n  auto_handoff: {flag}\n")
+                code, out = self.run_state("merge", "003-report", self.head)
+                self.assertEqual(code, 0, out)
+                self.assertIn("已合併 PR #7", out)
+                self.assert_reminder_last(out, now)
+
+    def test_reminder_comes_on_the_first_delivery(self):
+        self.write_workflow("", extra="runtime:\n  auto_handoff: false\n")
+        code, out = self.run_state("merge", "003-report", self.head)
+        self.assertEqual(code, 0, out)
+        data = json.loads((self.root / ".yunstack" / "state.json").read_text(encoding="utf-8"))
+        data["milestone"]["delivered_since_handoff"] = 0
+        data["milestone"]["handoff_done_specs"] = [s["id"] for s in data["specs"]]
+        (self.root / ".yunstack" / "state.json").write_text(json.dumps(data), encoding="utf-8")
+        code, out = self.run_state("merge", "003-report", self.head)
+        self.assertEqual(code, 0, out)
+        self.assert_reminder_last(out, now=False)
+
+    def test_local_only_merge_ends_with_the_reminder(self):
+        for flag, now in (("true", True), ("false", False)):
+            with self.subTest(auto_handoff=flag):
+                self.write_workflow("", extra=f"git:\n  remote_mode: local-only\nruntime:\n  auto_handoff: {flag}\n")
+                code, out = self.run_state("merge", "003-report", self.head)
+                self.assertEqual(code, 0, out)
+                self.assertIn("git merge --no-ff", out)
+                self.assert_reminder_last(out, now)
+
+    def test_merge_pr_ends_with_the_same_reminder(self):
+        target = self.root / "hooks" / "fix.py"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("x = 1\n", encoding="utf-8")
+        _git(self.root, "add", "hooks/fix.py")
+        _git(self.root, "commit", "-q", "-m", "fix")
+        head = _git(self.root, "rev-parse", "HEAD")
+        self.prs[0]["headRefOid"] = head
+        record = self.root / "review-of-fix.md"
+        record.write_text(f"# 審查\n\n## 第 1 輪（{head[:7]}）\n審查等級：lite\n", encoding="utf-8")
+        for flag, now in (("true", True), ("false", False)):
+            with self.subTest(auto_handoff=flag):
+                self.write_workflow("", extra=f"runtime:\n  auto_handoff: {flag}\n")
+                code, out = self.run_state("merge-pr", head, "--review", str(record))
+                self.assertEqual(code, 0, out)
+                self.assert_reminder_last(out, now)
+
+    def test_failed_merges_print_no_reminder(self):
+        self.prs = []
+        code, out = self.run_state("merge", "003-report", self.head)
+        self.assertEqual(code, 1, out)
+        self.assertNotIn(state_ctl.HANDOFF_REMINDER_MARK, out)
+        self.prs = [{"number": 7, "headRefOid": self.head, "isDraft": False,
+                     "statusCheckRollup": [{"__typename": "CheckRun", "name": "fast-gate", "status": "COMPLETED",
+                                            "conclusion": "SUCCESS"}]}]
+        self.gh_calls.side_effect = lambda root, *args, **kw: (
+            subprocess.CompletedProcess(["gh"], 1, "", "merge refused") if args[:2] == ("pr", "merge")
+            else self.fake_gh(root, *args))
+        code, out = self.run_state("merge", "003-report", self.head)
+        self.assertEqual(code, 1, out)
+        self.assertIn("合併 PR #7 失敗", out)
+        self.assertNotIn(state_ctl.HANDOFF_REMINDER_MARK, out)
+        code, out = self.run_state("merge-pr", self.head, "--review", str(self.root / "missing-review.md"))
+        self.assertEqual(code, 1, out)
+        self.assertNotIn(state_ctl.HANDOFF_REMINDER_MARK, out)
+
+    def test_spec_already_on_main_prints_no_reminder(self):
+        _git(self.root, "checkout", "-q", "main")
+        _git(self.root, "merge", "-q", "--no-ff", "-m", "merge 003", self.head)
+        code, out = self.run_state("merge", "003-report", self.head)
+        self.assertEqual(code, 0, out)
+        self.assertIn("已在主幹", out)
+        self.assertNotIn(state_ctl.HANDOFF_REMINDER_MARK, out)
+
+
+class TestDispatchableHandoffWarning(unittest.TestCase):
+    """After one delivered spec without a handoff, dispatchable warns and names the handoff command but still lists
+ every dispatchable spec with the same exit code; after handoff it is quiet."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        (self.root / ".yunstack").mkdir()
+        self.data = state(mode={"name": "default", "wake_at": None}, assumptions=[], questions=[])
+        self.data["milestone"]["usage_baseline"] = "2026-12-01T00:00:00+00:00"
+        self.data["milestone"]["handoff_done_specs"] = []
+
+    def run_dispatchable(self, delivered):
+        self.data["milestone"]["delivered_since_handoff"] = delivered
+        (self.root / ".yunstack" / "state.json").write_text(json.dumps(self.data, ensure_ascii=False), encoding="utf-8")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = state_main(["dispatchable", "--project", str(self.root)])
+        return code, out.getvalue()
+
+    def test_one_delivery_warns_but_still_lists(self):
+        code0, quiet = self.run_dispatchable(0)
+        code1, loud = self.run_dispatchable(1)
+        self.assertEqual((code0, code1), (0, 0))
+        self.assertNotIn("state_ctl.py handoff", quiet)
+        self.assertIn("state_ctl.py handoff", loud)
+        self.assertIn("[WARN]", loud)
+        self.assertIn("可派：\n  003-report\n", loud)
+        self.assertEqual(quiet.splitlines()[:4], loud.splitlines()[:4])
 
 
 if __name__ == "__main__":

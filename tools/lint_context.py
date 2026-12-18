@@ -31,7 +31,8 @@ from typing import Any
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from tools.workflow_config import MODULE_NAMES, load_valid_config
+from tools.cli_args import parse_or_exit
+from tools.workflow_config import ALLOWED_RUNTIME_PLATFORMS, MODULE_NAMES, load_valid_config
 
 L0_FILENAMES = {"AGENTS.md", "CLAUDE.md"}
 HARDCODED_PATH_RE = re.compile(
@@ -45,6 +46,51 @@ DATE_RE = re.compile(r"\b(20\d{2})-(\d{2})-(\d{2})\b")
 TEMP_MARKERS = ("待確認", "臨時", "尚未實測", "還沒確定", "憑記憶", "TODO", "FIXME")
 GEMINI_COUNT_RE = re.compile(r"(\d+)\s*個\s*Gemini")
 CLAUDE_COUNT_RE = re.compile(r"(\d+)\s*個\s*Claude")
+# shortcut: 僅比對已登記平台名稱（ALLOWED_RUNTIME_PLATFORMS）與已知平台 CLI 名稱，
+# 不做自然語言語意判斷或攔截未登記的第三方工具名稱；日後新增平台 CLI 時再補入此清單。
+KNOWN_PLATFORM_CLIS: tuple[str, ...] = ("hc", "mirasim")
+
+
+def _platform_leak_re() -> re.Pattern[str]:
+    terms = sorted(
+        {str(t).strip() for t in (*ALLOWED_RUNTIME_PLATFORMS, *KNOWN_PLATFORM_CLIS) if str(t).strip()},
+        key=len,
+        reverse=True,
+    )
+    return re.compile(rf"(?<![A-Za-z0-9_])(?:{'|'.join(re.escape(t) for t in terms)})(?![A-Za-z0-9_])", re.I)
+
+
+def _is_skill_doc(path: Path, root: Path) -> bool:
+    try:
+        rel = path.resolve().relative_to(root.resolve()).parts
+    except ValueError:
+        return False
+    return len(rel) == 3 and rel[0] == "skills" and rel[2] == "SKILL.md"
+
+
+def check_skill_platform_leaks(path: Path, lines: list[str]) -> list[dict[str, Any]]:
+    """Flag registered platform names or known platform CLIs inside skills/*/SKILL.md."""
+    pattern = _platform_leak_re()
+    folder = path.parent.name
+    issues: list[dict[str, Any]] = []
+    for line_no, text in enumerate(lines, start=1):
+        seen: set[str] = set()
+        for match in pattern.finditer(text):
+            token = match.group(0)
+            key = token.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            issues.append(
+                _issue(
+                    "FAIL",
+                    "SKILL_PLATFORM_LEAK",
+                    path,
+                    line_no,
+                    f"{folder}：Skill 不得出現平台名稱或平台 CLI「{token}」（平台細節移至 platforms/<runtime.platform>.md）",
+                )
+            )
+    return issues
 
 
 def _issue(severity: str, code: str, path: Path, line: int, message: str) -> dict[str, Any]:
@@ -97,6 +143,17 @@ def _check_ssot_drift(
     return issues
 
 
+def load_ssot(path: Path | str) -> dict[str, Any]:
+    """The SSOT settings file as a JSON object; the one check both lint_files and --ssot use (ValueError otherwise)."""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):  # missing, a folder, not UTF-8 (UnicodeDecodeError) or not JSON
+        data = None
+    if not isinstance(data, dict):
+        raise ValueError(f"--ssot 必須是存在的 UTF-8 JSON 物件檔：{path}")
+    return data
+
+
 def lint_files(
     files: list[Path | str],
     root: Path | str | None = None,
@@ -109,9 +166,7 @@ def lint_files(
     """Lint a list of agent Markdown files and return structured findings."""
     base_root = Path(root) if root else Path.cwd()
     current_date = today or dt.date.today()
-    ssot_data: dict[str, Any] | None = None
-    if ssot_path is not None and Path(ssot_path).exists():
-        ssot_data = json.loads(Path(ssot_path).read_text(encoding="utf-8"))
+    ssot_data = load_ssot(ssot_path) if ssot_path is not None else None
 
     issues: list[dict[str, Any]] = []
     checked_files: list[str] = []
@@ -216,6 +271,10 @@ def lint_files(
         if ssot_data is not None:
             issues.extend(_check_ssot_drift(path, lines, ssot_data))
 
+        # 7. Skill platform leak check (scoped strictly to skills/*/SKILL.md; platforms/ is exempt)
+        if _is_skill_doc(path, base_root):
+            issues.extend(check_skill_platform_leaks(path, lines))
+
     fail_count = sum(1 for i in issues if i["severity"] == "FAIL")
     warn_count = sum(1 for i in issues if i["severity"] == "WARN")
     return {
@@ -312,14 +371,16 @@ def _check_modules(root: Path, path: Path, text: str) -> list[dict[str, Any]]:
     return issues
 
 
-def check_consistency(root: Path | str) -> list[dict[str, Any]]:
-    """yunstack's own layout: Skill front matter, the yun-help map, module names."""
+def check_consistency(root: Path | str, *, include_platform_leaks: bool = True) -> list[dict[str, Any]]:
+    """yunstack's own layout: Skill front matter, the yun-help map, module names, and platform leak checks."""
     root = Path(root)
     skill_files = sorted(root.glob("skills/*/SKILL.md"))
     issues = _check_help_map(root, [p.parent.name for p in skill_files])
     for path in skill_files:
         text = path.read_text(encoding="utf-8", errors="replace")
         issues += _check_modules(root, path, text)
+        if include_platform_leaks:
+            issues += check_skill_platform_leaks(path, text.splitlines())
         meta = front_matter(text)
         folder = path.parent.name
         if meta.get("name") != folder:
@@ -378,38 +439,29 @@ def _reconfigure_utf8() -> None:
 
 def main() -> None:
     _reconfigure_utf8()
-    args = sys.argv[1:]
-    if "-h" in args or "--help" in args:
+    parsed = parse_or_exit(sys.argv[1:], values={"--root": "資料夾路徑", "--ssot": "設定檔路徑"},
+                           lists={"--files": "檔案路徑"}, switches=("--json", "--inventory"))
+    if parsed.help:
         print(__doc__.strip())
         return
+    root = Path(parsed.value("--root") or Path.cwd())
+    ssot = Path(given) if (given := parsed.value("--ssot")) is not None else None
+    explicit_files = [Path(item).expanduser() for item in parsed.positionals]
+    as_json = parsed.has("--json")
 
-    root = Path.cwd()
-    explicit_files: list[Path] = []
-    ssot: Path | None = None
-    as_json = "--json" in args
-
-    idx = 0
-    while idx < len(args):
-        token = args[idx]
-        if token == "--root" and idx + 1 < len(args):
-            root = Path(args[idx + 1])
-            idx += 2
-        elif token == "--ssot" and idx + 1 < len(args):
-            ssot = Path(args[idx + 1])
-            idx += 2
-        elif token == "--files":
-            idx += 1
-            while idx < len(args) and not args[idx].startswith("--"):
-                explicit_files.append(Path(args[idx]).expanduser())
-                idx += 1
-        elif token in ("--json", "--inventory"):
-            idx += 1
-        else:
-            explicit_files.append(Path(token).expanduser())
-            idx += 1
+    # Validate the paths themselves, whatever form the flag took
+    if not root.is_dir():
+        print(f"[FAIL] --root 必須是存在的資料夾：{root}")
+        sys.exit(1)
+    if ssot is not None:
+        try:
+            load_ssot(ssot)
+        except ValueError as exc:
+            print(f"[FAIL] {exc}")
+            sys.exit(1)
 
     targets = explicit_files if explicit_files else discover_default_files(root)
-    if "--inventory" in args:
+    if parsed.has("--inventory"):
         missing = [path for path in targets if not path.is_file()]
         for path in missing:
             print(f"[FAIL] 找不到指定檔案：{path}")
@@ -440,7 +492,7 @@ def main() -> None:
         ssot_path=ssot,
     )
     if not explicit_files and (root / "skills").is_dir() and (root / "modules").is_dir():
-        extra = check_consistency(root)
+        extra = check_consistency(root, include_platform_leaks=False)
         report["issues"] += extra
         report["fail_count"] += len(extra)  # every consistency issue is a FAIL
     if as_json:

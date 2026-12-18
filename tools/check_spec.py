@@ -4,13 +4,16 @@ Reads `.yunstack/workflow.yaml` (or `--preset`) and runs the checks on a lite sp
 `--stage pre` before work starts (items 1, 2, 3, 6, and the numbers: every condition is
 FR-NNN or NFR-NNN, every constraint CON-NNN with MUST and 因為, no number twice), `--stage post` before delivery (all
 six, plus: every condition has evidence in proof.md, every important finding in review.md
-was fixed or closed with a reason, and the feature branch carries no workflow documents). `--collect` runs every `指令：` condition from the project root
+was fixed or closed with a reason (or, after a convergence round, turned into a todo unless it is one that always
+stops), every round with a fixed important has its root-cause scan, and the feature branch carries no workflow
+documents). `--collect` runs every `指令：` condition from the project root
 and writes its proof.md entry, keeping the entries written by hand.
 
 Usage:
  python tools/check_spec.py specs/001-demo [--stage pre|post]
  python tools/check_spec.py specs/001-demo --collect
  python tools/check_spec.py specs/001-demo --preset prototype
+ python tools/check_spec.py specs/001-demo --stage post --project ../my-app   (spec folder relative to that project)
  python tools/check_spec.py --selftest
 """
 from __future__ import annotations
@@ -31,7 +34,11 @@ if __package__ in (None, ""):
 
 from hooks.blackbox_guard import _glob_match
 from hooks.safety_guard import load_mode
-from tools.git_cmd import fast_git_head, fast_ref_sha, git_missing, has_dot_git, run_git, state_path
+from tools.change_scope import repo_path, sensitive_paths
+from tools.cli_args import parse_or_exit
+from tools.git_cmd import (
+    fast_git_head, fast_ref_sha, git_missing, has_dot_git, run_git, state_path, untracked_outside_workspaces,
+)
 from tools.run_checks import TAIL_LINES, _argv, last_full_green, verification_tree_id, working_tree_id, working_tree_ids
 from tools.workflow_config import load_preset, load_valid_config, safety_rules
 
@@ -84,7 +91,19 @@ NO_OUTPUT_WORDS = ("沒有輸出", "無輸出")
 Q_NUMBER_RE = re.compile(r"(?<![A-Za-z0-9])Q\d+(?!\d)")
 PROGRAM_RE = re.compile(r"(?:tools|hooks)/([^/]+)\.py")
 LOCATION_RE = re.compile(r"\S.*:\d+(-\d+)?")  # 檔案:行號, or a line range 檔案:12-20
+LOCATION_SPLIT_RE = re.compile(r"[、，,;；]\s*|\s+")  # several places in one 位置 cell
+LINE_SUFFIX_RE = re.compile(r"(?::\d+(?:-\d+)?)+$")  # :10, :10:5, :12-20
 HANDLED_RE = re.compile(r"已修\s+\S|關掉[：:]\s*\S")
+TODO_RE = re.compile(r"轉待辦[：:]\s*\S")  # a third way to handle an important, after a convergence round only
+BROUGHT_IN = "修正帶出："  # a finding the previous round's fix brought in opens its note with this
+ROUND_RE = re.compile(r"^##[ \t]*第[ \t]*(\d+)[ \t]*輪(.*)$", re.M)
+# A fix round's note starts with 修正輪 (「lite（修正輪）」「lite（修正輪第 1 次，…）」); a full review's note may
+# mention the word later (「lite（第 3 輪修正輪後 amend，完整審查）」). A convergence round is the same with 收斂輪.
+FIX_LEVEL_RE = re.compile(r"審查等級[：:]\s*(?:[^（(\s]+\s*)?[（(]\s*修正輪")  # no two \s* side by side (S8786)
+CONVERGE_LEVEL_RE = re.compile(r"審查等級[：:]\s*(?:[^（(\s]+\s*)?[（(]\s*收斂輪")
+SCAN_HEADING_RE = re.compile(r"^###[ \t]*根因掃描（第[ \t]*(\d+)[ \t]*輪）[ \t]*$", re.M)
+UNHANDLED_PREFIX = f"{REVIEW_FILE} important 發現沒處理"
+TODO_REFUSED_PREFIX = f"{REVIEW_FILE} important 發現不能轉待辦"
 # the source is the last full-width bracket of an item's first line; other text is not a source.
 SOURCE_WORD_RE = re.compile(r"使用者(?:事後)?(?:定|同意)|拷問第|原型第|Claude\s*加|憲法|Q\d+")
 CLAUDE_ADDED_RE = re.compile(r"Claude\s*加")
@@ -472,13 +491,99 @@ def review_findings(text: str) -> tuple[list[dict[str, str]], list[str]]:
     return findings, problems
 
 
-def _review_problems(spec_path: Path, numbers: set[str]) -> list[str]:
-    """Every important finding is fixed (「已修 <commit>」) or closed with a reason (「關掉：理由」),
- and every FR/NFR/CON number a finding names is one spec.md has (the Spec axis matches by number)."""
+def review_round_kinds(text: str) -> dict[int, str]:
+    """round number → 完整審查, 修正輪 or 收斂輪, read from each `## 第 N 輪` heading's next non-blank line."""
+    kinds = {}
+    for found in ROUND_RE.finditer(text):
+        level_line = text[found.end():].lstrip().split("\n", 1)[0]
+        kinds[int(found.group(1))] = (
+            "修正輪" if FIX_LEVEL_RE.match(level_line) else "收斂輪" if CONVERGE_LEVEL_RE.match(level_line) else "完整審查")
+    return kinds
+
+
+def _scan_item(line: str) -> bool:
+    """「- <呼叫處>：已修 <commit>」 or 「- <呼叫處>：不用修：<理由>」, nothing else."""
+    if not line.startswith("- "):
+        return False
+    place, sep, rest = line[2:].partition("：")
+    if not (sep and place.strip()):
+        return False
+    if rest.startswith("已修 "):
+        return bool(rest[3:].strip())
+    return rest.startswith("不用修：") and bool(rest[4:].strip())
+
+
+def scanned_rounds(text: str) -> set[int]:
+    """rounds whose `### 根因掃描（第 N 輪）` section holds at least one call site in the fixed form."""
+    done = set()
+    for found in SCAN_HEADING_RE.finditer(text):
+        for line in text[found.end():].splitlines()[1:]:
+            if line.startswith(("#", "|")):
+                break
+            if _scan_item(line.strip()):
+                done.add(int(found.group(1)))
+                break
+    return done
+
+
+def _round_number(row: dict[str, str]) -> int | None:
+    value = row["輪次"].strip()
+    return int(value) if value.isdigit() else None
+
+
+def missing_scan_problems(text: str, findings: list[dict[str, str]]) -> list[str]:
+    """a round with an important marked 「已修」, and every convergence round, needs its root-cause scan:
+ every call site of the same check, fixed or why not."""
+    scanned = scanned_rounds(text)
+    problems = []
+    for number in sorted({n for n, kind in review_round_kinds(text).items() if kind == "收斂輪"} - scanned):
+        problems.append(f"{REVIEW_FILE} 第 {number} 輪是收斂輪，缺「### 根因掃描（第 {number} 輪）」（涵蓋整份改動，"
+                        "一行一個呼叫處：「- <呼叫處>：已修 <commit>」或「- <呼叫處>：不用修：<理由>」）")
+    for row in findings:
+        number = _round_number(row)
+        fixed = HANDLED_RE.match(row["處理"]) and row["處理"].startswith("已修")
+        if row["等級"] == "important" and fixed and number not in scanned:
+            problems.append(
+                f"{REVIEW_FILE} 第 {row['輪次']} 輪缺根因掃描：這條 important 標了已修，該輪標題底下要有"
+                f"「### 根因掃描（第 {row['輪次']} 輪）」，用到同一個判斷的每個呼叫處一行"
+                f"（「- <呼叫處>：已修 <commit>」或「- <呼叫處>：不用修：<理由>」）：{row['崗位']} {row['位置']} {row['說明']}")
+    return problems
+
+
+def stop_reasons(row: dict[str, str], sensitive_globs: list[str]) -> list[str]:
+    """why an important left after the convergence round must wait for the user rather than become a todo."""
+    reasons = []
+    if row["崗位"] == "reviewer_security":
+        reasons.append("安全崗位 reviewer_security 報的")
+    if row["類別"] == "安全":
+        reasons.append("類別「安全」")
+    hits = sensitive_paths(location_files(row["位置"]), {"sensitive_paths": sensitive_globs})
+    if hits:
+        reasons.append(f"位置在敏感檔 {'、'.join(hits)}（review.sensitive_paths）")
+    return reasons
+
+
+def location_files(location: str) -> list[str]:
+    """every file a 位置 cell names: 檔案:行號 (or :行:欄, :12-20), one or several joined by 、，,; or spaces, with
+ backticks anywhere, \\ or a leading ./ as written."""
+    files = []
+    for part in LOCATION_SPLIT_RE.split(location.replace("`", "")):
+        if file := repo_path(LINE_SUFFIX_RE.sub("", part.strip())):
+            files.append(file)
+    return files
+
+
+def _review_problems(spec_path: Path, numbers: set[str], sensitive_globs: list[str] | None = None) -> list[str]:
+    """Every important finding is fixed (「已修 <commit>」) or closed with a reason (「關掉：理由」), or after a
+ convergence round turned into a todo (「轉待辦：…」) unless one of stop_reasons holds; every round with a fixed
+ important has its root-cause scan; and every FR/NFR/CON number a finding names is one spec.md has."""
     path = spec_path / REVIEW_FILE
     if not path.exists():
         return []
-    findings, problems = review_findings(read_text(path))
+    text = read_text(path)
+    findings, problems = review_findings(text)
+    converged = "收斂輪" in review_round_kinds(text).values()
+    problems += missing_scan_problems(text, findings)
     for row in findings:
         if row["類別"] not in REVIEW_CATEGORIES:
             problems.append(f"{REVIEW_FILE} 類別「{row['類別']}」不在 review Skill 的固定詞表（"
@@ -486,11 +591,17 @@ def _review_problems(spec_path: Path, numbers: set[str]) -> list[str]:
         for number in ANY_ID_RE.findall(row["說明"]):
             if number not in numbers:
                 problems.append(f"{REVIEW_FILE} 提到的 {number} 不在 spec.md：第 {row['輪次']} 輪 {row['崗位']} {row['說明']}")
-        if row["等級"] == "important" and not HANDLED_RE.match(row["處理"]):
-            problems.append(
-                f"{REVIEW_FILE} important 發現沒處理（「處理」要寫「已修 <commit>」或「關掉：理由」）："
-                f"第 {row['輪次']} 輪 {row['崗位']} {row['位置']} {row['說明']}"
-            )
+        if row["等級"] != "important" or HANDLED_RE.match(row["處理"]):
+            continue
+        where = f"第 {row['輪次']} 輪 {row['崗位']} {row['位置']} {row['說明']}"
+        if not TODO_RE.match(row["處理"]):
+            problems.append(f"{UNHANDLED_PREFIX}（「處理」要寫「已修 <commit>」或「關掉：理由」；收斂輪之後也可寫"
+                            f"「轉待辦：<一句話>」）：{where}")
+        elif not converged:
+            problems.append(f"{TODO_REFUSED_PREFIX}：還沒有收斂輪（review.md 沒有「審查等級：<等級>（收斂輪）」），"
+                            f"只能已修或關掉：{where}")
+        elif reasons := stop_reasons(row, sensitive_globs or []):
+            problems.append(f"{TODO_REFUSED_PREFIX}：{'、'.join(reasons)}，一定停下等使用者決定修或關掉：{where}")
     return problems
 
 
@@ -574,7 +685,7 @@ def _cached_merge_base(root: Path, base: str, git_ctx: dict[str, Any] | None = N
 def _untracked_files(root: Path, git_ctx: dict[str, Any] | None = None) -> list[str]:
     if git_ctx is not None and "untracked" in git_ctx:
         return list(git_ctx["untracked"])
-    files = _git(root, "ls-files", "--others", "--exclude-standard").stdout.splitlines()
+    files = untracked_outside_workspaces(_git(root, "ls-files", "--others", "--exclude-standard").stdout.splitlines())
     if git_ctx is not None:
         git_ctx["untracked"] = files
     return files
@@ -907,7 +1018,7 @@ def _check_lite(
     numbers = {condition_id(c) for c in conditions} | {
         found.group(1) for c in constraints if (found := CONSTRAINT_ID_RE.match(first_line(c)))
     }
-    problems.extend(_review_problems(spec_path, numbers))
+    problems.extend(_review_problems(spec_path, numbers, (config.get("review") or {}).get("sensitive_paths") or []))
 
     # the commits review.md and proof.md cite are still in HEAD's history.
     problems.extend(_stale_commit_problems(spec_path, root, git_ctx))
@@ -1172,6 +1283,13 @@ def selftest() -> None:
     print("selftest OK")
 
 
+VALUE_FLAGS = {  # flag -> what its value is, for the missing-value error
+    "--project": "專案資料夾（例：--project ../my-app）",
+    "--stage": "pre 或 post",
+    "--preset": "preset 名稱（例：--preset prototype）",
+}
+
+
 def _reconfigure_utf8() -> None:
     try:
         sys.stdout.reconfigure(encoding="utf-8")
@@ -1182,19 +1300,27 @@ def _reconfigure_utf8() -> None:
 def main() -> None:
     _reconfigure_utf8()
     args = sys.argv[1:]
-    if not args or args[0] in ("-h", "--help"):
+    parsed = parse_or_exit(args, values=VALUE_FLAGS, switches=("--collect", "--selftest"), max_positionals=1)
+    if not args or parsed.help:
         print(__doc__.strip())
         return
-    if args[0] == "--selftest":
+    if parsed.has("--selftest"):
         selftest()
         return
-    spec_target = Path(args[0])
-    if "--collect" in args:
+    if not parsed.positionals:
+        print("[FAIL] 要給規格資料夾（例：python tools/check_spec.py specs/001-demo）")
+        sys.exit(2)
+    project = parsed.value("--project")
+    spec_target = Path(parsed.positionals[0])
+    if project is not None and not spec_target.is_absolute():
+        spec_target = Path(project) / spec_target
+    root = Path(project) if project is not None else spec_target.parent.parent
+    if parsed.has("--collect"):
         if not (spec_target / "spec.md").is_file():
             print(f"[FAIL] 找不到 {spec_target / 'spec.md'}")
             sys.exit(1)
         try:
-            results = collect_proof(spec_target, spec_target.parent.parent)
+            results = collect_proof(spec_target, root)
         except ValueError as exc:
             print(f"[FAIL] {exc}")
             sys.exit(1)
@@ -1215,29 +1341,23 @@ def main() -> None:
             sys.exit(1)
         print(f"[OK] 已寫入 {spec_target / PROOF_FILE}；情境條件的證據自己補，再跑 --stage post")
         return
-    preset_override = None
-    if "--preset" in args:
-        idx = args.index("--preset")
-        preset_override = args[idx + 1]
-    stage = "post"
-    if "--stage" in args:
-        idx = args.index("--stage")
-        stage = args[idx + 1] if idx + 1 < len(args) else ""
-        if stage not in STAGES:
-            print(f"[FAIL] --stage 必須是 pre 或 post，收到：{stage}")
-            sys.exit(2)
+    preset_override = parsed.value("--preset")
+    stage = parsed.value("--stage") or "post"
+    if stage not in STAGES:
+        print(f"[FAIL] --stage 必須是 pre 或 post，收到：{stage}")
+        sys.exit(2)
     try:
-        cfg = load_valid_config(project_root=spec_target.parent.parent, preset_override=preset_override)
+        cfg = load_valid_config(project_root=root, preset_override=preset_override)
     except (OSError, ValueError) as exc:
         print(f"[FAIL] {exc}")
         sys.exit(1)
     found = []
     if stage == "post":
-        refreshed, found = evidence_freshness(spec_target, spec_target.parent.parent)
+        refreshed, found = evidence_freshness(spec_target, root)
         if refreshed:
             print(f"[INFO] 程式在證據之後改過，已自動重跑指令證據：{'、'.join(refreshed)}")
-    found += check(spec_target, config=cfg, stage=stage)
-    for warning in warnings(spec_target, config=cfg, stage=stage):
+    found += check(spec_target, config=cfg, project_root=root, stage=stage)
+    for warning in warnings(spec_target, config=cfg, project_root=root, stage=stage):
         print("[WARN] " + warning)
     for problem in found:
         print("[FAIL] " + problem)

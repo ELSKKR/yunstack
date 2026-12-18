@@ -23,7 +23,6 @@ Usage:
 """
 from __future__ import annotations
 
-import argparse
 import json
 import re
 import sys
@@ -33,14 +32,15 @@ from typing import Any
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from tools.cli_args import parse_or_exit
 from tools.check_spec import LITE_DECISION_COLUMNS, REVIEW_FILE, parse_decision_rows, read_text, review_findings, table_rows
 from tools.context_usage import candidates as rule_candidates, zero_open
 from tools.cost import (collect_remote_usage, config_dirs as cost_config_dirs, milestone_usage, parse_baseline,
                         render as render_cost, uncounted_engines)
 from tools.git_cmd import git_missing, run_git, state_path
-from tools.state_ctl import read_timeline_events
-from tools.transcripts import (agy_transcript_files, default_agy_dirs, expand_projects, parse_time, read_records,
-                               transcript_files, unreadable_lines)
+from tools.state_ctl import TODO_FIELDS, read_timeline_events, todo_lines
+from tools.transcripts import (agy_transcript_files, default_agy_dirs, expand_projects, parse_time, project_key,
+                               read_records, session_times, time_table, transcript_files, unreadable_lines)
 from tools.workflow_config import load_valid_config
 
 RETRO_PACK_DIR = Path(".yunstack") / "state" / "retro"
@@ -186,6 +186,19 @@ def _read_state_milestone(root: Path) -> tuple[str | None, str | None]:
     )
 
 
+def _read_state_todos(root: Path) -> list[dict[str, Any]]:
+    """the todos review left in state.json; a missing or broken file, or a malformed item, gives none of it."""
+    path = state_path(root)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    except (OSError, ValueError):
+        return []
+    todos = data.get("todos") if isinstance(data, dict) else None
+    if not isinstance(todos, list):
+        return []
+    return [t for t in todos if isinstance(t, dict) and all(isinstance(t.get(f), str) for f in TODO_FIELDS)]
+
+
 def _collect_commits(root: Path, base_commit: str | None, since_iso: str | None) -> str:
     if base_commit:
         res = run_git(root, "log", "--oneline", f"{base_commit}..HEAD")
@@ -205,23 +218,75 @@ def _collect_commits(root: Path, base_commit: str | None, since_iso: str | None)
     return res.stdout.strip() or "（無 commit 紀錄）"
 
 
-def _collect_transcript_table(files: list[Any], since: Any, unreadable: list[Path]) -> str:
-    if not files:
-        lines = ["（找不到逐字稿）", *unreadable_lines(unreadable)]
-        return "\n".join(lines)
-    counts: dict[tuple[str, str], list[Any]] = {(s, p): [0, None, None] for s, p, _ in files}
-    for session, part, record in read_records(files, since, unreadable):
-        row = counts[(session, part)]
-        row[0] += 1
-        when = record.get("timestamp") or record.get("created_at")
-        if when:
-            row[1] = min(row[1] or when, when)
-            row[2] = max(row[2] or when, when)
-    lines = ["| session | 部分 | 紀錄數 | 最早 | 最晚 |", "|---|---|---:|---|---|"]
-    for (session, part), (count, first, last) in counts.items():
-        lines.append(f"| {session} | {part} | {count} | {first or '—'} | {last or '—'} |")
-    lines += unreadable_lines(unreadable)
-    return "\n".join(lines)
+REMOTE_NO_TIME = "讀不到時間：遠端帳號（hc）只回傳用量，沒有時間"
+
+
+def _collect_transcript_table(files: list[Any], since: Any, unreadable: list[Path],
+                              remote_rows: list[Any] | None = None) -> str:
+    """Every conversation with its first and last time, or why it has none; remote Antigravity sessions included."""
+    rows = session_times(files, since, unreadable) if files else []
+    listed = {(row["session"], row["part"]) for row in rows}
+    for session, part, *_ in remote_rows or []:
+        if (session, part) not in listed:
+            listed.add((session, part))
+            rows.append({"session": session, "part": part, "count": "—", "first": None, "last": None, "why": REMOTE_NO_TIME})
+    if not rows:
+        return "\n".join(["（找不到逐字稿）", *unreadable_lines(unreadable)])
+    return "\n".join([*time_table(rows), *unreadable_lines(unreadable)])
+
+
+def spec_worktrees(root: Path, spec_name: str) -> list[Path]:
+    """Folders the spec's implementation may have run in, even when already removed: `.claude/worktrees/<number>`
+ and `.claude/worktrees/<spec name>` inside the repository, `<repo>-<number>` next to it (older versions), and every
+ linked worktree whose branch ends in the spec's name."""
+    # shortcut: a worktree in any other custom folder is found only while `git worktree list` still lists it;
+    # add its pattern here if dispatch ever uses another location.
+    resolved = Path(root).resolve()  # "." has no name: the sibling folder is named after the real one
+    inside = resolved / ".claude" / "worktrees"
+    found: list[Path] = []
+    number = spec_name.split("-", 1)[0]
+    if number.isdigit():
+        found.append(inside / number)
+    if spec_name not in ("", ".", "..") and Path(spec_name).name == spec_name:  # one folder name, nothing else
+        found.append(inside / spec_name)
+    if number.isdigit():
+        found.append(resolved.parent / f"{resolved.name}-{number}")
+    listing = run_git(root, "worktree", "list", "--porcelain")
+    if listing.returncode == 0:
+        folder: Path | None = None
+        for line in listing.stdout.splitlines():
+            if line.startswith("worktree "):
+                folder = Path(line[len("worktree "):].strip())
+            elif line.startswith("branch ") and folder is not None and line.rstrip().endswith("/" + spec_name):
+                found.append(folder)
+    unique: dict[str, Path] = {}  # one per transcript folder
+    for path in found:
+        unique.setdefault(project_key(path), path)
+    return list(unique.values())
+
+
+COMMIT_GAP_RATIO = 0.2  # tool time and commit window differ by more than this share of the smaller one ...
+COMMIT_GAP_SECONDS = 600  # ... and by more than this: both have to hold for a warning
+
+
+def spec_commit_window(root: Path, spec_name: str) -> float | None:
+    """Seconds from the first to the last commit that touched specs/<spec>; None without git or with under two times."""
+    res = run_git(root, "log", "--format=%ct", "--", f"specs/{spec_name}")
+    if res.returncode != 0:
+        return None
+    stamps = [int(word) for word in res.stdout.split() if word.isdigit()]
+    return float(max(stamps) - min(stamps)) if len(stamps) > 1 and max(stamps) > min(stamps) else None
+
+
+def commit_gap_warning(total: float | None, commit: float | None) -> str | None:
+    if not total or not commit:
+        return None
+    gap = abs(total - commit)
+    if gap <= COMMIT_GAP_SECONDS or gap <= COMMIT_GAP_RATIO * min(total, commit):
+        return None
+    return (f"[WARN] 工具算的總經過時間 {_format_minutes(total)}，和這份規格的 commit 時間窗（第一個到最後一個 commit）"
+            f"{_format_minutes(commit)} 差距超過 {COMMIT_GAP_RATIO:.0%} 且超過 {COMMIT_GAP_SECONDS // 60} 分鐘："
+            "兩個數字都列出，引用時對照第 6 節 commit 紀錄，不要只取其中一個")
 
 
 def _rel_posix(path: Path, root: Path) -> str:
@@ -238,6 +303,14 @@ _PHASE_PAIRS = (
     ("等使用者回覆", "user_wait_start", "user_wait_end"),
     ("等 CI", "ci_start", "ci_end"),
 )
+_TEST_RUN_RE = re.compile(
+    r"unittest|pytest|run_checks|vitest|\bjest\b|\b(?:npm|pnpm|yarn|cargo|go|dotnet|mvn|gradle)\s+(?:run\s+)?test\b")
+_AGY_RAN_RE = re.compile(  # head of Antigravity's tool results
+    r"Created At: (\S+)\s+(?:Completed At: (\S+)|Tool is running as a background task with task id: (\S+))")
+_AGY_DONE_RE = re.compile(  # (notice time, task id, text up to the next notice)
+    r'(?:\[Message\] timestamp=(\S+)[^\n]*)?Task id "([^"]+)" finished with result:(.*?)(?=\[Message\] timestamp=|\Z)', re.DOTALL)
+_AGY_TOOK_RE = re.compile(r"^Duration: (?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?", re.MULTILINE)
+_CLAUDE_DONE_RE = re.compile(r"<tool-use-id>([^<]+)</tool-use-id>")
 _SESSION_START_EVENTS = frozenset({"implement_start", "review_start"})
 
 
@@ -345,7 +418,7 @@ def _pair_events(
                 else:
                     s_ts = _pop_earliest_start(open_by_detail, anon_starts)
             if s_ts is not None and ts >= s_ts:
-                intervals.append((s_ts, ts))
+                intervals.append(_span(s_ts, ts))
     return _merge_intervals(intervals)
 
 
@@ -393,6 +466,79 @@ def _opens_session(record: dict[str, Any]) -> bool:
     return record.get("type") in ("user", "USER_INPUT") and not record.get("parentUuid") and not record.get("step_index")
 
 
+def _span(start: float, end: float) -> tuple[float, float]:
+    """Times are kept in whole seconds, so something that began and ended in the same one took 1, not nothing."""
+    return start, end if end > start else start + 1
+
+
+def _timed_stage(name: Any, args: Any) -> str | None:
+    """The stage a tool call belongs to, when its own duration counts for one."""
+    if name in ("AskUserQuestion", "ask_question"):
+        return "等使用者回覆"
+    command = (args.get("command") or args.get("CommandLine")) if isinstance(args, dict) else None
+    return "跑測試" if _TEST_RUN_RE.search(str(command or "")) else None
+
+
+def _note_agy_times(session: str, record: dict[str, Any], ts: float, waiting: dict[Any, tuple[str, float]],
+                    spans: dict[str, list[tuple[float, float]]], results: dict[str, int]) -> None:
+    """Antigravity: a step's results follow it in the order of its calls; a long command's comes later, by task id."""
+    kind, content = record.get("type"), str(record.get("content") or "")
+    if kind == "PLANNER_RESPONSE":
+        results[session] = 0
+        calls = record.get("tool_calls")
+        for index, call in enumerate(calls if isinstance(calls, list) else []):
+            stage = _timed_stage(call.get("name"), call.get("args")) if isinstance(call, dict) else None
+            waiting.pop((session, index), None)
+            if stage:
+                waiting[(session, index)] = (stage, ts)
+    elif kind == "GENERIC":
+        key = (session, results.get(session, 0))
+        results[session] = key[1] + 1
+        ran = _AGY_RAN_RE.match(content)
+        start = parse_time(ran[1]) if ran else None
+        if key not in waiting or start is None:
+            return
+        stage, _ = waiting.pop(key)
+        end = parse_time(ran[2])
+        if ran[3]:
+            waiting[ran[3]] = (stage, start.timestamp())
+        elif end:
+            spans.setdefault(stage, []).append(_span(start.timestamp(), end.timestamp()))
+    elif kind == "SYSTEM_MESSAGE":
+        for sent, task, text in _AGY_DONE_RE.findall(content):
+            if task in waiting:
+                stage, began = waiting.pop(task)
+                took, when = _AGY_TOOK_RE.search(text), parse_time(sent)
+                if took:
+                    hours, minutes, seconds = (int(part or 0) for part in took.groups())
+                    ended = began + hours * 3600 + minutes * 60 + seconds
+                else:  # the notice may wait for the running step, so its own time beats the record's
+                    ended = when.timestamp() if when else ts
+                spans.setdefault(stage, []).append(_span(began, ended))
+
+
+def _note_claude_times(record: dict[str, Any], ts: float, waiting: dict[Any, tuple[str, float]],
+                       spans: dict[str, list[tuple[float, float]]]) -> None:
+    """Claude Code: a call ends at its result; a background command's at the notification that names the call."""
+    ended = _CLAUDE_DONE_RE.findall(_record_text(record)) if waiting else []
+    message = record.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    for block in content if isinstance(content, list) else []:
+        if not isinstance(block, dict):
+            continue
+        if block.get("type") == "tool_use":
+            stage = _timed_stage(block.get("name"), block.get("input"))
+            if stage:
+                waiting[str(block.get("id"))] = (stage, ts)
+        elif block.get("type") == "tool_result" and not _extract_content_text(
+                block.get("content")).startswith("Command running in background"):
+            ended.append(str(block.get("tool_use_id")))
+    for call in ended:
+        if call in waiting:
+            stage, began = waiting.pop(call)
+            spans.setdefault(stage, []).append(_span(began, ts))
+
+
 def _format_minutes(seconds: float | None) -> str:
     if seconds is None:
         return "—"
@@ -410,8 +556,11 @@ def compute_dev_time(
     files: list[Any],
     since_dt: Any,
     unreadable: list[Path] | None = None,
+    has_ci: bool = True,
 ) -> dict[str, Any]:
-    """Compute spec total elapsed time and 5-stage breakdown from timeline events with legacy fallback."""
+    """Compute spec total elapsed time and 5-stage breakdown from timeline events and transcripts.
+
+ A stage with no time says why: it did not happen (0), nobody timed it apart, or the data is too old (資訊不足)."""
     events = read_timeline_events(root, spec=spec_name, since=since_dt)
 
     # Collect transcript session spans for legacy fallback & total window estimation
@@ -429,6 +578,9 @@ def compute_dev_time(
                     session_roles[s["address"]] = s["role"]
 
     transcript_role_hints: dict[str, str] = {}
+    waiting: dict[Any, tuple[str, float]] = {}
+    results: dict[str, int] = {}
+    tool_spans: dict[str, list[tuple[float, float]]] = {}
     if files:
         for session, part, record in read_records(files, since_dt, unreadable):
             when = parse_time(record.get("timestamp") or record.get("created_at"))
@@ -437,6 +589,10 @@ def compute_dev_time(
                 span = session_spans.setdefault((session, part), [ts, ts])
                 span[0] = min(span[0], ts)
                 span[1] = max(span[1], ts)
+                if part == "Antigravity":
+                    _note_agy_times(session, record, ts, waiting, tool_spans, results)
+                else:
+                    _note_claude_times(record, ts, waiting, tool_spans)
             if session not in transcript_role_hints and _opens_session(record):
                 opening = _record_text(record)[:_OPENING_CHARS]
                 if "reviewer_" in opening:
@@ -469,11 +625,34 @@ def compute_dev_time(
     end_ts = max(end_candidates) if end_candidates else None
     total_seconds = (end_ts - start_ts) if (start_ts is not None and end_ts is not None and end_ts > start_ts) else None
 
+    tracked = any(e.get("spec") == spec_name for e in events)
+    # only the main session's transcript can show that something never happened; a reviewer's cannot
+    main_seen = not unreadable and any(
+        part == "主體" and sid not in transcript_role_hints and _clip_intervals([(s, e)], start_ts, end_ts)
+        for (sid, part), (s, e) in session_spans.items())
+
+    def no_time(label: str, start_ev: str) -> tuple[float | None, str]:
+        inside = {e["event"] for e in events if start_ts <= e["_dt"].timestamp() <= end_ts}
+        if start_ev in inside or any(name == label and start_ts <= ts <= end_ts for name, ts in waiting.values()):
+            return None, "有開始、沒記到結束"
+        if label == "等 CI" and not has_ci:
+            return 0.0, "沒有開 PR，不用等 CI"
+        if label == "等 CI" and tracked:
+            return None, "沒有記到 CI 的起訖時間"
+        if label in ("跑測試", "等使用者回覆") and main_seen:
+            return 0.0, "時間點與本機逐字稿裡都沒有"
+        if label in ("實作", "審查") and tracked:
+            start, end = ("implement_start", "implement_end") if label == "實作" else ("review_start", "review_end")
+            return None, f"沒記到，可用 `state_ctl.py mark {start}/{end} --spec {spec_name}` 補記"
+        return None, "資訊不足（舊資料未記時間點，或讀不到逐字稿）"
+
     # Compute each of the 5 required buckets
     buckets: list[dict[str, Any]] = []
     known_total = 0.0
     for label, start_ev, end_ev in _PHASE_PAIRS:
-        intervals = _clip_intervals(_pair_events(events, start_ev, end_ev), start_ts, end_ts)
+        timed = _clip_intervals(_pair_events(events, start_ev, end_ev), start_ts, end_ts)
+        seen = _clip_intervals(tool_spans.get(label, []), start_ts, end_ts)
+        intervals = _merge_intervals([*timed, *seen])
         if intervals:
             sec = sum(e - s for s, e in intervals)
             known_total += sec
@@ -481,7 +660,7 @@ def compute_dev_time(
                 "stage": label,
                 "seconds": sec,
                 "percent": round(sec / total_seconds * 100.0, 1) if total_seconds else None,
-                "source": "實測時間點",
+                "source": "＋".join([*(["實測時間點"] if timed else []), *(["逐字稿起訖"] if seen else [])]),
             })
             continue
         # Legacy fallback for 實作 / 審查 from transcript spans when timeline events are absent
@@ -506,20 +685,41 @@ def compute_dev_time(
                     "source": "推估（依逐字稿起訖時間）",
                 })
                 continue
-        buckets.append({
-            "stage": label,
-            "seconds": None,
-            "percent": None,
-            "source": "資訊不足（舊資料未記時間點）",
-        })
+        if label == "實作" and (found := _worktree_estimate(root, spec_name, files or [], session_spans,
+                                                            transcript_role_hints, start_ts, end_ts)):
+            sec, source = found
+            known_total += sec
+            buckets.append({"stage": label, "seconds": sec,
+                            "percent": round(sec / total_seconds * 100.0, 1) if total_seconds else None, "source": source})
+            continue
+        sec, source = no_time(label, start_ev)
+        buckets.append({"stage": label, "seconds": sec, "percent": sec, "source": source})  # 0 is 0%, unknown stays unknown
 
     return {
         "start_ts": start_ts,
         "end_ts": end_ts,
         "total_seconds": total_seconds,
+        "commit_seconds": spec_commit_window(root, spec_name),
         "known_seconds": known_total,
         "buckets": buckets,
     }
+
+
+def _worktree_estimate(root: Path, spec_name: str, files: list[Any], session_spans: dict[tuple[str, str], list[float]],
+                       role_hints: dict[str, str], start_ts: float | None, end_ts: float | None) -> tuple[float, str] | None:
+    """Implementation time from the transcripts of the spec's worktree, for a session no dispatch tool opened."""
+    keys = {project_key(path): path.name for path in spec_worktrees(root, spec_name)}
+    mains = {session: path for session, part, path in files
+             if part == "主體" and Path(path).parent.name in keys and role_hints.get(session) != "review"}
+    spans = [tuple(span) for (session, _), span in session_spans.items() if session in mains]
+    merged = _clip_intervals(_merge_intervals(spans), start_ts, end_ts)
+    if not merged:
+        return None
+    used = [path for session, path in mains.items()  # only transcripts that put time inside the window
+            if any(_clip_intervals([tuple(span)], start_ts, end_ts)
+                   for (s, _), span in session_spans.items() if s == session)]
+    sources = "、".join(f"{keys[Path(path).parent.name]}/{Path(path).name}" for path in used)
+    return sum(e - s for s, e in merged), f"由逐字稿推估（{sources}）"
 
 
 def render_dev_time(summary: dict[str, Any]) -> str:
@@ -528,8 +728,10 @@ def render_dev_time(summary: dict[str, Any]) -> str:
         header = f"總經過時間：{_format_minutes(total)}"
     else:
         header = "總經過時間：資訊不足（尚未記錄開工與合併時間點，亦無可用逐字稿時間窗）"
+    warning = commit_gap_warning(total, summary.get("commit_seconds"))
     lines = [
         header,
+        *([warning] if warning else []),
         "",
         "| 階段 | 耗時 | 占比 | 資料來源／推估依據 |",
         "|---|---:|---:|---|",
@@ -542,7 +744,7 @@ def render_dev_time(summary: dict[str, Any]) -> str:
         unallocated = max(0.0, total - float(summary.get("known_seconds") or 0.0))
         if unallocated >= 60.0 and any(b["seconds"] is None for b in summary["buckets"]):
             lines.append(
-                f"\n（未分配空檔約 {_format_minutes(unallocated)}，因部分區段資訊不足／舊資料未記時間點而未強行拆分）"
+                f"\n（其餘約 {_format_minutes(unallocated)}：主 session 自己做的事、沒分開計時的階段與閒置時間）"
             )
     return "\n".join(lines)
 
@@ -584,7 +786,7 @@ def prepare_retro_pack(
 
     dirs, acct_note = cost_config_dirs(root, list(config_dirs or []))
     resolved_agy = [Path(d).expanduser() for d in agy_dirs] if agy_dirs else default_agy_dirs()
-    projects = expand_projects(root, list(also or []))
+    projects = expand_projects(root, [*(also or []), *spec_worktrees(root, spec_path.name)])
     unreadable: list[Path] = []
     claude_files = transcript_files(dirs, projects, unreadable)
     agy_files = agy_transcript_files(resolved_agy, projects, unreadable)
@@ -603,7 +805,7 @@ def prepare_retro_pack(
     if unreadable:
         cost_text += "\n" + "\n".join(unreadable_lines(unreadable))
 
-    transcript_text = _collect_transcript_table(files, since_dt, unreadable)
+    transcript_text = _collect_transcript_table(files, since_dt, unreadable, remote_rows)
     max_items = int((cfg.get("retro") or {}).get("max_human_items", 5))
     decisions_json = json.dumps(filter_retro_decisions(spec_path, max_human_items=max_items), ensure_ascii=False, indent=2)
     repeats = cfg["context_hygiene"]["promote_min_repeats"]
@@ -632,7 +834,8 @@ def prepare_retro_pack(
     else:
         zero_text = "（找不到逐字稿，略過零開啟規則清單）"
     commits_text = _collect_commits(root, base_commit, since_dt.isoformat() if since_dt else None)
-    dev_time_summary = compute_dev_time(root, spec_path.name, files, since_dt, unreadable)
+    dev_time_summary = compute_dev_time(root, spec_path.name, files, since_dt, unreadable,
+                                        has_ci=cfg["git"]["remote_mode"] != "local-only")
     dev_time_text = render_dev_time(dev_time_summary)
 
     report_rel = next_retro_report_path(root, spec_path.name)
@@ -683,6 +886,10 @@ def prepare_retro_pack(
         "",
         dev_time_text,
         "",
+        "## 8. 待辦（審查留下）",
+        "",
+        *todo_lines(_read_state_todos(root)),
+        "",
     ])
     pack_file.write_text(pack_content, encoding="utf-8")
 
@@ -693,7 +900,7 @@ def prepare_retro_pack(
         "",
         "## 輸入檔案（不需執行 `git`，也不需讀逐字稿原文）",
         "",
-        f"- 主機端已收集的 7 項統計與紀錄：`{pack_rel}`",
+        f"- 主機端已收集的 8 項統計與紀錄：`{pack_rel}`",
         f"- 規格與證據：`{spec_rel}/spec.md`、`{spec_rel}/proof.md`、`{spec_rel}/review.md`、`{spec_rel}/decisions.md`、`{spec_rel}/tdd-red.md`（存在者皆讀）",
         "- 規則維護判斷基準：`modules/rule-maintenance.md` 與 `skills/retro/SKILL.md`",
         "",
@@ -701,10 +908,10 @@ def prepare_retro_pack(
         "",
         f"依 `templates/retro/report-A.md.tmpl` 產出複盤報告，寫入 `{report_rel.as_posix()}`：",
         "1. **重點與決定**：須含「3 個最重要的發現」與「要使用者決定的事」。",
-        "2. **開發時間**：直接引用資料包第 7 節「開發時間統計」的總經過時間與五階段（實作、審查、跑測試、等使用者回覆、等 CI）耗時、占比（%）及推估／資訊不足依據，不自行重算或猜測。",
-        "3. **花費**：照資料包花費表整理，讀不到用量的引擎或遠端帳號標「未計入」與原因，估算差距照抄。",
+        "2. **開發時間**：直接引用資料包第 7 節「開發時間統計」的總經過時間與五階段（實作、審查、跑測試、等使用者回覆、等 CI）耗時、占比（%）與資料來源（含沒有時間的原因），不自行重算或猜測。",
+        "3. **花費**：照抄資料包的引擎表（每個引擎一列、所有帳號合計，含約美金與額度當量；讀／寫／出比重放附錄）與換算說明、額度當量的註明（依實驗比例推估、未驗證），不再依帳號拆列；讀不到用量的引擎或遠端帳號標「未計入」與原因，估算差距照抄。",
         "4. **決策**（決策分流）：列出 6 類各幾條（auto 只計數），針對清單判斷哪些停太早、哪些該問沒問。",
-        "5. **品質**（品質證據）：`情境：` 結果、TDD 紅燈有沒有缺、審查退回次數與原因，並納入跨規格重複審查類別。",
+        "5. **品質**（品質證據）：`情境：` 結果、TDD 紅燈有沒有缺、審查退回次數與原因，並納入跨規格重複審查類別；資料包第 8 節的審查待辦照列（沒有寫「無」）。",
         "6. **sleep 推定**（sleep 推定核對）：有跑 sleep 才填；沒有則註明「本次無 sleep 模式」。",
         "7. **改進候選**（環境改善候選）：依嚴重度排序，每條標 7 類之一（找檔案、自動檢查、審查規則、規則檔太肥、工具成本、沒作用的規則、缺資訊），並依 rule-maintenance 建議層級與去留；只提案，不直接改規則檔。",
         "8. **格式把關**：正文（`## 附錄` 之前）不超過 100 行、每節第一句為白話結論、術語首次出現附白話說明、正文表格每格不超過 15 字（附錄明細表不受限）；寫完後執行 `python tools/retro_filter.py --check-report " + report_rel.as_posix() + "` 驗證通過。",
@@ -891,14 +1098,32 @@ def validate_retro_report(text: str) -> list[str]:
     return problems
 
 
+PACK_VALUES = {"--project": "專案資料夾", "--since": "ISO 時間（例：2026-01-01T00:00:00Z）",
+               "--estimate": "預估 token 數（整數）", "--out-dir": "輸出資料夾"}
+PACK_MULTI = {"--also": "資料夾", "--config-dir": "設定資料夾", "--agy-dir": "Antigravity 資料夾"}
+
+
+def _flag_names(args: list[str]) -> set[str]:
+    return {arg.partition("=")[0] for arg in args if arg.startswith("--")}
+
+
+def _int_value(parsed, flag: str) -> int | None:
+    given = parsed.value(flag)
+    if given is None:
+        return None
+    try:
+        return int(given)
+    except ValueError:
+        print(f"[FAIL] {flag} 要接整數，收到：{given}")
+        sys.exit(2)
+
+
 def _run_check_report_cli(args: list[str]) -> None:
-    parser = argparse.ArgumentParser(prog="retro_filter.py --check-report <report_md>")
-    parser.add_argument("--check-report", required=True, dest="report_path")
-    parsed = parser.parse_args(args)
-    if not parsed.report_path.strip():
-        print("[FAIL] 找不到複盤報告：（未指定路徑）")
-        sys.exit(1)
-    report = Path(parsed.report_path)
+    parsed = parse_or_exit(args, values={"--check-report": "複盤報告路徑"}, max_positionals=0)
+    if parsed.help:
+        print(__doc__.strip())
+        return
+    report = Path(parsed.value("--check-report"))
     if not report.is_file():
         print(f"[FAIL] 找不到複盤報告：{report}")
         sys.exit(1)
@@ -917,27 +1142,24 @@ def _run_check_report_cli(args: list[str]) -> None:
 
 
 def _run_pack_cli(args: list[str]) -> None:
-    parser = argparse.ArgumentParser(prog="retro_filter.py <spec_dir> --pack")
-    parser.add_argument("spec_dir")
-    parser.add_argument("--pack", action="store_true")
-    parser.add_argument("--project")
-    parser.add_argument("--also", action="append", default=[])
-    parser.add_argument("--config-dir", action="append", default=[])
-    parser.add_argument("--agy-dir", action="append", default=[])
-    parser.add_argument("--since")
-    parser.add_argument("--estimate", type=int)
-    parser.add_argument("--out-dir")
-    parsed = parser.parse_args(args)
+    parsed = parse_or_exit(args, values=PACK_VALUES, multi=PACK_MULTI, switches=("--pack",), max_positionals=1)
+    if parsed.help:
+        print(__doc__.strip())
+        return
+    if not parsed.positionals:
+        print("[FAIL] --pack 要給規格資料夾（例：python tools/retro_filter.py specs/005-demo --pack）")
+        sys.exit(2)
+    estimate = _int_value(parsed, "--estimate")
     try:
         info = prepare_retro_pack(
-            parsed.spec_dir,
-            project_root=parsed.project,
-            config_dirs=parsed.config_dir,
-            also=parsed.also,
-            since=parsed.since,
-            estimate=parsed.estimate,
-            out_dir=parsed.out_dir,
-            agy_dirs=parsed.agy_dir or None,
+            parsed.positionals[0],
+            project_root=parsed.value("--project"),
+            config_dirs=parsed.values_of("--config-dir"),
+            also=parsed.values_of("--also"),
+            since=parsed.value("--since"),
+            estimate=estimate,
+            out_dir=parsed.value("--out-dir"),
+            agy_dirs=parsed.values_of("--agy-dir") or None,
         )
     except (OSError, ValueError) as exc:
         print(f"[FAIL] {exc}")
@@ -953,17 +1175,28 @@ def main() -> None:
     except AttributeError:
         pass
     args = sys.argv[1:]
-    if not args or args[0] in ("-h", "--help"):
+    if not args:
         print(__doc__.strip())
         return
-    if any(arg == "--check-report" or arg.startswith("--check-report=") for arg in args):
+    # three modes, each with its own flags; a flag from another mode is unknown in this one
+    names = _flag_names(args)
+    if "--check-report" in names:
         _run_check_report_cli(args)
         return
-    if "--pack" in args:
+    if "--pack" in names:
         _run_pack_cli(args)
         return
-    specs_dir = Path(args[0])
-    if "--promote" in args:
+    parsed = parse_or_exit(args, values={"--max-items": "人看的決策上限（整數）"}, switches=("--promote",),
+                           max_positionals=1)
+    if parsed.help:
+        print(__doc__.strip())
+        return
+    if not parsed.positionals:
+        print("[FAIL] 要給規格資料夾或 specs/（例：python tools/retro_filter.py specs/）")
+        sys.exit(2)
+    specs_dir = Path(parsed.positionals[0])
+    max_items = _int_value(parsed, "--max-items")
+    if parsed.has("--promote"):
         try:
             cfg = load_valid_config(project_root=specs_dir.parent)
         except (OSError, ValueError) as exc:
@@ -973,9 +1206,7 @@ def main() -> None:
         print(json.dumps({"promote_min_repeats": repeats, "categories": repeated_categories(specs_dir, repeats)},
                          ensure_ascii=False, indent=2))
         return
-    if "--max-items" in args:
-        max_items = int(args[args.index("--max-items") + 1])
-    else:
+    if max_items is None:
         try:
             project = specs_dir.parent.parent if _is_spec_folder(specs_dir) else specs_dir.parent
             cfg = load_valid_config(project_root=project)

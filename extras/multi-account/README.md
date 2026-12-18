@@ -48,9 +48,16 @@
 
 ## 設定步驟
 
-1. 每個帳號各有一個設定資料夾，而且已經用 `CLAUDE_CONFIG_DIR=<資料夾> claude` 登入過一次。預設帳號用 Claude Code 原本的資料夾。
-2. 把 `accounts.example.yaml` 複製成專案的 `.yunstack/accounts.local.yaml`，改成你的帳號。`.gitignore` 已經忽略 `*.local.yaml`，不會被 commit。
-3. 在每個帳號資料夾的 `settings.json` 掛上狀態列寫入器，`--account` 寫該帳號的代號：
+先看你有哪幾家的多個帳號，只做那幾家的步驟；多帳號只在 `runtime.platform` 是 herdr 時有效。
+
+| 哪一家 | 要做的步驟 |
+|---|---|
+| Claude | 1、2、3 |
+| Antigravity | 2、4 |
+
+1. Claude：每個帳號各有一個設定資料夾，而且已經用 `CLAUDE_CONFIG_DIR=<資料夾> claude` 登入過一次。預設帳號用 Claude Code 原本的資料夾。原本在同一個資料夾登出再登入來換帳號的，要先替其他帳號各開一個資料夾並登入；共用一個資料夾時換不了帳號。
+2. 把 `accounts.example.yaml` 複製成專案的 `.yunstack/accounts.local.yaml`，只留你有的那幾家（`accounts:` 是 Claude，`antigravity:` 是 Antigravity）。專案的 `.gitignore` 沒有 `*.local.yaml` 時先加上，避免把帳號設定 commit 進去。
+3. Claude：在每個帳號資料夾的 `settings.json` 掛上狀態列寫入器，`--account` 寫該帳號的代號：
 
    ```json
    {"statusLine": {"type": "command", "command": "python <yunstack 資料夾>/extras/multi-account/multi_account.py statusline --account acc2"}}
@@ -59,6 +66,7 @@
    - 讀數寫到 `~/.yunstack/usage/<代號>.json`；設定檔的 `readings_dir` 改過的話，這裡也加 `--dir <同一個資料夾>`。
    - 一份設定只能有一個 `statusLine`。已經有別的狀態列時，二選一。
    - 專案的 `.claude/settings.json` 若也設了 `statusLine`，會蓋過帳號資料夾的設定。
+4. Antigravity：本機帳號直接可用；其他帳號要在另一個系統使用者或另一台機器上登入，並先用 `hc machine add` 註冊成 herdr 機器，再把機器名稱填進 `on`。用量由 `agy usage` 讀，不用掛狀態列。
 
 ## 使用
 

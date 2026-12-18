@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from tools import workflow_config as wc
 from tools.context_usage import main, zero_open
 from tools.transcripts import project_key
 
@@ -139,6 +140,7 @@ class TestAntigravityContextUsage(unittest.TestCase):
             make_rules(root)
             (root / ".yunstack").mkdir()
             (root / ".yunstack" / "workflow.yaml").write_text("preset: personal-app\n", encoding="utf-8")
+            (root / ".yunstack" / "roles.yaml").write_text(wc.load_roles_template("dual-claude-agy"), encoding="utf-8")
             folder = config / "projects" / project_key(root)
             folder.mkdir(parents=True)
             (folder / "s1.jsonl").write_text("\n".join(json.dumps(r) for r in RECORDS) + "\n", encoding="utf-8")
@@ -160,6 +162,7 @@ class TestAntigravityContextUsage(unittest.TestCase):
             other.mkdir()
             (root / ".yunstack").mkdir()
             (root / ".yunstack" / "workflow.yaml").write_text("preset: personal-app\n", encoding="utf-8")
+            (root / ".yunstack" / "roles.yaml").write_text(wc.load_roles_template("dual-claude-agy"), encoding="utf-8")
             config = base / "acc"
             folder = config / "projects" / project_key(root)
             folder.mkdir(parents=True)

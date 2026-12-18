@@ -276,7 +276,7 @@ class TestPlatformNone(unittest.TestCase):
         self.assertIn("新對話", steps[0][1])
 
     def test_dispatch_skill_and_platform_doc_cover_none(self):
-        self.assertIn("none", _skill("dispatch"))
+        self.assertIn("沒開幫手，請主 session 自己做", _skill("dispatch"))
         self.assertTrue((REPO_ROOT / "platforms" / "none.md").is_file())
         self.assertIn("none.md", (REPO_ROOT / "platforms" / "README.md").read_text(encoding="utf-8"))
 

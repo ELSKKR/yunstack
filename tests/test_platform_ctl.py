@@ -24,7 +24,6 @@ from tools.platform_ctl import (
     plan_send,
     plan_spawn,
     plan_wait_any,
-    takeover_confirmed,
     validate_engine,
 )
 
@@ -235,18 +234,62 @@ class TestHerdrPitfalls(unittest.TestCase):
         self.assertEqual(argv[:4], ["hc", "run", "--bg", "--outlive-parent"])
         self.assertIn("fable", argv)
         self.assertIn("HANDOFF.md", argv[-1])
-        self.assertIn("已接管", argv[-1])
+        self.assertIn("接管", argv[-1])
 
-    def test_takeover_confirmed(self):
-        self.assertTrue(takeover_confirmed("...巡檢完畢\n已接管\n"))
-        self.assertFalse(takeover_confirmed("正在讀 HANDOFF.md"))
+    def test_rotate_tells_new_coordinator_to_continue_without_waiting(self):
+        for platform in ("herdr", "none"):
+            with self.subTest(platform=platform):
+                steps = plan_rotate(platform, {"engine": "claude", "model": "opus", "effort": "high"}, CLAUDE, "HANDOFF.md")
+                prompt = runs(steps)[0][-1] if platform == "herdr" else notes(steps)
+                self.assertIn("下一棒第一步", prompt)
+                self.assertIn("不用等使用者", prompt)
 
-    def test_takeover_confirmed_after_reply_bullet(self):
-        """Claude Code puts a reply bullet before the line."""
-        for bullet in ("● 已接管", "  ⏺ 已接管", "●已接管"):
-            with self.subTest(bullet=bullet):
-                self.assertTrue(takeover_confirmed("巡檢完畢\n" + bullet + "\n"))
-        self.assertFalse(takeover_confirmed("● 請回覆「已接管」"))
+    def test_takeover_is_a_label_the_new_coordinator_sets(self):
+        """Claude Code folds mid-turn text into summaries, so a word on the screen cannot be the signal."""
+        from contextlib import redirect_stdout
+        from unittest import mock
+        prompt = runs(plan_rotate("herdr", {"engine": "claude", "model": "opus", "effort": "high"}, CLAUDE, "HANDOFF.md"))[0][-1]
+        self.assertIn('/tools/platform_ctl.py" --platform herdr takeover`', prompt)
+        waiting = (0, '{"state": "live", "labels": {"role": "coordinator"}}', "")
+        taken = (0, '{"state": "live", "labels": {"takeover": "1"}}', "")
+        ended = (0, '{"state": "finished", "labels": {"takeover": "1"}}', "")
+        cases = [  # name, extra args, hc get answers, exit code, sleeps, text in the output
+            ("reported", [], [taken], 0, 0, "可以退出"),
+            ("one look without --timeout", [], [waiting], 1, 0, "還沒回報"),
+            ("waits for the label", ["--timeout", "60"], [waiting, taken], 0, 1, "可以退出"),
+            ("ended session stops the wait", ["--timeout", "60"], [ended], 1, 0, "已經結束"),
+            ("unknown address stops the wait", ["--timeout", "60"], [(3, "", "no terminal")], 1, 0, "no terminal"),
+            ("unreadable answer stops the wait", ["--timeout", "60"], [(0, "oops", "")], 1, 0, "oops"),
+            ("bad timeout", ["--timeout", "nan"], [], 1, 0, "--timeout"),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / ".yunstack").mkdir()
+            (Path(tmp) / ".yunstack" / "workflow.yaml").write_text("preset: personal-app\n", encoding="utf-8")
+            base = ["--project", tmp, "--platform", "herdr", "takeover"]
+
+            def call(args, answers, calls):
+                def runner(argv, env):
+                    calls.append(argv)
+                    return answers.pop(0) if argv[:2] == ["hc", "get"] else (0, "[]", "")
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    return main([*base, *args], runner=runner), out.getvalue()
+
+            for name, args, answers, code, sleeps, text in cases:
+                with self.subTest(name), mock.patch("tools.platform_ctl.time.sleep") as sleep:
+                    got, out = call(["t9", *args], list(answers), [])
+                    self.assertEqual((got, sleep.call_count), (code, sleeps), out)
+                    self.assertIn(text, out)
+            calls = []
+            with mock.patch.dict(os.environ, {"HC_TERMINAL_ID": "t9"}):
+                self.assertEqual(call([], [], calls)[0], 0)
+                self.assertEqual(calls, [["hc", "label", "t9", "takeover=1"]])
+                # The old coordinator forgot the address: it must not label itself and leave.
+                self.assertEqual(call(["--timeout", "900"], [], calls)[0], 1)
+            with mock.patch.dict(os.environ):
+                os.environ.pop("HC_TERMINAL_ID", None)
+                self.assertEqual(call([], [], calls)[0], 1)
+            self.assertEqual(len(calls), 1)
 
 
 class TestHerdrMessaging(unittest.TestCase):
@@ -748,22 +791,6 @@ class TestAgyAllRoles(unittest.TestCase):
             self.assertIn("--cwd", out.getvalue())
             self.assertIn(str(root.resolve()), out.getvalue())
 
-    def test_takeover_accepts_engine_ui_symbols_and_rejects_prompt_lines(self):
-        from contextlib import redirect_stdout
-        for line in ("✦ 已接管", "▸ 已接管", "│ 已接管 │", "> 「已接管」。", "\x1b[32m•\x1b[0m 已接管", "  ★ 已接管  "):
-            with self.subTest(line=line):
-                self.assertTrue(takeover_confirmed("巡檢完畢\n" + line + "\n"))
-        for bad in ("你是新的主 session。再回一行「已接管」。", "還沒接管", "已接管（等待中）"):
-            with self.subTest(bad=bad):
-                self.assertFalse(takeover_confirmed(bad))
-        out = io.StringIO()
-        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(out):
-            (Path(tmp) / ".yunstack").mkdir()
-            (Path(tmp) / ".yunstack" / "workflow.yaml").write_text("preset: personal-app\n", encoding="utf-8")
-            code = main(["--project", tmp, "--platform", "herdr", "takeover", "coord-1"],
-                        runner=lambda argv, env: (0, "巡檢完成\n✦ 已接管\n", ""))
-        self.assertEqual(code, 0, out.getvalue())
-
     def test_agy_spawn_in_worktree_omits_add_dir_and_notes_host_commit(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1105,13 +1132,13 @@ class TestRemoteSessionResolution(unittest.TestCase):
                 tk_calls.append(argv)
                 if argv[:2] == ["hc", "ls"]:
                     return (0, ls_payload, "")
-                if argv == ["hc", "read", "gem2/t8", "--lines", "200"]:
-                    return (0, "巡檢完畢\n✦ 已接管\n", "")
+                if argv == ["hc", "get", "gem2/t8"]:
+                    return (0, '{"state": "live", "labels": {"takeover": "1"}}', "")
                 raise AssertionError(f"unexpected argv: {argv}")
 
             code, out = self._run(root, ["takeover", "coord-remote"], tk_runner)
             self.assertEqual(code, 0, out)
-            self.assertIn(["hc", "read", "gem2/t8", "--lines", "200"], tk_calls)
+            self.assertIn(["hc", "get", "gem2/t8"], tk_calls)
 
     def test_falls_back_to_state_json_hc_address_when_hc_ls_fails(self):
         from tests.test_state_ctl import VALID
@@ -1830,6 +1857,875 @@ class TestWaitDoneIdlePriority(unittest.TestCase):
         entry = {"id": "t10", "state": "live", "status": "running", "idle": True}
         rc, out = self._wait([[entry]] * 6, "OK\n== DONE ==\n")
         self.assertEqual(rc, 0, out)
+
+
+class TestUnifiedPlatformOutput(unittest.TestCase):
+    """Unified platform_ctl output, exit codes, and capability queries across herdr, subagent, and none."""
+
+    def _make_project(self, tmp: str, platform: str = "herdr") -> Path:
+        root = Path(tmp)
+        (root / ".yunstack").mkdir(exist_ok=True)
+        (root / ".yunstack" / "workflow.yaml").write_text(
+            f"preset: personal-app\nruntime:\n  platform: {platform}\n",
+            encoding="utf-8",
+        )
+        (root / ".yunstack" / "roles.yaml").write_text(roles_yaml(VALID_ROLES), encoding="utf-8")
+        (root / "task.md").write_text("實作任務\n", encoding="utf-8")
+        return root
+
+    def _run_main(self, root: Path, args: list[str], runner=None) -> tuple[int, str]:
+        from contextlib import redirect_stdout
+
+        out = io.StringIO()
+        with redirect_stdout(out):
+            if runner is None:
+                code = main(["--project", str(root), *args])
+            else:
+                code = main(["--project", str(root), *args], runner=runner)
+        return code, out.getvalue()
+
+    def test_capabilities_cover_every_registered_platform_and_reject_unknown(self):
+        from tools.platform_ctl import PLATFORM_CAPABILITIES, platform_capabilities
+        from tools.workflow_config import ALLOWED_RUNTIME_PLATFORMS
+
+        self.assertEqual(set(PLATFORM_CAPABILITIES), set(ALLOWED_RUNTIME_PLATFORMS))
+
+        herdr = platform_capabilities("herdr")
+        self.assertEqual(herdr["doc"], "platforms/herdr.md")
+        for key in ("helpers", "auto_register_sessions", "auto_rotate", "multi_account",
+                    "multi_engine", "worktree_hooks", "auth_triage", "remote_machines"):
+            self.assertTrue(herdr[key], key)
+
+        sub = platform_capabilities("subagent")
+        self.assertEqual(sub["doc"], "platforms/subagent.md")
+        self.assertTrue(sub["helpers"])
+        for key in ("auto_register_sessions", "auto_rotate", "multi_account",
+                    "multi_engine", "worktree_hooks", "auth_triage", "remote_machines"):
+            self.assertFalse(sub[key], key)
+
+        mira = platform_capabilities("mira")
+        self.assertEqual({k for k, v in mira.items() if v is False}, {"multi_account", "auth_triage", "remote_machines"})
+
+        none_cap = platform_capabilities("none")
+        self.assertEqual(none_cap["doc"], "platforms/none.md")
+        for key in ("helpers", "auto_register_sessions", "auto_rotate", "multi_account",
+                    "multi_engine", "worktree_hooks", "auth_triage", "remote_machines"):
+            self.assertFalse(none_cap[key], key)
+
+        with self.assertRaises(PlatformError):
+            platform_capabilities("unknown")
+
+    def test_capabilities_cli_supports_json_check_flag_equals_and_rejects_bad_capability(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._make_project(tmp, platform="none")
+
+            code, out = self._run_main(root, ["--platform=none", "capabilities", "--json"])
+            self.assertEqual(code, 0, out)
+            data = json.loads(out)
+            self.assertEqual(data["platform"], "none")
+            self.assertFalse(data["helpers"])
+            self.assertFalse(data["multi_account"])
+
+            code_ok, out_ok = self._run_main(root, ["--platform=herdr", "capabilities", "--check=multi_account"])
+            self.assertEqual(code_ok, 0, out_ok)
+            self.assertIn("[OK]", out_ok)
+
+            code_sub, out_sub = self._run_main(root, ["--platform=subagent", "capabilities", "--check=worktree_hooks"])
+            self.assertEqual(code_sub, 1, out_sub)
+            self.assertIn("不支援", out_sub)
+
+            code_none, out_none = self._run_main(root, ["--platform=none", "capabilities", "--check", "helpers"])
+            self.assertEqual(code_none, 1, out_none)
+            self.assertIn("沒開幫手，請主 session 自己做", out_none)
+
+            code_bad, out_bad = self._run_main(root, ["--platform=herdr", "capabilities", "--check=teleport"])
+            self.assertEqual(code_bad, 2, out_bad)
+            self.assertIn("[FAIL]", out_bad)
+
+            code_empty, out_empty = self._run_main(root, ["--platform=herdr", "capabilities", "--check="])
+            self.assertEqual(code_empty, 2, out_empty)
+            self.assertIn("[FAIL]", out_empty)
+
+            code_cj_ok, out_cj_ok = self._run_main(root, ["--platform=herdr", "capabilities", "--check=multi_account", "--json"])
+            self.assertEqual(code_cj_ok, 0, out_cj_ok)
+            self.assertTrue(json.loads(out_cj_ok)["supported"])
+
+            code_cj_no, out_cj_no = self._run_main(root, ["--platform=subagent", "capabilities", "--check=multi_account", "--json"])
+            self.assertEqual(code_cj_no, 1, out_cj_no)
+            self.assertFalse(json.loads(out_cj_no)["supported"])
+
+            code_txt, out_txt = self._run_main(root, ["--platform=subagent", "capabilities"])
+            self.assertEqual(code_txt, 0, out_txt)
+            self.assertIn("平台：subagent", out_txt)
+            self.assertIn("不支援", out_txt)
+
+    def test_plan_helpers_reject_none_and_unknown_platform_explicitly(self):
+        from tools.platform_ctl import platform_capabilities
+
+        with self.assertRaises(PlatformError):
+            platform_capabilities(None)  # type: ignore[arg-type]
+        for bad_plat in ("none", "unknown"):
+            with self.subTest(platform=bad_plat):
+                with self.assertRaises(PlatformError):
+                    spawn(platform=bad_plat)
+                with self.assertRaises(PlatformError):
+                    plan_wait_any(bad_plat, background=True)
+                with self.assertRaises(PlatformError):
+                    plan_read(bad_plat, "t1")
+                with self.assertRaises(PlatformError):
+                    plan_send(bad_plat, "t1", "hi")
+                with self.assertRaises(PlatformError):
+                    plan_broadcast(bad_plat, ["t1"], "hi")
+                with self.assertRaises(PlatformError):
+                    plan_archive(bad_plat, "t1")
+        with self.assertRaises(PlatformError):
+            plan_rotate("unknown", IMPL, CLAUDE, "HANDOFF.md")
+
+    def test_capabilities_cli_works_in_linked_worktree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = make_repo(base / "main", files={
+                ".yunstack/workflow.yaml": "preset: personal-app\nruntime:\n  platform: subagent\n",
+            })
+            wt = base / "wt-cap"
+            _git(repo, "worktree", "add", "-q", "-b", "feat/cap", str(wt))
+            code, out = self._run_main(wt, ["capabilities", "--json"])
+            self.assertEqual(code, 0, out)
+            self.assertEqual(json.loads(out)["platform"], "subagent")
+
+    def test_spawn_reports_unified_registration_and_no_helper_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._make_project(tmp, platform="subagent")
+            code_sub, out_sub = self._run_main(
+                root,
+                ["--platform=subagent", "spawn", "--role", "implementer", "--task", "task.md", "--worktree", str(root)],
+            )
+            self.assertEqual(code_sub, 0, out_sub)
+            self.assertIn("沒登記", out_sub)
+            self.assertIn("請手動寫", out_sub)
+
+            code_none, out_none = self._run_main(
+                root,
+                ["--platform=none", "spawn", "--role", "implementer", "--task", "task.md", "--worktree", str(root)],
+            )
+            self.assertEqual(code_none, 2, out_none)
+            self.assertIn("沒開幫手，請主 session 自己做", out_none)
+
+            code_herdr, out_herdr = self._run_main(
+                root,
+                ["--platform=herdr", "spawn", "--role", "implementer", "--task", "task.md", "--worktree", str(root)],
+                runner=lambda argv, env: (0, "", ""),
+            )
+            self.assertEqual(code_herdr, 0, out_herdr)
+            self.assertIn("沒登記", out_herdr)
+            self.assertIn("請手動寫", out_herdr)
+
+    def test_rotate_and_takeover_report_unified_manual_handoff_on_non_auto_rotate_platforms(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._make_project(tmp, platform="subagent")
+            for plat in ("subagent", "none"):
+                with self.subTest(platform=plat):
+                    rc_rot, out_rot = self._run_main(root, ["--platform", plat, "rotate"])
+                    self.assertEqual(rc_rot, 0, out_rot)
+                    self.assertIn("無法起新主，請使用者轉告", out_rot)
+
+                    rc_tk, out_tk = self._run_main(root, ["--platform", plat, "takeover"])
+                    self.assertEqual(rc_tk, 0, out_tk)
+                    self.assertIn("無法起新主，請使用者轉告", out_tk)
+
+    def test_subagent_and_none_handle_wait_done_triage_auth_and_machines_uniformly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._make_project(tmp, platform="subagent")
+
+            rc_wd, out_wd = self._run_main(root, ["--platform=subagent", "wait_done", "impl-1"])
+            self.assertEqual(rc_wd, 0, out_wd)
+            self.assertNotIn("herdr", out_wd.lower())
+
+            rc_wd_bad, out_wd_bad = self._run_main(
+                root, ["--platform=subagent", "wait_done", "impl-1", "--marker=", "--poll-interval=0"]
+            )
+            self.assertEqual(rc_wd_bad, 1, out_wd_bad)
+            self.assertIn("[FAIL]", out_wd_bad)
+
+            rc_ta_json, out_ta_json = self._run_main(root, ["--platform=subagent", "triage_auth", "impl-1", "--json"])
+            self.assertEqual(rc_ta_json, 0, out_ta_json)
+            parsed_ta = json.loads(out_ta_json)
+            self.assertEqual(len(parsed_ta), 1)
+            self.assertTrue(parsed_ta[0]["false_positive"])
+            self.assertNotIn("herdr", out_ta_json.lower())
+
+            rc_ta, out_ta = self._run_main(root, ["--platform=subagent", "triage_auth", "impl-1"])
+            self.assertEqual(rc_ta, 0, out_ta)
+            self.assertNotIn("herdr", out_ta.lower())
+
+            rc_m_json, out_m_json = self._run_main(root, ["--platform=subagent", "machines", "--json"])
+            self.assertEqual(rc_m_json, 0, out_m_json)
+            self.assertEqual(json.loads(out_m_json), {"machines": []})
+
+            for action_args in (["wait_done", "impl-1"], ["triage_auth", "impl-1"], ["machines"]):
+                with self.subTest(none_action=action_args[0]):
+                    rc_n, out_n = self._run_main(root, ["--platform=none", *action_args])
+                    self.assertEqual(rc_n, 2, out_n)
+                    self.assertIn("沒開幫手，請主 session 自己做", out_n)
+
+
+class FakeMira:
+    """Answers `mirasim ui-cli` the way the real one was measured to: exit 0 even for errors and unknown sessions."""
+
+    def __init__(self):
+        self.calls, self.rows, self.turns, self.live, self.next = [], {}, {}, {}, {"settled": False, "phase": "streaming"}
+        self.on_poll = None
+
+    def add(self, key, state="completed", text="", task="t1", error=None, interactions=(), **row):
+        self.rows[key] = {"sessionKey": key, "runState": state, **row}
+        self.live[key] = {"phase": "streaming", "text": text, "interactions": list(interactions)}
+        self.turns[key] = [] if state == "running" else [
+            {"phase": "done", "text": text, "taskId": task, "error": error, "incomplete": bool(error)}]
+
+    def verbs(self):
+        return [" ".join(c[2:4]) if c[2] == "session" else c[2] for c in self.calls]
+
+    def __call__(self, argv, env=None, stdin_text=None):
+        self.calls.append(argv)
+        if argv[:2] != ["mirasim", "ui-cli"]:
+            raise AssertionError(f"not a Mira command: {argv}")
+        verb, flag = argv[2], lambda name: argv[argv.index(name) + 1] if name in argv else None
+        key = flag("--session")
+        if verb == "sessions":
+            if self.on_poll:
+                self.on_poll(self)
+            answer = [r for k, r in self.rows.items() if flag("--query") in k]
+        elif verb == "prompt":
+            answer = {"sessionKey": "claude:new-1", "error": None, "incomplete": False, **self.next}
+            if answer.get("sessionKey"):
+                self.add(answer["sessionKey"], "running")
+        elif verb == "send":
+            answer = {"sessionKey": key, "error": None, "incomplete": False, **self.next}
+        elif verb == "history":
+            answer = {"sessionKey": key, "turns": self.turns.get(key, [])}
+        elif verb == "watch":
+            answer = {"sessionKey": key, "final": self.live.get(key)}
+        elif verb == "stop":
+            self.rows[key]["runState"] = "incomplete"
+            answer = {"stopped": key, "wasRunning": True}
+        elif argv[2:4] == ["session", "archive"]:
+            if key in self.rows:
+                self.rows[key]["archived"] = True
+            answer = {"sessionKey": key, "archived": True}
+        else:
+            raise AssertionError(f"unexpected Mira call: {argv}")
+        return 0, json.dumps(answer, ensure_ascii=False), ""
+
+
+class MiraCase(unittest.TestCase):
+    KEY = "claude:aaa-1"
+    NAME = "implementer-001-login"
+
+    def setUp(self):
+        from unittest import mock
+        from tests.test_state_ctl import VALID
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = make_repo(self._tmp.name, feature="feat/002-export")
+        (self.root / ".yunstack").mkdir()
+        (self.root / ".yunstack" / "workflow.yaml").write_text(
+            "preset: personal-app\nruntime:\n  platform: mira\n", encoding="utf-8")
+        (self.root / ".yunstack" / "roles.yaml").write_text(roles_yaml(VALID_ROLES), encoding="utf-8")
+        (self.root / "task.md").write_text("做事\n", encoding="utf-8")
+        (self.root / "HANDOFF.md").write_text("交接\n", encoding="utf-8")
+        self.state = self.root / ".yunstack" / "state.json"
+        data = json.loads(json.dumps(VALID))
+        data["sessions"][0]["mira_address"] = self.KEY
+        self.write_state(data)
+        self.mira = FakeMira()
+        self.slept = []
+        self.now = 0.0
+        for target, new in (("sleep", self._sleep), ("monotonic", lambda: self.now)):
+            patcher = mock.patch(f"tools.platform_mira.time.{target}", new)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _sleep(self, seconds):
+        self.slept.append(seconds)
+        self.now += seconds
+        if len(self.slept) > 500:
+            raise AssertionError("waits forever")
+
+    def write_state(self, data):
+        self.state.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+    def read_state(self):
+        return json.loads(self.state.read_text(encoding="utf-8"))
+
+    def add_session(self, name, key=None, role="reviewer_bugs"):
+        data = self.read_state()
+        entry = {"spec": "001-login", "role": role, "address": name, "branch": "feat/001-login"}
+        data["sessions"].append({**entry, "mira_address": key} if key else entry)
+        self.write_state(data)
+
+    def run_main(self, *args, runner=None, env=None):
+        from contextlib import redirect_stdout
+        from unittest import mock
+        out = io.StringIO()
+        with redirect_stdout(out), mock.patch.dict(os.environ, env or {}):
+            code = main(["--project", str(self.root), *args], runner=runner or self.mira)
+        return code, out.getvalue()
+
+    def text_of(self, argv):
+        """Joined with `=`: the CLI refuses a separate value that starts with `--` (measured)."""
+        (text,) = [arg.removeprefix("--text=") for arg in argv if arg.startswith("--text=")]
+        return text
+
+    def events(self):
+        from tools.state_ctl import read_timeline_events
+        return [e["event"] for e in read_timeline_events(self.root)]
+
+
+class TestMiraSpawn(MiraCase):
+    def spawn(self, *extra, task="task.md", dry=(), **kw):
+        return self.run_main(*dry, "spawn", "--role", "implementer", "--task", task, "--worktree", str(self.root), *extra, **kw)
+
+    def flag(self, name):
+        argv = next(c for c in self.mira.calls if c[2] == "prompt")
+        if name == "--text":
+            return self.text_of(argv)
+        return argv[argv.index(name) + 1]
+
+    def test_spawn_opens_a_conversation_and_registers_its_address(self):
+        from tools.state_ctl import validate_state
+        code, out = self.spawn("--name", "impl-2", "--spec=002-export", "--done-marker", "== 好了 ==")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.flag("--cwd"), str(self.root.resolve()))
+        self.assertEqual(self.flag("--agent"), "claude")
+        self.assertIn("task.md", self.flag("--text"))
+        self.assertIn("== 好了 ==", self.flag("--text"))
+        self.assertNotIn("hc", self.flag("--text"))
+        entry = self.read_state()["sessions"][-1]
+        self.assertEqual((entry["address"], entry["mira_address"], entry["spec"]), ("impl-2", "claude:new-1", "002-export"))
+        self.assertEqual(validate_state(self.read_state()), [])
+        self.assertIn("claude:new-1", out)
+        self.assertIn("implement_start", self.events())
+
+    def test_antigravity_gets_the_full_model_name_and_effort_separately(self):
+        for model in ("neon", "gemini-4-neon-high"):
+            with self.subTest(model=model):
+                (argv,) = runs(plan_spawn("mira", "implementer", {"engine": "antigravity", "model": model, "effort": "high"},
+                                          AGY, "t.md", str(self.root)))
+                self.assertEqual(argv[argv.index("--agent") + 1], "antigravity")
+                self.assertEqual(argv[argv.index("--model") + 1], "gemini-4-neon")
+                self.assertEqual(argv[argv.index("--effort") + 1], "high")
+
+    def test_index_picks_the_listed_model(self):
+        from unittest import mock
+        picked = []
+
+        def role(root, name, index=1):
+            picked.append(index)
+            return {"engine": "claude", "model": "sonnet", "effort": "low"}, CLAUDE
+
+        with mock.patch("tools.platform_ctl._role", role):
+            code, out = self.spawn("--index", "2")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(picked, [2])
+        self.assertEqual((self.flag("--model"), self.flag("--effort")), ("sonnet", "low"))
+
+    def test_bad_input_opens_nothing(self):
+        (self.root / "empty.md").write_text(" \n", encoding="utf-8")
+        (self.root / "bad.md").write_bytes(b"\xff\xfe\x00")
+        before = self.state.read_text(encoding="utf-8")
+        cases = [
+            ("none.md", (), "不存在"), ("empty.md", (), "空的"), ("bad.md", (), "讀不了"),
+            ("task.md", ("--name=Bad Name",), "不合法"), ("task.md", ("--name=",), "不合法"),
+            ("task.md", ("--spec", "nope"), "nope"),
+            ("task.md", ("--on", "desk"), "跨機器"), ("task.md", ("--on=",), "跨機器"),
+        ]
+        for dry in ((), ("--dry-run",)):
+            for task, extra, text in cases:
+                with self.subTest(task=task, extra=extra, dry=dry):
+                    code, out = self.spawn(*extra, task=task, dry=dry)
+                    self.assertNotEqual(code, 0)
+                    self.assertIn("[FAIL]", out)
+                    self.assertIn(text, out)
+        self.assertEqual(self.mira.calls, [])
+        self.assertEqual(self.state.read_text(encoding="utf-8"), before)
+
+    def test_failed_or_unreadable_answers_fail_and_register_nothing(self):
+        before = self.state.read_text(encoding="utf-8")
+        answers = [
+            {"settled": True, "phase": "done", "error": "issue with the selected model", "incomplete": True},
+            {"settled": True, "phase": "done", "error": None, "incomplete": True},
+            {"sessionKey": None}, {"sessionKey": 5},
+        ]
+        for answer in answers:
+            with self.subTest(answer=answer):
+                self.mira.next = answer
+                code, out = self.spawn("--name", "impl-2")
+                self.assertNotEqual(code, 0, out)
+                self.assertIn("[FAIL]", out)
+        for raw in ((1, "", "no host"), (0, "oops", ""), (0, "[]", ""), (0, "", "")):
+            with self.subTest(raw=raw):
+                code, out = self.spawn("--name", "impl-2", runner=lambda argv, env: raw)
+                self.assertNotEqual(code, 0, out)
+                self.assertIn("[FAIL]", out)
+        self.assertEqual(self.state.read_text(encoding="utf-8"), before)
+
+    def test_missing_cli_or_host_is_a_clear_failure(self):
+        from unittest import mock
+        from tools.platform_ctl import _default_runner
+        with mock.patch("tools.platform_mira.find_cli", lambda *a, **k: None):
+            code, out = self.spawn(runner=_default_runner, env={"MIRASIM_HOST_PORT": "4970"})
+        self.assertNotEqual(code, 0)
+        self.assertIn("MIRASIM_CLI", out)
+        with mock.patch("tools.platform_mira.find_cli", lambda *a, **k: "never-run"):
+            code, out = self.spawn(runner=_default_runner, env={"MIRASIM_HOST_PORT": ""})
+        self.assertNotEqual(code, 0)
+        self.assertIn("MIRASIM_HOST_PORT", out)
+
+    def test_name_of_a_conversation_still_open_is_refused(self):
+        self.mira.add(self.KEY, "running")
+        code, out = self.spawn("--name", self.NAME)
+        self.assertNotEqual(code, 0)
+        self.assertIn("還沒封存", out)
+        self.assertNotIn("prompt", self.mira.verbs())
+        self.mira.rows[self.KEY]["archived"] = True
+        self.assertEqual(self.spawn("--name", self.NAME)[0], 0)
+        self.assertEqual(len([s for s in self.read_state()["sessions"] if s["address"] == self.NAME]), 1)
+
+    def test_dry_run_prints_and_changes_nothing(self):
+        before = self.state.read_text(encoding="utf-8")
+        code, out = self.spawn(dry=("--dry-run",))
+        self.assertEqual(code, 0, out)
+        self.assertIn("mirasim ui-cli prompt", out)
+        self.assertEqual(self.mira.calls, [])
+        self.assertEqual(self.state.read_text(encoding="utf-8"), before)
+
+    def test_exec_on_another_machine_is_refused(self):
+        code, out = self.run_main("exec", "--on", "desk", "--", "git", "status")
+        self.assertNotEqual(code, 0)
+        self.assertIn("跨機器", out)
+
+
+class TestMiraWaitAndRead(MiraCase):
+    MARK = "== 任務完成 =="
+
+    def test_wait_done_by_name_or_address_waits_until_the_turn_settles_with_the_marker(self):
+        for target in (self.NAME, self.KEY):
+            with self.subTest(target=target):
+                self.slept.clear()
+                self.mira.add(self.KEY, "running")
+                self.mira.on_poll = lambda m: len(self.slept) >= 2 and m.add(self.KEY, text=f"回報\n{self.MARK}")
+                code, out = self.run_main("wait_done", target, "--bg")
+                self.assertEqual(code, 0, out)
+                self.assertGreaterEqual(len(self.slept), 2)
+                self.assertIn("[OK]", out)
+        self.assertIn("implement_end", self.events())
+
+    def test_wait_done_never_calls_a_stopped_turn_done(self):
+        cases = [
+            ("limit", dict(text=self.MARK, error="You've hit your 5-hour limit"), "5-hour limit"),
+            ("no marker", dict(text="先停一下"), "完成標記"),
+            ("marker inside a sentence", dict(text=f"最後會印 {self.MARK} 這行"), "完成標記"),
+            ("asks for permission", dict(state="running", interactions=[{"promptId": "p"}]), "等人"),
+        ]
+        for name, row, text in cases:
+            with self.subTest(name):
+                self.mira.add(self.KEY, **row)
+                code, out = self.run_main("wait_done", self.NAME)
+                self.assertNotEqual(code, 0, out)
+                self.assertIn("[FAIL]", out)
+                self.assertIn(text, out)
+        self.assertNotIn("implement_end", self.events())
+
+    def test_wait_done_keeps_waiting_while_background_jobs_run(self):
+        self.mira.add(self.KEY, text="等背景測試", backgroundJobs=[{"status": "running"}])
+        self.mira.on_poll = lambda m: self.slept and m.add(self.KEY, text=self.MARK, backgroundJobs=[{"status": "completed"}])
+        code, out = self.run_main("wait_done", self.NAME)
+        self.assertEqual(code, 0, out)
+        self.assertTrue(self.slept)
+
+    def test_wait_done_times_out_and_rejects_unknown_targets(self):
+        self.mira.add(self.KEY, "running")
+        code, out = self.run_main("wait_done", self.NAME, "--timeout", "12")
+        self.assertNotEqual(code, 0)
+        self.assertIn("逾時", out)
+        for target in ("nobody", "claude:gone", ""):
+            with self.subTest(target=target):
+                code, out = self.run_main("wait_done", target)
+                self.assertNotEqual(code, 0)
+                self.assertIn("找不到", out)
+
+    def test_wait_any_wakes_once_per_finished_turn(self):
+        self.add_session("rev-1", "claude:bbb-2")
+        self.mira.add(self.KEY, "running")
+        self.mira.add("claude:bbb-2", text="審完")
+        code, out = self.run_main("wait_any", "--bg")
+        self.assertEqual(code, 0, out)
+        self.assertIn("rev-1", out)
+        self.assertNotIn(self.NAME, out)
+        self.mira.on_poll = lambda m: len(self.slept) >= 2 and m.add(self.KEY, text="做完")
+        code, out = self.run_main("wait_any", "--bg")
+        self.assertEqual(code, 0, out)
+        self.assertIn(self.NAME, out)
+        self.assertNotIn("rev-1", out)
+        code, out = self.run_main("wait_any", "--bg")
+        self.assertNotEqual(code, 0)
+        self.assertIn("沒有進行中", out)
+        self.mira.add("claude:bbb-2", text="第二輪", task="t2")
+        self.assertEqual(self.run_main("wait_any", "--bg")[0], 0)
+
+    def test_wait_any_reports_failures_and_bad_input(self):
+        self.mira.add(self.KEY, text="", error="You've hit your 5-hour limit")
+        code, out = self.run_main("wait_any", "--bg")
+        self.assertNotEqual(code, 0)
+        self.assertIn("5-hour limit", out)
+        self.mira.add(self.KEY, "running", interactions=[{"promptId": "p"}])
+        self.assertIn("等人", self.run_main("wait_any", "--bg")[1])
+        self.mira.add(self.KEY, "running")
+        code, out = self.run_main("wait_any", "--bg", "--timeout", "20")
+        self.assertNotEqual(code, 0)
+        self.assertIn("逾時", out)
+        self.assertNotEqual(self.run_main("wait_any")[0], 0)
+        self.assertNotEqual(self.run_main("wait_any", "--bg", "--timeout=-1")[0], 0)
+        del self.mira.rows[self.KEY]
+        code, out = self.run_main("wait_any", "--bg")
+        self.assertNotEqual(code, 0)
+        self.assertIn("找不到", out)
+
+    def test_wait_any_names_sessions_without_a_mira_address(self):
+        self.add_session("old-herdr")
+        self.mira.add(self.KEY, text="做完")
+        code, out = self.run_main("wait_any", "--bg")
+        self.assertIn("old-herdr", out)
+        self.assertIn("[WARN]", out)
+        self.state.write_text("{", encoding="utf-8")
+        code, out = self.run_main("wait_any", "--bg")
+        self.assertNotEqual(code, 0)
+        self.assertIn("[FAIL]", out)
+
+    def test_read_prints_the_last_reply(self):
+        self.mira.add(self.KEY, text="甲\n乙\n丙")
+        code, out = self.run_main("read", self.NAME, "--lines", "2")
+        self.assertEqual(code, 0, out)
+        self.assertIn("乙\n丙", out)
+        self.assertNotIn("甲", out)
+        self.mira.add(self.KEY, "running", text="做到一半")
+        code, out = self.run_main("read", self.KEY)
+        self.assertEqual(code, 0, out)
+        self.assertIn("做到一半", out)
+        self.assertIn("還在跑", out)
+
+    def test_read_failures(self):
+        self.mira.add(self.KEY, text="寫到這", error="limit")
+        code, out = self.run_main("read", self.NAME)
+        self.assertNotEqual(code, 0)
+        self.assertIn("寫到這", out)
+        self.assertIn("limit", out)
+        for target in ("nobody", "claude:gone"):
+            self.assertNotEqual(self.run_main("read", target)[0], 0)
+        self.assertNotEqual(self.run_main("read", self.NAME, "--lines", "0")[0], 0)
+        for raw in ((0, "oops", ""), (0, "{}", ""), (0, "null", ""), (1, "", "down")):
+            with self.subTest(raw=raw):
+                code, out = self.run_main("read", self.KEY, runner=lambda argv, env: raw)
+                self.assertNotEqual(code, 0)
+                self.assertIn("[FAIL]", out)
+
+    def test_dry_run_only_prints(self):
+        for args in (["wait_any", "--bg"], ["wait_done", self.NAME], ["read", self.NAME]):
+            with self.subTest(args=args):
+                code, out = self.run_main("--dry-run", *args)
+                self.assertEqual(code, 0, out)
+                self.assertIn("mirasim ui-cli", out)
+                self.assertIn(self.KEY, out)
+        self.assertEqual(self.mira.calls, [])
+        self.assertNotEqual(self.run_main("--dry-run", "read", "nobody")[0], 0)
+
+
+class TestMiraSendBroadcastArchive(MiraCase):
+    def test_send_reaches_the_named_conversation(self):
+        for target in (self.NAME, self.KEY):
+            self.mira.add(self.KEY)
+            code, out = self.run_main("send", target, "--- 改這裡")
+            self.assertEqual(code, 0, out)
+            argv = self.mira.calls[-1]
+            self.assertEqual(argv[argv.index("--session") + 1], self.KEY)
+            self.assertEqual(self.text_of(argv), "--- 改這裡")
+
+    def test_send_never_opens_a_new_conversation_by_mistake(self):
+        self.mira.add("claude:archived-1", archived=True)
+        for target, text in (("nobody", "hi"), ("claude:gone", "hi"), ("claude:archived-1", "hi"), (self.NAME, "  ")):
+            with self.subTest(target=target):
+                code, out = self.run_main("send", target, text)
+                self.assertNotEqual(code, 0)
+                self.assertIn("[FAIL]", out)
+        self.assertNotIn("send", self.mira.verbs())
+
+    def test_send_reports_an_error_answer(self):
+        self.mira.add(self.KEY)
+        for answer in ({"settled": True, "error": "limit", "incomplete": True}, {"sessionKey": "claude:other"}):
+            with self.subTest(answer=answer):
+                self.mira.next = answer
+                code, out = self.run_main("send", self.NAME, "hi")
+                self.assertNotEqual(code, 0)
+                self.assertIn("[FAIL]", out)
+
+    def test_broadcast_reaches_everyone_open_and_reports_the_ones_it_could_not(self):
+        self.add_session("rev-1", "claude:bbb-2")
+        self.add_session("rev-old", "claude:ccc-3")
+        self.mira.add(self.KEY, "running")
+        self.mira.add("claude:bbb-2")
+        self.mira.add("claude:ccc-3", archived=True)
+        code, out = self.run_main("broadcast", "模式換了")
+        self.assertEqual(code, 0, out)
+        sent = [c[c.index("--session") + 1] for c in self.mira.calls if c[2] == "send"]
+        self.assertEqual(sent, [self.KEY, "claude:bbb-2"])
+        del self.mira.rows[self.KEY]
+        self.add_session("no-address")
+        self.mira.calls.clear()
+        code, out = self.run_main("broadcast", "模式換了")
+        self.assertNotEqual(code, 0)
+        self.assertIn(self.NAME, out)
+        self.assertIn("no-address", out)
+        self.assertEqual(self.mira.verbs().count("send"), 1)
+
+    def test_broadcast_without_sessions_says_so(self):
+        data = self.read_state()
+        data["sessions"] = []
+        self.write_state(data)
+        code, out = self.run_main("broadcast", "hi")
+        self.assertEqual(code, 0)
+        self.assertIn("沒有進行中", out)
+
+    def test_archive_stops_keeps_and_records(self):
+        self.mira.add(self.KEY, "running")
+        code, out = self.run_main("archive", self.NAME)
+        self.assertEqual(code, 0, out)
+        self.assertEqual([v for v in self.mira.verbs() if v in ("stop", "session archive", "session delete")],
+                         ["stop", "session archive"])
+        self.assertIn(self.KEY, self.mira.rows)
+        self.assertIn("implement_end", self.events())
+
+    def test_archive_failures_are_not_swallowed(self):
+        for target in ("nobody", "claude:gone"):
+            code, out = self.run_main("archive", target)
+            self.assertNotEqual(code, 0)
+            self.assertIn("找不到", out)
+        self.mira.add(self.KEY)
+
+        def keeps_open(argv, env=None):
+            answer = self.mira(argv, env)
+            self.mira.rows[self.KEY].pop("archived", None)
+            return answer
+
+        code, out = self.run_main("archive", self.NAME, runner=keeps_open)
+        self.assertNotEqual(code, 0)
+        self.assertIn("[FAIL]", out)
+        self.assertEqual(self.events(), [])
+
+    def test_dry_run_only_prints(self):
+        for args in (["send", self.NAME, "hi"], ["broadcast", "hi"], ["archive", self.NAME]):
+            with self.subTest(args=args):
+                code, out = self.run_main("--dry-run", *args)
+                self.assertEqual(code, 0, out)
+                self.assertIn(self.KEY, out)
+        self.assertEqual(self.mira.calls, [])
+        self.assertEqual(self.events(), [])
+
+
+class TestMiraRotate(MiraCase):
+    NEW = "claude:new-1"
+
+    def take(self, key=None):
+        return self.run_main("takeover", env={"MIRASIM_SESSION_KEY": key or self.NEW})
+
+    def test_rotate_opens_a_visible_coordinator_and_says_how_to_wait(self):
+        code, out = self.run_main("rotate", env={"HC_TERMINAL_ID": ""})
+        self.assertEqual(code, 0, out)
+        argv = next(c for c in self.mira.calls if c[2] == "prompt")
+        self.assertEqual(argv[argv.index("--quiet") + 1], "false")
+        self.assertEqual(argv[argv.index("--cwd") + 1], str(self.root.resolve()))
+        prompt = self.text_of(argv)
+        self.assertIn("HANDOFF.md", prompt)
+        self.assertIn('platform_ctl.py" --platform mira takeover`', prompt)
+        self.assertIn("下一棒第一步", prompt)
+        self.assertIn(f"takeover {self.NEW} --timeout 900", out)
+
+    def test_rotate_refuses_before_opening_when_the_handover_cannot_work(self):
+        (self.root / "HANDOFF.md").unlink()
+        code, out = self.run_main("rotate")
+        self.assertNotEqual(code, 0)
+        self.assertIn("HANDOFF.md", out)
+        (self.root / "HANDOFF.md").write_text("交接\n", encoding="utf-8")
+        self.state.unlink()
+        code, out = self.run_main("rotate")
+        self.assertNotEqual(code, 0)
+        self.assertIn("state.json", out)
+        self.assertEqual(self.mira.calls, [])
+
+    def test_old_coordinator_leaves_only_after_the_new_one_reports(self):
+        from tools.state_ctl import validate_state
+        self.mira.add(self.NEW, "running")
+        code, out = self.run_main("takeover", self.NEW)
+        self.assertNotEqual(code, 0)
+        self.assertIn("先別退出", out)
+        self.mira.on_poll = lambda m: len(self.slept) >= 2 and not self.read_state().get("coordinator") and self.take()
+        code, out = self.run_main("takeover", self.NEW, "--timeout", "900")
+        self.assertEqual(code, 0, out)
+        self.assertIn("可以退出", out)
+        self.assertEqual(self.read_state()["coordinator"]["mira_address"], self.NEW)
+        self.assertEqual(validate_state(self.read_state()), [])
+
+    def test_another_conversations_takeover_does_not_count(self):
+        self.mira.add(self.NEW, "running")
+        self.assertEqual(self.take("claude:someone")[0], 0)
+        code, out = self.run_main("takeover", self.NEW, "--timeout", "30")
+        self.assertNotEqual(code, 0)
+        self.assertIn("先別退出", out)
+
+    def test_dead_new_coordinator_stops_the_wait(self):
+        cases = [("limit", dict(error="limit")), ("finished without taking over", dict(text="好")),
+                 ("archived", dict(state="running", archived=True)),
+                 ("asks", dict(state="running", interactions=[{"promptId": "p"}]))]
+        for name, row in cases:
+            with self.subTest(name):
+                self.slept.clear()
+                self.mira.add(self.NEW, **row)
+                code, out = self.run_main("takeover", self.NEW, "--timeout", "900")
+                self.assertNotEqual(code, 0)
+                self.assertIn("先別退出", out)
+                self.assertEqual(self.slept, [])
+        self.assertNotEqual(self.run_main("takeover", "claude:gone", "--timeout", "900")[0], 0)
+
+    def test_taken_over_but_cut_off_is_not_a_handover(self):
+        self.take()
+        self.mira.add(self.NEW, error="limit")
+        self.assertNotEqual(self.run_main("takeover", self.NEW)[0], 0)
+        self.mira.add(self.NEW, text="接手後做完一輪")
+        self.assertEqual(self.run_main("takeover", self.NEW)[0], 0)
+
+    def test_takeover_bad_input(self):
+        self.assertNotEqual(self.run_main("takeover", env={"MIRASIM_SESSION_KEY": ""})[0], 0)
+        self.assertNotEqual(self.run_main("takeover", "--timeout", "5", env={"MIRASIM_SESSION_KEY": self.NEW})[0], 0)
+        self.assertNotEqual(self.run_main("takeover", self.NEW, "--timeout=-1")[0], 0)
+        self.state.write_text("{", encoding="utf-8")
+        code, out = self.take()
+        self.assertNotEqual(code, 0)
+        self.assertIn("[FAIL]", out)
+
+    def test_coordinator_of_the_wrong_shape_is_rejected(self):
+        from tools.state_ctl import validate_state
+        data = self.read_state()
+        for bad in ("claude:x", None, {}, {"mira_address": 3}, {"mira_address": " "}):
+            with self.subTest(bad=bad):
+                self.assertTrue([e for e in validate_state({**data, "coordinator": bad}) if "coordinator" in e])
+
+    def test_dry_run_previews_the_handover(self):
+        before = self.state.read_text(encoding="utf-8")
+        for args in (["rotate"], ["takeover"], ["takeover", self.NEW, "--timeout", "900"]):
+            with self.subTest(args=args):
+                code, out = self.run_main("--dry-run", *args, env={"MIRASIM_SESSION_KEY": self.NEW})
+                self.assertEqual(code, 0, out)
+                self.assertTrue(out.strip())
+        self.assertEqual(self.mira.calls, [])
+        self.assertEqual(self.state.read_text(encoding="utf-8"), before)
+
+
+class TestMiraBadAnswers(MiraCase):
+    """Every answer read from Mira: a wrong type is a [FAIL] with a non-zero exit, never a crash or a success."""
+
+    def answering(self, verb, answer):
+        def runner(argv, env=None):
+            if " ".join(argv[2:4]).startswith(verb):
+                return 0, json.dumps(answer), ""
+            return self.mira(argv, env)
+        return runner
+
+    def check(self, cases, state, actions):
+        for verb, answers in cases.items():
+            for answer in answers:
+                for args in actions:
+                    with self.subTest(verb=verb, answer=answer, action=args[0]):
+                        self.mira.add(self.KEY, state, text="== 任務完成 ==")
+                        code, out = self.run_main(*args, runner=self.answering(verb, answer))
+                        self.assertNotEqual(code, 0, out)
+                        self.assertIn("[FAIL]", out)
+                        self.assertIn("非預期格式", out)
+
+    LOOKS = (["read", NAME := "implementer-001-login"], ["wait_done", NAME, "--timeout", "5"],
+             ["wait_any", "--bg", "--timeout", "5"], ["takeover", "claude:aaa-1", "--timeout", "5"])
+
+    def test_running_conversation(self):
+        self.check({"watch": [[], "x", None, 3, {}, {"final": "bad"}, {"final": []}, {"final": {"interactions": "p"}},
+                              {"final": {"interactions": {}}}, {"final": {"text": 5}}]}, "running", self.LOOKS)
+
+    def test_settled_conversation(self):
+        turn = {"phase": "done", "text": "== 任務完成 ==", "taskId": "t", "error": None, "incomplete": False}
+        self.check({"history": [[], "x", None, {}, {"turns": None}, {"turns": {}}, {"turns": ["x"]},
+                                *({"turns": [{**turn, **bad}]} for bad in (
+                                    {"text": 5}, {"text": []}, {"error": {"m": 1}}, {"error": False},
+                                    {"incomplete": "no"}, {"taskId": 7}))]}, "completed", self.LOOKS)
+
+    def test_session_rows(self):
+        row = {"sessionKey": self.KEY, "runState": "completed"}
+        bad = [{}, "x", None, ["x"], [None], *([{**row, **b}] for b in (
+            {"runState": None}, {"runState": 1}, {"archived": "no"}, {"backgroundJobs": {}}, {"backgroundJobs": "x"},
+            {"backgroundJobs": ["x"]}, {"backgroundJobs": [{"status": 1}]}))]
+        self.check({"sessions": bad}, "completed", self.LOOKS)
+        self.check({"sessions": [{}, "x", None, ["x"], [{**row, "archived": "no"}], [{**row, "runState": 1}]]}, "completed",
+                   (["send", self.NAME, "hi"], ["archive", self.NAME], ["broadcast", "hi"]))
+
+    def test_prompt_send_stop_and_archive(self):
+        started = [[], "x", None, {}, {"sessionKey": []}, {"sessionKey": self.KEY, "error": {"m": 1}},
+                   {"sessionKey": self.KEY, "incomplete": "no"}]
+        self.check({"send": started}, "completed", (["send", self.NAME, "hi"], ["broadcast", "hi"]))
+        self.check({"prompt": started}, "completed", (
+            ["spawn", "--role", "implementer", "--task", "task.md", "--worktree", str(self.root), "--name", "impl-9"],
+            ["rotate"]))
+        self.check({"stop": [[], None, {}, {"stopped": 1}], "session archive": [[], None, {}, {"archived": "yes"}]},
+                   "running", (["archive", self.NAME],))
+
+    def test_a_running_conversation_without_a_snapshot_yet_is_still_running(self):
+        self.mira.add(self.KEY, "running")
+        code, out = self.run_main("read", self.NAME, runner=self.answering("watch", {"final": None}))
+        self.assertEqual(code, 0, out)
+        self.assertIn("還在跑", out)
+
+
+class TestSpawnHandoffWarning(TestSpawnRegisters):
+    """After one delivered spec without a handoff, spawning an implementer or spec_writer warns and names the
+ handoff command, but still spawns with the same exit code; other roles and a reset counter stay quiet."""
+
+    def spawn_role(self, role, delivered):
+        data = json.loads(self.state.read_text(encoding="utf-8"))
+        data["milestone"]["delivered_since_handoff"] = delivered
+        data["milestone"]["handoff_done_specs"] = []
+        self.state.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        self.ran = []
+        out = io.StringIO()
+        runner = lambda argv, env: self.ran.append(argv) or (0, "", "")
+        from contextlib import redirect_stdout
+        with redirect_stdout(out):
+            code = main(["--project", str(self.root), "--platform", "herdr", "spawn", "--role", role,
+                         "--task", ".tmp/task.md", "--worktree", str(self.root), "--name", f"{role[:10]}-x"],
+                        runner=runner)
+        return code, out.getvalue()
+
+    def test_implementer_and_spec_writer_warn_but_still_spawn(self):
+        for role in ("implementer", "spec_writer"):
+            with self.subTest(role=role):
+                code, out = self.spawn_role(role, 1)
+                self.assertEqual(code, 0, out)
+                self.assertIn("[WARN]", out)
+                self.assertIn("state_ctl.py handoff", out)
+                self.assertTrue(self.ran, out)
+                self.assertIn(f"{role[:10]}-x", [s["address"] for s in self.sessions()])
+
+    def test_quiet_after_handoff_and_for_other_roles(self):
+        for role, delivered in (("implementer", 0), ("spec_writer", 0), ("reviewer_bugs", 3)):
+            with self.subTest(role=role, delivered=delivered):
+                code, out = self.spawn_role(role, delivered)
+                self.assertEqual(code, 0, out)
+                self.assertNotIn("state_ctl.py handoff", out)
+                self.assertTrue(self.ran, out)
 
 
 if __name__ == "__main__":

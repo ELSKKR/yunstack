@@ -295,6 +295,44 @@ class TestLinkedWorktreeAndHelpers(ScopeCase):
         self.assertEqual(_changed_lines_from_numstat(self.root, [], [], set()), 0)
 
 
+class TestWorktreesLeftOutEverywhere(unittest.TestCase):
+    """Every reader of untracked files leaves out .claude/worktrees/ the same way, even when the project does not
+ ignore that folder: the feature-branch check of check_spec and the diff packed for reviewers."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = make_repo(Path(self._tmp.name) / "p", files={"a.py": "1\n"}, feature="feat/001")
+        (self.root / "specs" / "001").mkdir(parents=True)
+        (self.root / "specs" / "001" / "spec.md").write_text("# s\n", encoding="utf-8")
+        wt = self.root / ".claude" / "worktrees" / "a"
+        _git(self.root, "worktree", "add", "-q", "-b", "sandbox/a", str(wt))
+        self.addCleanup(lambda: subprocess.run(["git", "-C", str(self.root), "worktree", "remove", "--force", str(wt)],
+                                               capture_output=True))
+        loose = self.root / ".claude" / "worktrees" / "b"
+        loose.mkdir(parents=True)
+        (loose / "s.py").write_text("1\n", encoding="utf-8")
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_shared_filter_drops_workspaces_and_nested_repositories(self):
+        from tools.git_cmd import untracked_outside_workspaces
+        listed = [".claude/worktrees/a/", ".claude/worktrees/b/s.py", ".claude/worktrees", "vendor/x/", "new.py",
+                  ".claude/settings.json"]
+        self.assertEqual(untracked_outside_workspaces(listed), ["new.py", ".claude/settings.json"])
+
+    def test_check_spec_does_not_report_worktree_files_as_workflow_docs(self):
+        from tools.check_spec import _branch_changes, _workflow_doc_problems
+        changes = _branch_changes(self.root, "main")
+        self.assertEqual(_workflow_doc_problems(self.root / "specs" / "001", self.root, changes, [".claude/"]), [])
+
+    def test_packed_review_diff_leaves_out_worktree_files(self):
+        from tools.review_plan import _pack_diff
+        packed = _pack_diff(self.root, {"kind": "完整審查", "base": "main", "since": None})
+        self.assertNotIn(".claude/worktrees", packed)
+        self.assertIn("specs/001/spec.md", packed)
+
+
 class TestCli(ScopeCase):
     def run_cli(self, *args):
         return subprocess.run(
@@ -320,6 +358,39 @@ class TestCli(ScopeCase):
         self.assertIn("nosuch-branch", result.stdout)
         self.assertNotIn("Traceback", result.stderr)
 
+
+class TestWorktreesInsideRepo(ScopeCase):
+    """A workspace under .claude/worktrees/ is not part of the change, ignored by .gitignore or not."""
+
+    def test_untracked_files_inside_a_worktree_folder_are_left_out(self):
+        self.write("new.py", "print(2)\n")
+        before = self.scope()
+        self.write(".claude/worktrees/alpha/tools/leak.py", "print(3)\n" * 50)
+        self.write(".claude/worktrees/alpha/install.sh", "x\n")
+        after = self.scope()
+        self.assertEqual(after["readable_code"], ["new.py"])
+        self.assertEqual(after["changed_lines"], before["changed_lines"])
+        self.assertEqual(after["sensitive"], before["sensitive"])
+
+    def test_a_linked_worktree_inside_the_repo_is_left_out(self):
+        wt = self.root / ".claude" / "worktrees" / "alpha"
+        _git(self.root, "worktree", "add", "-q", "-b", "sandbox/alpha", str(wt))
+        (wt / "extra.py").write_text("print(4)\n", encoding="utf-8")
+        scope = self.scope()
+        self.assertFalse([p for p in scope["readable_code"] if p.startswith(".claude/")])
+
+
+
+class TestSensitiveGlobsAsWritten(unittest.TestCase):
+    """review.sensitive_paths written with backslashes or a leading ./ still match the paths git lists."""
+
+    def test_backslash_and_dot_slash_globs_match(self):
+        from tools.change_scope import sensitive_paths
+        for glob in ("hooks\\safety_guard.py", "./hooks/safety_guard.py", "hooks/safety_guard.py"):
+            self.assertEqual(sensitive_paths(["hooks/safety_guard.py", "app.py"], {"sensitive_paths": [glob]}),
+                             ["hooks/safety_guard.py"], glob)
+        self.assertEqual(sensitive_paths([".github/workflows/ci.yml"], {"sensitive_paths": [".github/workflows/**"]}),
+                         [".github/workflows/ci.yml"])
 
 if __name__ == "__main__":
     unittest.main()

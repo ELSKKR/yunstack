@@ -80,7 +80,7 @@ def _missing_engines(root: Path, has_claude: bool, has_agy: bool) -> list[str]:
         if not validate_roles(roles_data):
             for entry in (roles_data.get("roles") or {}).values():
                 configured += [r["engine"] for r in role_choices(entry) if r.get("engine")]
-    if wf_path.is_file():
+    if not configured and wf_path.is_file():  # roles.yaml decides who is spawned
         try:
             cfg = load_workflow_config(project_root=root)
         except (OSError, ValueError):

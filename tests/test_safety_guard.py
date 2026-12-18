@@ -149,12 +149,32 @@ class TestRules(RepoCase):
         self.assertEqual(self.decide("git push origin feat/x", mode="sleep", push_other={"sleep": "off"}), ([], []))
         self.assertTrue(self.decide("git branch -d feat/x", delete_branch="ask")[1])
 
+    def test_direct_merge_is_blocked_and_points_to_the_checked_command(self):
+        for command in ("gh pr merge 16 --merge", "gh -R o/r pr merge 16", "cd x && gh pr merge --squash --auto",
+                        "gh api -X PUT repos/o/r/pulls/16/merge", "gh api --method=PUT /repos/o/r/pulls/16/merge",
+                        "gh pr -R o/r merge 16", "gh pr --repo o/r merge 16", "gh api -XPUT repos/o/r/pulls/16/merge",
+                        "gh api -X=PUT repos/o/r/pulls/16/merge", "gh api -X PUT 'repos/o/r/pulls/16/merge?a=1'",
+                        "gh api -X PUT repos/o/r/pulls/16/merge/", "gh api -fmerge_method=merge repos/o/r/pulls/16/merge",
+                        "gh api -iX PUT repos/o/r/pulls/16/merge", "gh api -iXPUT repos/o/r/pulls/16/merge",
+                        "gh api -if a=b repos/o/r/pulls/16/merge"):
+            blocks, asks = self.decide(command)
+            self.assertEqual((len(blocks), asks), (1, []), command)
+            self.assertIn("safety_hooks.rules.direct_merge", blocks[0])
+            self.assertIn("state_ctl.py merge", blocks[0])
+        for command in ("gh pr view 16", "gh pr -R o/r view 16", "gh api -XGET repos/o/r/pulls/16/merge",
+                        "gh api -iXGET repos/o/r/pulls/16/merge", "gh pr checks 16", "gh pr create -t merge", "gh api repos/o/r/pulls/16/merge",
+                        "python tools/state_ctl.py merge 001-a abc1234", "git merge --no-ff feat/x"):
+            self.assertEqual(self.decide(command), ([], []), command)
+        self.assertEqual(self.decide("gh pr merge 16", direct_merge="off"), ([], []))
+        self.assertIn("outbound_write", self.decide("gh pr merge 16", mode="sleep", direct_merge="off")[0][0])
+
     def test_publish_and_outbound_write_are_split(self):
         for command in ("gh release create v1", "npm publish", "twine upload dist/*", "cargo publish"):
             blocks, asks = self.decide(command)
             self.assertEqual(blocks, [], command)
             self.assertTrue(asks and "publish" in asks[0], command)
-        for command in ("gh pr comment 1 -b hi", "curl -X POST https://x", "git send-email x.patch"):
+        for command in ("gh pr comment 1 -b hi", "curl -X POST https://x", "git send-email x.patch",
+                        "gh api -XPOST repos/o/r/issues", "gh api -ftitle=x repos/o/r/issues"):
             self.assertEqual(self.decide(command), ([], []), command)
             self.assertTrue(self.decide(command, mode="sleep")[0], command)
             self.assertTrue(self.decide(command, outbound_write="ask")[1], command)

@@ -3,7 +3,7 @@
 The state file holds what a new main session needs instead of the old conversation:
 milestone baseline, mode and wake time, specs with dependencies, assumptions (which lock
 downstream specs until confirmed), live sub-sessions, plain-language questions, decisions,
-and the next step. Sleep mode carries a contract (what to finish, what is allowed, how many
+the todos a review's convergence round left (optional), and the next step. Sleep mode carries a contract (what to finish, what is allowed, how many
 minutes stuck before stopping), and every question then needs why it blocks and a suggested
 answer, so the person can decide on waking.
 
@@ -59,6 +59,11 @@ TIMELINE_EVENTS = (
     "ci_end",
     "spec_merged",
 )
+OPTIONAL_TOP_KEYS = (
+    "coordinator",  # who took over last, written by platform_ctl takeover on mira
+    "todos",  # importants a convergence round left as known limits; written on the main branch after merging
+)
+TODO_FIELDS = ("text", "from_spec", "finding")
 TOP_KEYS = ("milestone", "mode", "specs", "assumptions", "sessions", "questions", "decisions", "next_step")
 MODES = ("default", "sleep", "limit")
 SPEC_STATUSES = ("todo", "active", "shipping", "done")  # shipping: implement done, in review / waiting to merge
@@ -111,7 +116,15 @@ def validate_state(data: Any) -> list[str]:
     if not isinstance(data, dict):
         return [f"state.json 最外層必須是物件，收到：{type(data).__name__}"]
     errors = [f"{key} 缺少" for key in TOP_KEYS if key not in data]
-    errors += [f"{key} 不是已知欄位（允許：{', '.join(TOP_KEYS)}）" for key in data if key not in TOP_KEYS]
+    errors += [f"{key} 不是已知欄位（允許：{', '.join(TOP_KEYS)}）" for key in data
+               if key not in TOP_KEYS + OPTIONAL_TOP_KEYS]
+    if "coordinator" in data:
+        coordinator = data["coordinator"]
+        if isinstance(coordinator, dict):
+            for field in ("mira_address", "taken_over_at"):
+                _text(f"coordinator.{field}", coordinator.get(field), errors)
+        else:
+            errors.append("coordinator 必須是設定段（mira_address、taken_over_at）")
 
     milestone = data.get("milestone")
     if isinstance(milestone, dict):
@@ -121,6 +134,10 @@ def validate_state(data: Any) -> list[str]:
             cnt = milestone["delivered_since_handoff"]
             if isinstance(cnt, bool) or not isinstance(cnt, int) or cnt < 0:
                 errors.append(f"milestone.delivered_since_handoff 必須是 ≥ 0 的整數，收到：{cnt!r}")
+        if "prs_merged_since_handoff" in milestone:
+            prs = milestone["prs_merged_since_handoff"]
+            if isinstance(prs, bool) or not isinstance(prs, int) or prs < 0:
+                errors.append(f"milestone.prs_merged_since_handoff 必須是 ≥ 0 的整數，收到：{prs!r}")
         if "handoff_done_specs" in milestone:
             done_list = milestone["handoff_done_specs"]
             if not isinstance(done_list, list) or not all(isinstance(x, str) and x.strip() for x in done_list):
@@ -171,6 +188,15 @@ def validate_state(data: Any) -> list[str]:
                 errors.append(f"{path}.made_in 指到不存在的規格：{item.get('made_in')!r}")
             if not isinstance(item.get("confirmed"), bool):
                 errors.append(f"{path}.confirmed 必須是 true/false，收到：{item.get('confirmed')!r}")
+
+    if "todos" in data:
+        for index, item in enumerate(_items(data, "todos", TODO_FIELDS, errors)):
+            path = f"todos[{index}]"
+            for field in ("text", "finding"):
+                if field in item:
+                    _text(f"{path}.{field}", item[field], errors)
+            if "from_spec" in item and not _known(item["from_spec"], known):
+                errors.append(f"{path}.from_spec 指到不存在的規格：{item['from_spec']!r}")
 
     if "sessions" in data:
         for index, item in enumerate(_items(data, "sessions", ("spec", "role", "address", "branch"), errors)):
@@ -256,6 +282,16 @@ def _question_lines(questions: list[dict[str, Any]]) -> list[str]:
     return lines or ["無"]
 
 
+def todo_lines(todos: list[dict[str, Any]]) -> list[str]:
+    """the todos a convergence round left, as a table; 「無」 without any. Also used by the retro pack."""
+    if not todos:
+        return ["無"]
+    lines = ["| 內容 | 出自 | 哪一條發現 |", "|---|---|---|"]
+    for todo in todos:
+        lines.append(f"| {todo['text']} | {todo['from_spec']} | {todo['finding']} |")
+    return lines
+
+
 def render_handoff(data: dict[str, Any], ci: list[str] | None = None) -> str:
     """Markdown handoff, next step first. Decisions marked temporary are left out."""
     ready, reasons = dispatchable(data)
@@ -266,6 +302,8 @@ def render_handoff(data: dict[str, Any], ci: list[str] | None = None) -> str:
         "> 由 `tools/state_ctl.py handoff` 從 `.yunstack/state.json` 產生；要改就改狀態檔再重產。",
         "",
         "## 下一棒第一步",
+        "",
+        "接手的主 session 巡檢完就直接做，不用等使用者說繼續；只有要使用者決定或驗收的事才停下來問。",
         "",
         data["next_step"],
         "",
@@ -310,6 +348,8 @@ def render_handoff(data: dict[str, Any], ci: list[str] | None = None) -> str:
             lines.append(f"| {a['id']} | {a['text']} | {a['made_in']} | {'是' if a['confirmed'] else '否'} |")
     else:
         lines.append("無")
+    lines += ["", "## 待辦（審查留下）", ""]
+    lines += todo_lines(data.get("todos") or [])
     lines += ["", "## 進行中子 session", ""]
     if data["sessions"]:
         lines += ["| 規格 | 崗位 | 位址 | 分支 |", "|---|---|---|---|"]
@@ -337,7 +377,7 @@ def _load(root: Path) -> tuple[Any, list[str]]:
         return None, [f"找不到 {STATE_REL.as_posix()}：先跑 state_ctl.py init"]
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
+    except ValueError as exc:  # broken JSON or not UTF-8
         return None, [f"{STATE_REL.as_posix()} 不是合法 JSON：{exc}"]
     return data, validate_state(data)
 
@@ -378,18 +418,57 @@ def consecutive_delivered_count(data: dict[str, Any]) -> int:
     return max(explicit, inferred)
 
 
+def merged_prs_count(data: dict[str, Any]) -> int:
+    """Fix PRs (merge-pr, no spec) merged since the last handoff."""
+    milestone = data.get("milestone") if isinstance(data.get("milestone"), dict) else {}
+    count = milestone.get("prs_merged_since_handoff", 0)
+    return count if isinstance(count, int) and not isinstance(count, bool) and count >= 0 else 0
+
+
 def consecutive_handoff_warnings(data: dict[str, Any]) -> list[str]:
-    """Warn when one main session has delivered >= CONSECUTIVE_SPECS_HANDOFF_LIMIT specs without handoff.
+    """Warn when one main session has delivered specs and merged fix PRs >= CONSECUTIVE_SPECS_HANDOFF_LIMIT times
+    in all without a handoff.
 
     Never silenced by runtime.auto_handoff: false; resets when state_ctl.py handoff runs.
     """
-    count = consecutive_delivered_count(data)
-    if count < CONSECUTIVE_SPECS_HANDOFF_LIMIT:
+    specs, prs = consecutive_delivered_count(data), merged_prs_count(data)
+    if specs + prs < CONSECUTIVE_SPECS_HANDOFF_LIMIT:
         return []
     return [
-        f"[WARN] 同一個主 session 已連續交付 {count} 份規格（達 {CONSECUTIVE_SPECS_HANDOFF_LIMIT} 份提醒門檻）："
+        f"[WARN] 同一個主 session 換手後已交付規格 {specs} 次、合併小修 PR {prs} 次，合計 {specs + prs} 次"
+        f"（達 {CONSECUTIVE_SPECS_HANDOFF_LIMIT} 次提醒門檻）："
         "即使 runtime.auto_handoff 關閉，仍建議立即執行 handoff 換新主 session，避免長對話累積過高快取讀成本（換手後重新起算）。"
     ]
+
+
+HANDOFF_REMINDER_MARK = "==== 換手提醒 ===="
+
+
+def handoff_command(root: Path) -> str:
+    """The command that writes HANDOFF.md for this project, with this copy of the tool."""
+    return f"python {Path(__file__).resolve().as_posix()} handoff --project {Path(root).resolve().as_posix()}"
+
+
+def handoff_reminder(root: Path, auto_handoff: bool) -> list[str]:
+    """The block every successful merge ends with: the user decided each merged spec is followed by a handoff, so
+ it is printed every time, never counted and never silenced; runtime.auto_handoff only changes the wording."""
+    head = ("現在換手：runtime.auto_handoff 開著，這次合併完就換新主 session" if auto_handoff
+            else "建議現在換手：runtime.auto_handoff 關著也照印，合併完換新主 session 最省")
+    return ["", HANDOFF_REMINDER_MARK, f"[換手] {head}", f"  1. {handoff_command(root)}",
+            "  2. 起新主 session 接手（讀 HANDOFF.md 接著做）", "=" * 19]
+
+
+def dispatch_handoff_warnings(data: dict[str, Any], root: Path) -> list[str]:
+    """Warn before dispatching more work once a spec was delivered since the last handoff; it never blocks."""
+    delivered = consecutive_delivered_count(data)
+    if delivered < 1:
+        return []
+    return [f"[WARN] 換手後已合併 {delivered} 份規格還沒換手：建議先換手再派工（照樣派工，不擋）。"
+            f"換手指令：{handoff_command(root)}"]
+
+
+def _print_handoff_reminder(root: Path, config: dict[str, Any]) -> None:
+    print("\n".join(handoff_reminder(root, bool(config["runtime"]["auto_handoff"]))))
 
 
 def normalize_usage_baseline(raw: str | None = None, now: dt.datetime | None = None) -> str:
@@ -514,20 +593,25 @@ def _reset_handoff_counter(root: Path, data: dict[str, Any]) -> None:
         if isinstance(s, dict) and s.get("status") == "done" and isinstance(s.get("id"), str)
     )
     milestone["delivered_since_handoff"] = 0
+    milestone["prs_merged_since_handoff"] = 0
     milestone["handoff_done_specs"] = done_ids
     path = state_path(root)
     if path.is_file():
         path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
-def _record_spec_delivery(root: Path) -> None:
+def _record_spec_delivery(root: Path, kind: str = "spec") -> None:
+    """One more delivered spec (merge) or merged fix PR (merge-pr, kind "pr") since the last handoff."""
     data, errors = _load(root)
     if errors or not isinstance(data, dict):
         return
     milestone = data.get("milestone")
     if not isinstance(milestone, dict):
         return
-    milestone["delivered_since_handoff"] = consecutive_delivered_count(data) + 1
+    if kind == "pr":
+        milestone["prs_merged_since_handoff"] = merged_prs_count(data) + 1
+    else:
+        milestone["delivered_since_handoff"] = consecutive_delivered_count(data) + 1
     state_path(root).write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     for msg in consecutive_handoff_warnings(data):
         print(msg)
@@ -669,6 +753,11 @@ def _check_ok(check: dict[str, Any]) -> tuple[str, bool]:
     return str(check.get("name") or check.get("context") or "?"), passed
 
 
+def _checks(pr: dict[str, Any]) -> list[dict[str, Any]]:
+    rollup = pr.get("statusCheckRollup")
+    return [c for c in rollup if isinstance(c, dict)] if isinstance(rollup, list) else []
+
+
 def find_pr(root: Path, commit: str) -> tuple[dict[str, Any] | None, str]:
     """The open PR whose head is the commit, or None and why not."""
     result = _gh(root, "pr", "list", "--state", "open", "--limit", "100",
@@ -676,9 +765,12 @@ def find_pr(root: Path, commit: str) -> tuple[dict[str, Any] | None, str]:
     if result.returncode != 0:
         return None, f"查不了 PR（gh：{result.stderr.strip() or result.returncode}）：git.remote_mode 是 pr-workflow，要用 gh 查 PR 與 CI"
     try:
-        prs = [pr for pr in json.loads(result.stdout or "[]") if isinstance(pr, dict) and pr.get("headRefOid") == commit]
+        listed = json.loads(result.stdout or "[]")
     except ValueError:
-        return None, f"gh pr list 的輸出不是 JSON：{result.stdout[:200]}"
+        listed = None
+    if not isinstance(listed, list):
+        return None, f"gh pr list 的輸出不是 JSON 清單：{result.stdout[:200]}"
+    prs = [pr for pr in listed if isinstance(pr, dict) and pr.get("headRefOid") == commit]
     if not prs:
         return None, f"找不到 head 是 {commit[:12]} 的 PR：先推分支、開 PR（state_ctl.py open-pr；git.remote_mode: pr-workflow）"
     return prs[0], ""
@@ -690,7 +782,7 @@ def pr_problems(root: Path, commit: str, config: dict[str, Any]) -> list[str]:
     pr, why = find_pr(root, commit)
     if pr is None:
         return [why]
-    checks = [_check_ok(c) for c in pr.get("statusCheckRollup") or [] if isinstance(c, dict)]
+    checks = [_check_ok(c) for c in _checks(pr)]
     if not checks:
         return [f"PR #{pr.get('number')} 還沒有任何 CI 檢查結果：等 CI 跑完再合併"]
     problems = []
@@ -722,8 +814,7 @@ def ci_lines(root: Path) -> list[str]:
         return [f"- 查不到，接手後先跑 `gh pr checks`（gh 結束碼 {result.returncode}：{reason}）"]
     lines = []
     for pr in prs:
-        rollup = pr.get("statusCheckRollup")
-        checks = [c for c in rollup if isinstance(c, dict)] if isinstance(rollup, list) else []
+        checks = _checks(pr)
         running, failed = [], []
         for check in checks:
             name, passed = _check_ok(check)
@@ -812,7 +903,6 @@ def _open_pr(root: Path, args: argparse.Namespace) -> int:
         except (ValueError, KeyError, TypeError):
             number = "?"
         print(f"[OK] 這個分支已有 PR #{number}，已推上最新 commit，不再開")
-        record_timeline_event(root, "ci_start", spec=args.spec, detail=f"PR #{number}")
         return 0
     command = ["pr", "create", "--base", config["git"]["main_branch"], "--title", _spec_title(folder),
                "--body", f"規格：specs/{args.spec}/spec.md"]
@@ -824,7 +914,6 @@ def _open_pr(root: Path, args: argparse.Namespace) -> int:
         return 1
     kind = "草稿 PR（git.open_as_draft: true，合併前由 merge 轉正式）" if config["git"]["open_as_draft"] else "PR"
     print(f"[OK] 已開{kind}：{created.stdout.strip()}")
-    record_timeline_event(root, "ci_start", spec=args.spec, detail=created.stdout.strip())
     return 0
 
 
@@ -840,13 +929,14 @@ def _merge(root: Path, args: argparse.Namespace) -> int:
         return 0  # ready already said the commit is on the main branch
     if config["git"]["remote_mode"] != "pr-workflow":
         print(f"[OK] git.remote_mode 是 {config['git']['remote_mode']}：沒有 PR，照 ship 在本機用 git merge --no-ff 合併")
+        _print_handoff_reminder(root, config)
         return 0
-    number = _merge_open_pr(root, commit)
+    number = _merge_open_pr(root, commit, args.spec)
     if number is None:
         return 1
-    record_timeline_event(root, "ci_end", spec=args.spec, detail=f"PR #{number}")
     record_timeline_event(root, "spec_merged", spec=args.spec, detail=f"PR #{number}")
     _record_spec_delivery(root)
+    _print_handoff_reminder(root, config)
     return 0
 
 
@@ -874,10 +964,25 @@ def _merge_pr(root: Path, args: argparse.Namespace) -> int:
         print(f"[FAIL] 缺 {len(missing)} 樣，不准合併：")
         print("\n".join(f"- {item}" for item in missing))
         return 1
-    return 0 if _merge_open_pr(root, commit) is not None else 1
+    if _merge_open_pr(root, commit) is None:
+        return 1
+    _record_spec_delivery(root, kind="pr")
+    _print_handoff_reminder(root, config)
+    return 0
 
 
-def _merge_open_pr(root: Path, commit: str) -> str | None:
+def _record_ci_times(root: Path, pr: dict[str, Any], spec: str | None) -> None:
+    """How long CI ran on the merged commit, from the checks' own times: an open PR also waits for its review."""
+    spans = [(parse_time(c.get("startedAt")), parse_time(c.get("completedAt"))) for c in _checks(pr)
+             if not str(c.get("startedAt")).startswith("0001")]  # gh's "not set"
+    spans = [(start, end) for start, end in spans if start and end and end >= start]
+    if spans:
+        detail = f"PR #{pr.get('number')}"
+        record_timeline_event(root, "ci_start", spec=spec, detail=detail, at=min(start for start, _ in spans))
+        record_timeline_event(root, "ci_end", spec=spec, detail=detail, at=max(end for _, end in spans))
+
+
+def _merge_open_pr(root: Path, commit: str, spec: str | None = None) -> str | None:
     """Merge the open PR whose head is the checked commit, a draft marked ready first; its number, or None when it failed."""
     pr, why = find_pr(root, commit)
     if pr is None:
@@ -895,6 +1000,7 @@ def _merge_open_pr(root: Path, commit: str) -> str | None:
         print(f"[FAIL] 合併 PR #{number} 失敗（gh pr merge）：{merged.stderr.strip()}")
         return None
     print(f"[OK] 已合併 PR #{number}（merge commit）")
+    _record_ci_times(root, pr, spec)
     return number
 
 
@@ -1122,6 +1228,8 @@ def main(argv: list[str] | None = None) -> int:
         print("不可派：")
         print("\n".join(f"  {sid}：{why}" for sid, why in reasons.items()) or "  （無）")
         _print_assumption_warnings(data)
+        for msg in dispatch_handoff_warnings(data, root):
+            print(msg)
     else:
         out = Path(args.out) if args.out else root / "HANDOFF.md"
         out.write_text(render_handoff(data, ci_lines(root)), encoding="utf-8")

@@ -920,6 +920,7 @@ class TestRemoteAgyUsageDedup(unittest.TestCase):
             since = dt.datetime.fromisoformat("2026-12-01T02:00:00+00:00")
             rows, uncounted = ma.collect_remote_agy_usage(cfg, [proj], since=since, runner=local_exec_runner)
             self.assertEqual(uncounted, [])
+            self.assertEqual({part for _session, part, _model, _counts in rows}, {"Antigravity"})  # same label as local
             by_session = {session: counts for session, _part, _model, counts in rows}
             # conv-old: u1 (100,0,40,10) + step 2 latest (250,0,50,20) + abnormal record output 5 -> (350, 0, 90, 35)
             # or abnormal non-numeric record skipped -> let's check both valid records are exact and u1 is NOT in conv-new

@@ -51,13 +51,17 @@ def discover_related_worktrees(root: Path) -> list[Path]:
             if line.startswith("worktree "):
                 add(Path(line[len("worktree "):].strip()))
 
-    # 2. Sandbox & review worktrees created next to the repo (`<name>-sandboxes/*`)
+    # 2. Sandbox & review worktrees inside the repo (`.claude/worktrees/*`) and, from older versions,
+    #    next to it (`<name>-sandboxes/*`); standalone clones there are not in git's list.
+    # shortcut: only folders that still exist count; a removed worktree's sessions need --also until cost
+    # learns to compute folder names the way retro_filter.spec_worktrees does.
     sandbox_parent = resolved.parent / f"{resolved.name}-sandboxes"
-    if sandbox_parent.is_dir():
+    for parent in (resolved / ".claude" / "worktrees", sandbox_parent):
         try:
-            for entry in sorted(sandbox_parent.iterdir()):
-                if entry.is_dir():
-                    add(entry)
+            if parent.is_dir():
+                for entry in sorted(parent.iterdir()):
+                    if entry.is_dir():
+                        add(entry)
         except OSError:
             pass
 
@@ -314,7 +318,7 @@ def parse_time(text: Any) -> dt.datetime | None:
     """Aware datetime from ISO 8601; a time without zone is local time."""
     try:
         return dt.datetime.fromisoformat(str(text)).astimezone()
-    except ValueError:
+    except (ValueError, OSError, OverflowError):  # the last two: a year this machine's clock cannot convert
         return None
 
 
@@ -349,6 +353,66 @@ def read_records(files: Iterable[File], since: dt.datetime | None = None,
                     if when is None or when < since:
                         continue
                 yield session, part, record
+
+
+def session_times(files: list[File], since: dt.datetime | None = None,
+                  unreadable: list[Path] | None = None) -> list[dict[str, Any]]:
+    """One row per (session, part): records counted since `since`, the first and last time (compared as times), and
+ `why` when either is missing: every record before `since`, no time field, a time that cannot be read, no JSON
+ record, or a file that cannot be read. Times outside the window are still shown, so no row is left blank."""
+    blocked: list[Path] = []
+    rows: dict[tuple[str, str], dict[str, Any]] = {}
+    for session, part, _ in files:
+        rows.setdefault((session, part), {"session": session, "part": part, "count": 0, "records": 0, "bad": None,
+                                          "in": [None, None, None, None], "all": [None, None, None, None]})
+    for session, part, record in read_records(files, None, blocked):
+        row = rows[(session, part)]
+        row["records"] += 1
+        raw = record.get("timestamp") or record.get("created_at")
+        when = parse_time(raw) if raw else None
+        if raw and when is None:
+            row["bad"] = row["bad"] or str(raw)
+        if when is None:
+            if since is None:
+                row["count"] += 1
+            continue
+        spans = [row["all"]]
+        if since is None or when >= since:
+            row["count"] += 1
+            spans.append(row["in"])
+        for span in spans:  # [earliest, its text, latest, its text]
+            if span[0] is None or when < span[0]:
+                span[0], span[1] = when, str(raw)
+            if span[2] is None or when > span[2]:
+                span[2], span[3] = when, str(raw)
+    if unreadable is not None:
+        unreadable.extend(path for path in blocked if path not in unreadable)
+    gone = {str(path) for path in blocked}
+    result = []
+    for (session, part), row in rows.items():
+        paths = [str(path) for s, p, path in files if (s, p) == (session, part)]
+        span = row["in"] if row["in"][0] is not None else row["all"]
+        row["first"], row["last"] = span[1], span[3]
+        if row["first"] is not None:
+            why = "" if row["in"][0] is not None else f"紀錄都在基準 {since.isoformat()} 之前，未計入"
+        elif paths and all(path in gone for path in paths):
+            why = "讀不到時間：讀不了檔案"
+        elif not row["records"]:
+            why = "讀不到時間：檔案裡沒有 JSON 紀錄（或只重複接續前的紀錄）"
+        elif row["bad"]:
+            why = f"讀不到時間：時間欄位格式讀不懂（{row['bad'][:40]}）"
+        else:
+            why = "讀不到時間：紀錄沒有 created_at／timestamp 欄位"
+        result.append({key: row[key] for key in ("session", "part", "count", "first", "last")} | {"why": why})
+    return result
+
+
+def time_table(rows: list[dict[str, Any]]) -> list[str]:
+    """The markdown table every transcript list prints."""
+    lines = ["| session | 部分 | 紀錄數 | 最早 | 最晚 | 備註 |", "|---|---|---:|---|---|---|"]
+    lines += [f"| {r['session']} | {r['part']} | {r['count']} | {r['first'] or '—'} | {r['last'] or '—'} | {r['why'] or '—'} |"
+              for r in rows]
+    return lines
 
 
 def add_source_args(parser: argparse.ArgumentParser) -> None:
@@ -390,18 +454,7 @@ def main(argv: list[str] | None = None) -> int:
         print("\n".join(unreadable_lines(unreadable)))
         print("[FAIL] 找不到逐字稿：檢查 --project、--config-dir 與 --agy-dir")
         return 1
-    counts: dict[tuple[str, str], list[Any]] = {(s, p): [0, None, None] for s, p, _ in files}
-    for session, part, record in read_records(files, since, unreadable):
-        row = counts[(session, part)]
-        row[0] += 1
-        when = record.get("timestamp") or record.get("created_at")
-        if isinstance(when, str) and when:
-            row[1] = min(row[1] or when, when)
-            row[2] = max(row[2] or when, when)
-    print("| session | 部分 | 紀錄數 | 最早 | 最晚 |")
-    print("|---|---|---:|---|---|")
-    for (session, part), (count, first, last) in counts.items():
-        print(f"| {session} | {part} | {count} | {first or '—'} | {last or '—'} |")
+    print("\n".join(time_table(session_times(files, since, unreadable))))
     for line in unreadable_lines(unreadable):
         print(line)
     return 0

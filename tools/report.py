@@ -23,6 +23,7 @@ from pathlib import Path
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from tools.cli_args import parse_or_exit
 from tools.check_spec import (
     HANDLED_RE,
     IMAGE_RE,
@@ -30,6 +31,7 @@ from tools.check_spec import (
     PROOF_FILE,
     REVIEW_FILE,
     SEVERITIES,
+    TODO_RE,
     condition_command,
     condition_id,
     first_line,
@@ -204,6 +206,11 @@ def _risk_section(spec: Path) -> str:
             for f in findings if f["等級"] == "nit"]
     if nits:
         out.append("<h3>nit（只列出，不退回）</h3>" + _table([["位置", "說明", "崗位", "處理"], *nits], spec))
+    todos = [[f["位置"], f["說明"], f["崗位"], f["處理"]]
+             for f in findings if f["等級"] == "important" and TODO_RE.match(f["處理"])]
+    if todos:
+        out.append("<h3>已知限制（收斂輪後轉待辦的 important）</h3>"
+                   + _table([["位置", "說明", "崗位", "處理"], *todos], spec))
     return "\n".join(out)
 
 
@@ -284,27 +291,19 @@ def main() -> None:
     except AttributeError:
         pass
     args = sys.argv[1:]
-    if not args or args[0] in ("-h", "--help"):
+    parsed = parse_or_exit(args, values={"--out": "檔案路徑", "--merge-commit": "合併那筆 commit"}, max_positionals=1)
+    if not args or parsed.help:
         print(__doc__.strip())
         return
-    spec = Path(args[0])
+    if not parsed.positionals:
+        print("[FAIL] 要給規格資料夾（例：python tools/report.py specs/001-demo）")
+        sys.exit(2)
+    spec = Path(parsed.positionals[0])
     if not (spec / "spec.md").is_file():
         print(f"[FAIL] 找不到 {spec / 'spec.md'}，這不是規格資料夾")
         sys.exit(1)
-    out = spec / "report.html"
-    if "--out" in args:
-        index = args.index("--out")
-        if index + 1 >= len(args):
-            print("[FAIL] --out 後面要接檔案路徑")
-            sys.exit(2)
-        out = Path(args[index + 1])
-    merge_commit = None
-    if "--merge-commit" in args:
-        index = args.index("--merge-commit")
-        if index + 1 >= len(args):
-            print("[FAIL] --merge-commit 後面要接合併那筆 commit")
-            sys.exit(2)
-        merge_commit = args[index + 1]
+    out = Path(given) if (given := parsed.value("--out")) is not None else spec / "report.html"
+    merge_commit = parsed.value("--merge-commit")
     try:
         page = build_report(spec, merge_commit)
     except ValueError as exc:  # check_spec.read_text: a spec file that is not UTF-8

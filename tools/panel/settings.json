@@ -25,6 +25,11 @@
        "en": "Opens new sessions with their own full conversation; several can run at once."
       },
       {
+       "value": "mira",
+       "zh": "在 Mira App 裡開新對話去做，側欄看得到每個對話，帳號由 Mira 自動挑；只能在本機。",
+       "en": "Opens new conversations in the Mira app, visible in its sidebar; Mira picks the account. This machine only."
+      },
+      {
        "value": "none",
        "zh": "不派工，主 session 自己從頭做到尾。",
        "en": "No dispatch; the main session does everything itself."
@@ -95,44 +100,6 @@
       "zh": "做事的 Claude session 用到這麼多 token 就自動壓縮對話，至少 100000。",
       "en": "A working Claude session compacts its conversation at this many tokens; at least 100000."
      }
-    },
-    {
-     "path": "engines.primary",
-     "kind": "choice",
-     "label": {
-      "zh": "主要引擎",
-      "en": "Primary engine"
-     },
-     "help": {
-      "zh": "主 session 用哪個 AI 引擎。",
-      "en": "Which AI engine the main session uses."
-     },
-     "options": [
-      {
-       "value": "antigravity",
-       "zh": "",
-       "en": ""
-      },
-      {
-       "value": "claude",
-       "zh": "",
-       "en": ""
-      }
-     ],
-     "nohelp": true
-    },
-    {
-     "path": "engines.workers",
-     "kind": "list",
-     "label": {
-      "zh": "可派的引擎",
-      "en": "Worker engines"
-     },
-     "help": {
-      "zh": "子 session 可以用哪些引擎；一行一個，名稱對應 engines/ 裡的檔名。",
-      "en": "Engines sub-sessions may use; one per line, named after the files in engines/."
-     },
-     "advanced": true
     }
    ]
   },
@@ -1358,6 +1325,7 @@
    "en": "Outside",
    "rules": [
     "publish",
+    "direct_merge",
     "outbound_write"
    ]
   }
@@ -1416,6 +1384,12 @@
    "Publishing: npm publish, gh release, docker push and so on.",
    "對外發布",
    "publishing"
+  ],
+  "direct_merge": [
+   "直接打 gh pr merge 合併 PR，會跳過「有沒有審過、CI 有沒有過」的檢查。",
+   "Merging a PR with gh pr merge, which skips the checks for review and CI.",
+   "直接合併 PR",
+   "merging a PR directly"
   ],
   "outbound_write": [
    "其他把資料送出本機的動作：gh 留言、開 PR、curl 送資料等。",

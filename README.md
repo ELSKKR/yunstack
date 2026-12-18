@@ -147,7 +147,7 @@ git clone https://github.com/ELSKKR/yunstack.git ~/tools/yunstack
 | Skill 與零件 | `skills/yun-help/SKILL.md`、`modules/README.md` | 16 個 Skill 流程地圖與 9 個可替換零件 |
 | Preset 套餐 | `presets/personal-app.yaml`、`presets/prototype.yaml`、`presets/research.yaml` | 6 套內建工作流設定範本（含 `presets/beta/`） |
 | 崗位範本 | `templates/roles/dual-claude-agy.yaml`、`templates/roles/single-claude.yaml`、`templates/roles/single-antigravity.yaml` | 雙引擎與單引擎 `.yunstack/roles.yaml` 預設範本 |
-| 平台與引擎 | `platforms/README.md`、`engines/claude.yaml`、`engines/antigravity.yaml` | 派工平台（`herdr` / `subagent` / `none`）與可插拔引擎定義 |
+| 平台與引擎 | `platforms/README.md`、`engines/claude.yaml`、`engines/antigravity.yaml` | 派工平台（`herdr` / `mira` / `subagent` / `none`）與可插拔引擎定義 |
 | 靜態分析 | `analyzers/README.md`、`analyzers/sonarcloud.yaml` | 可選靜態分析工具轉接定義 |
 | 驗證與沙盒 | `templates/verification/README.md`、`templates/ci/README.md`、`templates/sandboxes/worktree/README.md` | Stop / Safety Hook 接線、三階段 CI 與測試沙盒範本 |
 | 核心工具 | `tools/doctor.py`、`tools/check_spec.py`、`tools/lint_context.py`、`tools/settings_panel.py` | 健檢、規格兩階段把關、脈絡衛生檢查、設定面板 |

@@ -3,6 +3,7 @@ workflows and the step script itself, which needs bash."""
 
 import unittest
 
+from tests.cli_bad_inputs import assert_bad_inputs, bad_cases, run_tool
 from tests.test_ci_templates import FAST, config
 from tools.ci_render import render
 from tools.workflow_config import parse_yaml_text
@@ -44,6 +45,17 @@ class TestAllowSmallFixValidated(unittest.TestCase):
             cfg = load_preset("personal-app")
             cfg["cicd"]["quality_gate"]["allow_small_fix_without_spec"] = good
             self.assertEqual(validate_config(cfg), [])
+
+
+class TestCommandLine(unittest.TestCase):
+    def test_bad_command_lines_exit_2_without_writing(self):
+        assert_bad_inputs(self, "ci_render.py", [
+            (["--no-such-flag"], "--no-such-flag"), (["-x"], "-x"), (["a", "b"], "b"), (["--help=1"], "--help")])
+
+    def test_help_prints_the_usage(self):
+        result = run_tool("ci_render.py", "-h")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertTrue(result.stdout.startswith("Render the project's GitHub Actions workflows"), result.stdout)
 
 
 if __name__ == "__main__":

@@ -1,7 +1,10 @@
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
+from tests.cli_bad_inputs import assert_bad_inputs, bad_cases, run_tool
 from tools.doctor import run_doctor
 
 
@@ -47,6 +50,252 @@ class TestDoctor(unittest.TestCase):
             report = run_doctor(project_root=Path(tmp), level=1, runner=fake)
             ai_checks = [c for c in report["checks"] if c["id"] == "ai-cli"]
             self.assertEqual(ai_checks[0]["status"], "FAIL")
+
+
+class TestMiraPlatform(unittest.TestCase):
+    """runtime.platform: mira checks the Mira CLI and host instead of Herdr."""
+
+    AGENTS = '{"agents": [{"id": "claude", "installed": true}, {"id": "antigravity", "installed": false}]}'
+
+    def _report(self, mira=(0, AGENTS, ""), platform="mira", level=2, env=None, find_cli=lambda: "mirasim"):
+        calls = []
+
+        def runner(cmd):
+            calls.append(cmd)
+            if "ui-cli" in cmd:
+                if isinstance(mira, Exception):
+                    raise mira
+                return mira
+            return (0, "ok 1.0", "") if cmd[0] in ("git", "claude", "agy") else (127, "", "not found")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".yunstack").mkdir()
+            (root / ".yunstack" / "workflow.yaml").write_text(
+                f"preset: prototype\nruntime:\n  platform: {platform}\n", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"MIRASIM_HOST_PORT": "4970"} if env is None else env):
+                if env == {}:
+                    os.environ.pop("MIRASIM_HOST_PORT", None)
+                from tools import platform_mira
+                with mock.patch("tools.platform_mira.find_cli", find_cli or platform_mira.find_cli):
+                    report = run_doctor(project_root=root, level=level, runner=runner, herdr_app_detector=lambda: None,
+                                        home=root)
+        return {c["id"]: c for c in report["checks"]}, calls
+
+    def test_ready_mira_is_ok_and_herdr_is_not_required(self):
+        for level in (1, 2):
+            with self.subTest(level=level):
+                checks, _ = self._report(level=level)
+                self.assertEqual(checks["mira"]["status"], "OK", checks["mira"])
+                self.assertIn("claude", checks["mira"]["summary"])
+                self.assertFalse([i for i in checks if i.startswith("herdr")])
+
+    def test_missing_or_unreadable_mira_fails(self):
+        for answer in ((127, "", "not found"), (1, "", "no host"), (0, "oops", ""), (0, "[]", ""), (0, '{"agents": null}', ""),
+                       (0, '{"agents": ["claude"]}', ""), (0, '{"agents": [{"id": 3, "installed": true}]}', ""),
+                       (0, '{"agents": [{"id": "claude", "installed": "yes"}]}', ""), OSError("not executable")):
+            with self.subTest(answer=answer):
+                checks, _ = self._report(mira=answer)
+                self.assertEqual(checks["mira"]["status"], "FAIL")
+                self.assertTrue(checks["mira"]["fix"])
+
+    def test_outside_a_mira_conversation_warns_without_starting_a_private_server(self):
+        checks, calls = self._report(env={})
+        self.assertEqual(checks["mira"]["status"], "WARN")
+        self.assertIn("MIRASIM_HOST_PORT", checks["mira"]["summary"])
+        self.assertFalse([c for c in calls if "ui-cli" in c])
+
+    def test_named_cli_that_does_not_exist_fails_like_the_platform_actions_do(self):
+        """MIRASIM_CLI pointing nowhere must not be answered by another CLI on PATH."""
+        checks, calls = self._report(env={"MIRASIM_HOST_PORT": "4970", "MIRASIM_CLI": "/nope/mirasim"}, find_cli=None)
+        self.assertEqual(checks["mira"]["status"], "FAIL", checks["mira"])
+        self.assertIn("/nope/mirasim", checks["mira"]["summary"])
+        self.assertIn("MIRASIM_CLI", checks["mira"]["summary"])
+        self.assertFalse([c for c in calls if "ui-cli" in c])
+
+    def test_answers_of_the_wrong_type_fail_without_a_crash(self):
+        for out in (None, "", "null", "[]", '{"agents": {}}', '{"agents": [{"id": "", "installed": true}]}'):
+            with self.subTest(out=out):
+                checks, _ = self._report(mira=(0, out, ""))
+                self.assertEqual(checks["mira"]["status"], "FAIL", checks["mira"])
+
+    def test_other_platforms_never_call_mira(self):
+        for platform in ("herdr", "subagent", "none"):
+            with self.subTest(platform=platform):
+                checks, calls = self._report(platform=platform)
+                self.assertNotIn("mira", checks)
+                self.assertIn("herdr-cli", checks)
+                self.assertFalse([c for c in calls if "ui-cli" in c])
+
+
+ROLES = """roles:
+  coordinator:
+    engine: claude
+    model: opus
+    effort: high
+  implementer:
+    - engine: claude
+      model: sonnet
+      effort: medium
+  reviewer_bugs:
+    engine: antigravity
+    model: neon
+    effort: high
+"""
+
+
+def opus_and_sonnet(opus=400000, sonnet=400000, top=None, plugins=None):
+    data = {"modelSettings": {"claude-opus-5-5": {"autoCompactWindow": opus}, "claude-opus-5": {"autoCompactWindow": "auto"},
+                              "claude-opus-4-8": {"autoCompactWindow": 1}, "claude-sonnet-5-5": {"autoCompactWindow": sonnet}}}
+    if top is not None:
+        data["autoCompactWindow"] = top
+    if plugins is not None:
+        data["enabledPlugins"] = plugins
+    return data
+
+
+class TestMiraAccountSettings(unittest.TestCase):
+    """runtime.platform: mira compares each Mira claude account's own settings.json, read only."""
+
+    def run_doctor(self, accounts, platform="mira", roles=ROLES, project_settings=None, extra=None):
+        """accounts: {name: dict (written as JSON) | str (written as is) | None (folder without settings.json)}."""
+        import hashlib
+        import json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root, home = Path(tmp) / "proj", Path(tmp) / "home"
+            (root / ".yunstack").mkdir(parents=True)
+            (root / ".yunstack" / "workflow.yaml").write_text(
+                f"preset: prototype\nruntime:\n  platform: {platform}\n  autocompact_tokens: 400000\n", encoding="utf-8")
+            if roles is not None:
+                (root / ".yunstack" / "roles.yaml").write_text(roles, encoding="utf-8")
+            for name, text in (project_settings or {}).items():
+                (root / ".claude").mkdir(exist_ok=True)
+                (root / ".claude" / name).write_text(json.dumps(text), encoding="utf-8")
+            base = home / ".mirasim" / "agent-accounts"
+            for name, data in accounts.items():
+                folder = base / "claude" / name
+                folder.mkdir(parents=True)
+                (folder / ".credentials.json").write_text('{"token": "secret"}', encoding="utf-8")
+                if data is not None:
+                    (folder / "settings.json").write_text(data if isinstance(data, str) else json.dumps(data), encoding="utf-8")
+            agy = base / "antigravity" / "agy-1"
+            agy.mkdir(parents=True)
+            (agy / "settings.json").write_text('{"autoCompactWindow": 5}', encoding="utf-8")
+            for rel, text in (extra or {}).items():
+                (home / rel).parent.mkdir(parents=True, exist_ok=True)
+                (home / rel).write_text(text, encoding="utf-8")
+
+            def digest():
+                return {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(home.rglob("*")) if p.is_file()}
+
+            before = digest()
+            opened = []
+            real_read_text, real_open = Path.read_text, Path.open
+
+            def read_text(path, *a, **k):
+                opened.append(Path(path).name)
+                return real_read_text(path, *a, **k)
+
+            def open_(path, *a, **k):
+                opened.append(Path(path).name)
+                return real_open(path, *a, **k)
+
+            def runner(cmd):
+                if cmd[:3] == ["claude", "plugin", "list"]:
+                    return (1, "", "no")
+                if "ui-cli" in cmd:
+                    return (0, '{"agents": [{"id": "claude", "installed": true}]}', "")
+                return (0, "ok 1.0", "") if cmd[0] in ("git", "claude") else (127, "", "not found")
+
+            with mock.patch.dict(os.environ, {"MIRASIM_HOST_PORT": "4970"}), \
+                    mock.patch("tools.platform_mira.find_cli", lambda *a, **k: "mirasim"), \
+                    mock.patch.object(Path, "read_text", read_text), mock.patch.object(Path, "open", open_):
+                report = run_doctor(project_root=root, level=1, runner=runner, herdr_app_detector=lambda: None, home=home)
+            self.assertEqual(digest(), before, "doctor must not change any account file")
+            self.assertNotIn(".credentials.json", opened)
+        return {c["id"]: c for c in report["checks"]}
+
+    def test_every_account_matching_is_ok(self):
+        checks = self.run_doctor({"claude-a": opus_and_sonnet(), "claude-b": opus_and_sonnet()})
+        self.assertEqual(checks["mira-compact"]["status"], "OK", checks["mira-compact"])
+        self.assertIn("2", checks["mira-compact"]["summary"])
+
+    def test_top_level_window_is_read_when_the_model_has_none(self):
+        checks = self.run_doctor({"claude-a": {"autoCompactWindow": 400000}})
+        self.assertEqual(checks["mira-compact"]["status"], "OK", checks["mira-compact"])
+
+    def test_a_full_model_name_in_roles_is_matched_exactly(self):
+        roles = "roles:\n  coordinator:\n    engine: claude\n    model: claude-opus-5\n    effort: high\n"
+        checks = self.run_doctor({"claude-a": opus_and_sonnet()}, roles=roles)
+        self.assertEqual(checks["mira-compact"]["status"], "WARN", checks["mira-compact"])
+        self.assertIn("claude-opus-5", checks["mira-compact"]["summary"])
+
+    def test_a_different_or_missing_window_warns_with_account_model_and_both_values(self):
+        checks = self.run_doctor({"claude-a": opus_and_sonnet(), "claude-b": opus_and_sonnet(sonnet="auto")})
+        item = checks["mira-compact"]
+        self.assertEqual(item["status"], "WARN", item)
+        for word in ("claude-b", "sonnet", "auto", "400000"):
+            self.assertIn(word, item["summary"])
+        self.assertNotIn("claude-a", item["summary"])
+        self.assertTrue(item["fix"])
+        checks = self.run_doctor({"claude-a": {"modelSettings": {}}})
+        self.assertEqual(checks["mira-compact"]["status"], "WARN")
+        self.assertIn("claude-a", checks["mira-compact"]["summary"])
+
+    def test_a_broken_or_missing_settings_file_warns_for_that_account_only(self):
+        for broken in ("{oops", None, "[]", '{"modelSettings": []}', '{"modelSettings": {"claude-opus-5-5": 3}}'):
+            with self.subTest(broken=broken):
+                checks = self.run_doctor({"claude-a": opus_and_sonnet(), "claude-bad": broken})
+                self.assertEqual(checks["mira-compact"]["status"], "WARN", checks["mira-compact"])
+                self.assertIn("claude-bad", checks["mira-compact"]["summary"])
+                self.assertNotIn("claude-a", checks["mira-compact"]["summary"])
+                self.assertIn("mira-plugin", checks)
+                self.assertIn("mira", checks)
+
+    def test_a_broken_roles_file_falls_back_to_the_top_level_window_without_a_crash(self):
+        for roles in ("roles: x\n", "roles:\n  a:\n    - 1\n    - s\n", "nothing: here\n", None):
+            with self.subTest(roles=roles):
+                checks = self.run_doctor({"claude-a": {"autoCompactWindow": 400000}}, roles=roles)
+                self.assertEqual(checks["mira-compact"]["status"], "OK", checks["mira-compact"])
+
+    def test_no_account_folder_warns(self):
+        checks = self.run_doctor({})
+        self.assertEqual(checks["mira-compact"]["status"], "WARN")
+        self.assertEqual(checks["mira-plugin"]["status"], "WARN")
+        self.assertIn(".mirasim", checks["mira-compact"]["summary"])
+
+    def test_plugin_enabled_in_the_project_or_in_every_account(self):
+        on = {"yunstack@yunstack": True}
+        for case, kwargs in (
+                ("project settings", {"project_settings": {"settings.json": {"enabledPlugins": on}}}),
+                ("project local settings", {"project_settings": {"settings.local.json": {"enabledPlugins": on}}})):
+            with self.subTest(case):
+                checks = self.run_doctor({"claude-a": opus_and_sonnet()}, **kwargs)
+                self.assertEqual(checks["mira-plugin"]["status"], "OK", checks["mira-plugin"])
+        checks = self.run_doctor({"claude-a": opus_and_sonnet(plugins=on), "claude-b": opus_and_sonnet(plugins=on)})
+        self.assertEqual(checks["mira-plugin"]["status"], "OK", checks["mira-plugin"])
+
+    def test_plugin_missing_in_some_account_warns_and_names_it(self):
+        checks = self.run_doctor({"claude-a": opus_and_sonnet(plugins={"yunstack@yunstack": True}),
+                                  "claude-b": opus_and_sonnet(plugins={"yunstack@yunstack": False, "other@x": True})},
+                                 project_settings={"settings.json": {"enabledPlugins": {"yunstack@yunstack": False}}})
+        item = checks["mira-plugin"]
+        self.assertEqual(item["status"], "WARN", item)
+        self.assertIn("claude-b", item["summary"])
+        self.assertNotIn("claude-a", item["summary"])
+        self.assertTrue(item["fix"])
+
+    def test_the_user_level_install_record_alone_is_not_ok_on_mira(self):
+        record = {".claude/plugins/installed_plugins.json": '{"plugins": {"yunstack@yunstack": []}}'}
+        checks = self.run_doctor({"claude-a": opus_and_sonnet()}, extra=record)
+        self.assertEqual(checks["mira-plugin"]["status"], "WARN")
+        self.assertNotEqual(checks.get("skill-claude", {}).get("status"), "OK", checks.get("skill-claude"))
+
+    def test_other_platforms_have_neither_check(self):
+        checks = self.run_doctor({"claude-a": opus_and_sonnet(opus="auto")}, platform="herdr")
+        self.assertNotIn("mira-compact", checks)
+        self.assertNotIn("mira-plugin", checks)
 
 
 class TestVerificationWiring(unittest.TestCase):
@@ -99,7 +348,7 @@ class TestVerificationWiring(unittest.TestCase):
     def test_all_safety_rules_off_skips_safety_check(self):
         rules = "".join(f"    {r}: off\n" for r in (
             "push_main", "push_blocked_branch", "push_blocked_remote", "push_other", "force_push_protected",
-            "delete_branch", "destructive_rm", "protected_paths", "publish", "outbound_write"))
+            "delete_branch", "destructive_rm", "protected_paths", "publish", "outbound_write", "direct_merge"))
         self.assertNotIn("safety-hook", self._report("  checks: []\nsafety_hooks:\n  rules:\n" + rules))
 
     def test_old_switches_off_still_need_the_hook_for_sleep(self):
@@ -112,8 +361,6 @@ class TestVerificationWiring(unittest.TestCase):
         self.assertEqual(self._report(off)["safety-hook"], "WARN")
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 class TestNoStaleTemplateHint(unittest.TestCase):
@@ -325,3 +572,27 @@ class TestSkillPluginLoadCheck(unittest.TestCase):
             ok_by_id = {c["id"]: c for c in ok_report["checks"]}
             self.assertEqual(ok_by_id["skill-claude"]["status"], "OK")
             self.assertEqual(ok_by_id["skill-antigravity"]["status"], "OK")
+
+
+class TestCompactWindowNullFallsBack(unittest.TestCase):
+    def test_model_null_uses_top_level(self):
+        from tools.doctor import _compact_window
+        value, where, _ = _compact_window(
+            {"modelSettings": {"claude-opus-5-5": {"autoCompactWindow": None}}, "autoCompactWindow": 400000}, "opus")
+        self.assertEqual((value, where), (400000, "頂層"))
+
+
+class TestCommandLine(unittest.TestCase):
+    def test_bad_command_lines_exit_2_without_diagnosing(self):
+        cases = bad_cases(("--level", "--project"), "--json", switches=("--json",))
+        cases += [(["--level", "4"], "--level"), (["--level=x"], "--level"), (["extra"], "extra")]
+        assert_bad_inputs(self, "doctor.py", cases)
+
+    def test_help_prints_the_usage(self):
+        result = run_tool("doctor.py", "--help")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertTrue(result.stdout.startswith("Cross-platform environment diagnostics"), result.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

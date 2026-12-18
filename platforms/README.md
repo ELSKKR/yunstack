@@ -5,13 +5,15 @@
 | 平台 | 幫手 | 說明 |
 |---|---|---|
 | `herdr` | 子 session（終端機分頁） | [herdr.md](herdr.md) |
+| `mira` | Mira App 裡的對話 | [mira.md](mira.md) |
 | `subagent` | 子代理（同一個對話裡） | [subagent.md](subagent.md) |
 | `none` | 沒有，主 session 自己做 | [none.md](none.md) |
 
 - herdr 要另外裝，但子 session 能跑 claude 以外的引擎，也能換帳號（`extras/multi-account/`）。
+- mira 要裝 Mira App，並在 Mira 對話裡執行；能派多種引擎，帳號由 Mira 自動挑，只能在本機。
 - subagent 不用另外裝，只派得出 claude；子代理做完時，結果自動交回主 session。
 - none 不派工：派工與原生多代理功能重疊，因此支援關閉；同時只做一份規格，比較慢但最省。
-- 多帳號不是平台的值：專案有 `.yunstack/accounts.local.yaml` 才啟用。
+- 多帳號不是平台的值：herdr 要專案有 `.yunstack/accounts.local.yaml` 才啟用；mira 用它自己的帳號清單。
 
 ## 7 個動作
 
@@ -25,11 +27,11 @@
 | archive | 封存不刪 |
 | rotate | 主 session 換手 |
 
-每個平台檔寫這 7 個動作在那個平台怎麼做，以及那個平台才有的坑。
+每個平台檔寫這 7 個動作在那個平台怎麼做，以及那個平台才有的坑。另外可用 `python tools/platform_ctl.py capabilities [--json] [--check <能力>]` 查詢目前平台的能力與退路；Skill 一律只看 `<平台> <動作>` 的統一輸出與結束碼，不寫任何特定平台名稱或平台 CLI。
 
 ## 加新平台
 
 1. 新增 `platforms/<名稱>.md`：寫 7 個動作怎麼對應、有哪些坑。
-2. `tools/platform_ctl.py` 每個 `plan_*` 加這個平台的分支，坑寫進程式並補測試。
-3. `tools/workflow_config.py` 的 `ALLOWED_RUNTIME_PLATFORMS` 加入新值；`doctor.py` 有平台專屬檢查時一起加。
+2. `tools/platform_ctl.py` 每個 `plan_*` 與 `PLATFORM_CAPABILITIES` 加這個平台的分支與能力表，坑寫進程式並補測試。
+3. `tools/workflow_config.py` 的 `ALLOWED_RUNTIME_PLATFORMS` 加入新值；若有新的平台 CLI 名稱，加入 `tools/lint_context.py` 的 `KNOWN_PLATFORM_CLIS`；`doctor.py` 有平台專屬檢查時一起加。
 4. 本檔的平台表加一列。Skill、零件、其他工具都不動。

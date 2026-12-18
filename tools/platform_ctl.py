@@ -2,6 +2,7 @@
 
 Platforms (`runtime.platform` in workflow.yaml):
 - herdr: builds `hc` commands and runs them (or prints them with --dry-run).
+- mira: opens Mira conversations through `mirasim ui-cli` (tools/platform_mira.py); this machine only.
 - subagent: only the AI in the conversation can call the Agent tool, so every action prints
  what the main session should do instead.
 - none: no helpers at all; the main session does the work itself. Every helper action fails
@@ -13,7 +14,7 @@ Each action is first turned into a plan: a list of ("run", argv) and ("note", te
 `execute` runs or prints the plan; tests inspect plans and inject a fake runner, never `hc`.
 
 Usage:
- python tools/platform_ctl.py [--project DIR] [--platform herdr|subagent|none] [--dry-run] <action>...
+ python tools/platform_ctl.py [--project DIR] [--platform herdr|mira|subagent|none] [--dry-run] <action>...
  spawn --role <崗位> --task <任務單> --worktree <資料夾> [--needs hooks|context_usage|display] [--on <機器>] [--name <名稱>] [--index N]
  wait_any --bg [--timeout <秒>] # herdr 一律背景執行
  read <位址> [--lines N]
@@ -21,7 +22,9 @@ Usage:
  broadcast <文字> # 送給 state.json 裡全部進行中子 session
  archive <位址> # 停機保留，不刪
  rotate [--handoff HANDOFF.md] # 起新主 session
- takeover <位址> # 新主回「已接管」了沒；結束碼 0 才可退出舊主
+ takeover # 新主在自己的分頁執行：回報已接管
+ takeover <位址> [--timeout 秒] # 舊主執行：新主回報接管了沒（有 --timeout 就等到它回報）；結束碼 0 才可退出舊主
+ capabilities [--json] [--check <能力>] # 查詢目前平台支援的能力與退路
  exec [--timeout 秒] [--on 機器] -- <指令...> # herdr 輔助：超過 600 秒改用 hc run --bg
 """
 from __future__ import annotations
@@ -43,8 +46,9 @@ from typing import Any, Callable, TextIO
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from tools import platform_mira
 from tools.git_cmd import main_repo as _main_repo, run_git, state_path
-from tools.state_ctl import read_timeline_events, record_timeline_event, validate_state
+from tools.state_ctl import dispatch_handoff_warnings, read_timeline_events, record_timeline_event, validate_state
 from tools.workflow_config import (
     ALLOWED_RUNTIME_PLATFORMS,
     ENGINES_DIR,
@@ -63,28 +67,106 @@ OPTIONAL_ENGINE_KEYS = ("trust_file", "autocompact_flag", "models", "model_name"
 TRUST_LIST_KEY = "trustedWorkspaces"  # agy's key in its settings.json (exact paths, no parent match)
 UNVERIFIED = "未驗證"
 TAKEOVER_WORD = "已接管"
+TAKEOVER_LABEL = "takeover=1"  # set by the new coordinator: text it prints mid-turn may be folded off the screen
 DEFAULT_DONE_MARKER = "== 任務完成 =="
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 NO_PLATFORM = "none"  # runtime.platform: none
-NO_PLATFORM_OK = ("rotate", "takeover", "exec")  # actions that need no helper
+MIRA_LOCAL_ONLY = "mira 平台只在本機派工，不支援跨機器（--on）：跨機器請改用 herdr"
+NO_PLATFORM_OK = ("rotate", "takeover", "exec", "capabilities")  # actions that need no helper
+NO_HELPER_MSG = (
+    "沒開幫手，請主 session 自己做（runtime.platform 為 none，不派工，說明見 platforms/none.md；"
+    "要派工請在設定改成支援派工的平台）"
+)
+PLATFORM_CAPABILITIES: dict[str, dict[str, bool]] = {
+    "herdr": {
+        "helpers": True,
+        "auto_register_sessions": True,
+        "auto_rotate": True,
+        "multi_account": True,
+        "multi_engine": True,
+        "worktree_hooks": True,
+        "auth_triage": True,
+        "remote_machines": True,
+    },
+    "mira": {
+        "helpers": True,
+        "auto_register_sessions": True,
+        "auto_rotate": True,
+        "multi_account": False,  # this means accounts.local.yaml, not read here: Mira's own "auto" picks the account
+        "multi_engine": True,
+        "worktree_hooks": True,
+        "auth_triage": False,
+        "remote_machines": False,
+    },
+    "subagent": {
+        "helpers": True,
+        "auto_register_sessions": False,
+        "auto_rotate": False,
+        "multi_account": False,
+        "multi_engine": False,
+        "worktree_hooks": False,
+        "auth_triage": False,
+        "remote_machines": False,
+    },
+    "none": {
+        "helpers": False,
+        "auto_register_sessions": False,
+        "auto_rotate": False,
+        "multi_account": False,
+        "multi_engine": False,
+        "worktree_hooks": False,
+        "auth_triage": False,
+        "remote_machines": False,
+    },
+}
+CAPABILITY_LABELS: dict[str, str] = {
+    "helpers": "派工幫手",
+    "auto_register_sessions": "自動登記 sessions",
+    "auto_rotate": "自動起新主換手",
+    "multi_account": "多帳號派工",
+    "multi_engine": "多引擎派工",
+    "worktree_hooks": "獨立工作區 hook",
+    "auth_triage": "認證阻塞誤報處置",
+    "remote_machines": "遠端機器派工",
+}
+CAPABILITY_FALLBACKS: dict[str, str] = {
+    "helpers": "沒開幫手，請主 session 自己做",
+    "auto_register_sessions": "沒登記請手動寫進 .yunstack/state.json 的 sessions",
+    "auto_rotate": "無法起新主，請使用者轉告",
+    "multi_account": "須改用支援多帳號的平台才有效（支援清單見 platforms/README.md）",
+    "multi_engine": "只支援預設引擎，跨引擎須改用支援多引擎的平台",
+    "worktree_hooks": "改用交回後逐字稿檢查",
+    "auth_triage": "此平台不會產生認證阻塞通知，不用處置",
+    "remote_machines": "僅支援本機執行",
+}
+
+
+def platform_capabilities(platform: str) -> dict[str, Any]:
+    """Return structured capability flags for a registered runtime.platform."""
+    if not isinstance(platform, str) or platform not in PLATFORM_CAPABILITIES:
+        allowed = ", ".join(sorted(PLATFORM_CAPABILITIES))
+        raise PlatformError(f"不認得的平台 {platform!r}（可用：{allowed}）")
+    return {"platform": platform, "doc": f"platforms/{platform}.md", **PLATFORM_CAPABILITIES[platform]}
+
+
+def _require_helper_platform(platform: str) -> None:
+    cap = platform_capabilities(platform)
+    if not cap["helpers"]:
+        raise PlatformError(NO_HELPER_MSG)
+
+
+def format_capabilities(cap: dict[str, Any]) -> str:
+    lines = [f"平台：{cap['platform']}（說明：{cap['doc']}）"]
+    for key, label in CAPABILITY_LABELS.items():
+        if cap[key]:
+            lines.append(f"- {label}（{key}）：支援")
+        else:
+            lines.append(f"- {label}（{key}）：不支援（{CAPABILITY_FALLBACKS[key]}）")
+    return "\n".join(lines)
 GIT_BASH_DRIVE_RE = re.compile(r"[A-Za-z]:/")  # what Git Bash turns `/c` into
 ACCOUNTS_CONFIG = Path(".yunstack") / "accounts.local.yaml"
 MULTI_ACCOUNT = Path(__file__).resolve().parent.parent / "extras" / "multi-account" / "multi_account.py"
 
-
-def _is_word_char(char: str) -> bool:
-    return (char.isascii() and char.isalnum()) or "\u4e00" <= char <= "\u9fff"
-
-
-def _strip_edge_symbols(text: str) -> str:
-    """Drop engine UI symbols around a reply line (e.g. `● 已接管`); a loop, not a regex, to avoid backtracking."""
-    start = 0
-    end = len(text)
-    while start < end and not _is_word_char(text[start]):
-        start += 1
-    while end > start and not _is_word_char(text[end - 1]):
-        end -= 1
-    return text[start:end]
 
 Step = tuple[str, Any]
 Runner = Callable[..., tuple[int, str, str]]
@@ -178,6 +260,11 @@ def _task_prompt(task: str, platform: str, done_marker: str | None = None) -> st
             f"全部做完後最後單獨印一行：{marker}。"
             "主 session 會用 hc 讀你的畫面；不要用 Claude 內建傳訊或其他方式找主 session。"
         )
+    if platform == "mira":
+        prompt += (
+            f"沒做完前不要結束這一輪；全部做完後，最後一則回覆的結尾單獨印一行：{marker}。"
+            "主 session 會自己來讀你的回覆，不用另外傳訊。"
+        )
     return prompt
 
 
@@ -246,6 +333,7 @@ def plan_spawn(platform: str, role_name: str, role: dict[str, Any], engine: dict
                done_marker: str | None = None) -> list[Step]:
     """main_repo: the main repository when `worktree` is a linked git worktree (main_repo()); an engine with a
  trust_file trusts it too, so it reads the main repo's .git (the diff) without asking."""
+    _require_helper_platform(platform)
     needs = list(needs)
     if name is not None:
         validate_session_name(name)
@@ -257,7 +345,20 @@ def plan_spawn(platform: str, role_name: str, role: dict[str, Any], engine: dict
                 f"subagent 平台只能派 claude 引擎；{role_name} 設的是 {engine['name']}：改 roles.yaml 或改用 herdr"
             )
         return [("note", f"用 Agent 工具派 {role_name}：model={role['model']}、effort={role['effort']}、"
-                         f"run_in_background=true；prompt 寫「先到 {worktree} 工作。{prompt}」")]
+                         f"run_in_background=true；prompt 寫「先到 {worktree} 工作。{prompt}」；"
+                         "沒登記請手動寫進 .yunstack/state.json 的 sessions")]
+    linked_note = [(
+        "note",
+        "偵測到 antigravity 跑在 linked worktree：建議改用獨立完整複本（sandbox_worktree.py create <名> --engine antigravity）"
+        "讓 agy 自行 git commit（git、hc、gh 被沙盒拒時只對該指令用 BypassSandbox 重跑）；若續用 linked worktree，交件後由主 session 在主機代為 commit。",
+    )] if main_repo and engine["name"] == "antigravity" else []
+    if platform == "mira":
+        if on is not None:
+            raise PlatformError(MIRA_LOCAL_ONLY)
+        steps = [("run", _mira_open(role, engine, str(Path(worktree).resolve()), prompt))]
+        if warn := hook_warning(engine, role_name):
+            steps.append(("note", warn))
+        return steps + linked_note
     argv = engine_argv(engine, role["model"], role["effort"], prompt, autocompact_tokens)
     labels = (f"role={role_name}",)
     steps: list[Step] = []
@@ -294,25 +395,35 @@ def plan_spawn(platform: str, role_name: str, role: dict[str, Any], engine: dict
     steps.append(("run", _herdr_run(name or _terminal_name(role_name, task), run_cwd, effective_on, argv, labels)))
     if warn := hook_warning(engine, role_name):
         steps.append(("note", warn))
-    if main_repo and engine["name"] == "antigravity":
-        steps.append((
-            "note",
-            "偵測到 antigravity 跑在 linked worktree：建議改用獨立完整複本（sandbox_worktree.py create <名> --engine antigravity）"
-            "讓 agy 自行 git commit（git、hc、gh 被沙盒拒時只對該指令用 BypassSandbox 重跑）；若續用 linked worktree，交件後由主 session 在主機代為 commit。",
-        ))
+    steps += linked_note
     if "display" in needs and not effective_on:
         steps.append(("note", "這份工作要畫面：目前機器若是無頭機器，改加 --on <有畫面的機器> 重派"))
     return steps
 
 
+def _mira_open(role: dict[str, Any], engine: dict[str, Any], cwd: str, prompt: str, visible: bool = False) -> list[str]:
+    """Mira takes the effort separately, so an agy model name loses its effort suffix."""
+    model, effort = role["model"], role["effort"]
+    template = engine.get("model_name") or ""
+    if model in engine.get("models", {}) and template:
+        model = template.replace("{model}", model).replace("-{effort}", "").replace("{effort}", "")
+    elif template.endswith("-{effort}"):
+        model = model.removesuffix(f"-{effort}")
+    return platform_mira.open_argv(engine["name"], model, effort, cwd, prompt, visible)
+
+
 def plan_wait_any(platform: str, background: bool, timeout: int | None = None) -> list[Step]:
+    _require_helper_platform(platform)
     if platform == "subagent":
         return [("note", "子代理在背景跑完會自動通知主 session，不用等也不用輪詢；被叫醒時照 state.json 的 sessions 巡檢全部")]
     if not background:
         raise PlatformError(
-            "hc wait 要背景執行才叫得醒主 session：在 Claude Code 用 run_in_background 跑 "
+            "等待要背景執行才叫得醒主 session："
+            "在 Claude Code 用 run_in_background 跑 "
             "`python tools/platform_ctl.py wait_any --bg`"
         )
+    if platform == "mira":
+        return [("note", "每 10 秒看一次 state.json 的每個子對話，有任一個新結算就回報")]
     argv = ["hc", "wait", "--children", "any"]
     if timeout:
         argv += ["--timeout", str(timeout)]
@@ -706,8 +817,11 @@ def list_herdr_machines(runner: Runner | None = None) -> tuple[int, list[str], s
 
 
 def plan_read(platform: str, address: str, lines: int = 200) -> list[Step]:
+    _require_helper_platform(platform)
     if platform == "subagent":
         return [("note", f"讀子代理 {address} 的最終回傳（背景完成通知裡的結果）；子代理沒有畫面可讀")]
+    if platform == "mira":
+        return [("run", platform_mira.row_argv(address)), ("run", platform_mira.history_argv(address))]
     return [("run", ["hc", "read", address, "--lines", str(lines)])]
 
 
@@ -818,34 +932,53 @@ def _capture_remote_address(outputs: list[str], machine: str | None) -> str | No
 
 
 def plan_send(platform: str, address: str, text: str) -> list[Step]:
+    _require_helper_platform(platform)
     if platform == "subagent":
         return [("note", f"子代理收不到訊息：重派一個新子代理接 {address} 的工作，prompt 附原任務單與這段話：{text}")]
+    if platform == "mira":
+        return [("run", platform_mira.row_argv(address)), ("run", platform_mira.send_argv(address, text))]
     return [("run", ["hc", "send", address, text])]
 
 
 def plan_broadcast(platform: str, addresses: list[str], text: str) -> list[Step]:
+    _require_helper_platform(platform)
     if platform == "subagent":
         return [("note", "子代理收不到訊息：模式已寫在 .yunstack/state.json，之後派的子代理會照它；進行中的跑完再處理")]
     if not addresses:
         return [("note", "state.json 沒有進行中子 session，不用通知")]
+    if platform == "mira":
+        return [step for address in addresses for step in plan_send(platform, address, text)]
     return [("run", ["hc", "send", address, text]) for address in addresses]
 
 
 def plan_archive(platform: str, address: str) -> list[Step]:
+    _require_helper_platform(platform)
     if platform == "subagent":
         return [("note", f"子代理 {address} 的紀錄留在對話裡，不用動作；把它從 state.json 的 sessions 移除")]
+    if platform == "mira":
+        return [("run", platform_mira.stop_argv(address)), ("run", platform_mira.archive_argv(address))]
     # Stop and keep, never `hc rm`: the user must still be able to read it.
     return [("run", ["hc", "label", address, "archived=1"]), ("run", ["hc", "kill", address])]
 
 
 def plan_rotate(platform: str, role: dict[str, Any], engine: dict[str, Any], handoff: str,
                 cwd: str | None = None, auto_trust: bool = True) -> list[Step]:
-    prompt = f"你是新的主 session。讀 {handoff} 接手：先巡檢全部子 session，再回一行「{TAKEOVER_WORD}」。"
+    platform_capabilities(platform)
+    report = (f'執行 `python "{Path(__file__).resolve().as_posix()}" --platform {platform} takeover` 回報已接管'
+              if platform in ("herdr", "mira")
+              else f"單獨印一行「{TAKEOVER_WORD}」（前後不加字）")
+    prompt = (f"你是新的主 session。讀 {handoff} 接手：先巡檢全部子 session，再{report}，"
+              "接著不用等使用者說繼續，同一回合直接照「下一棒第一步」往下做；只有要使用者決定或驗收的事才停下來問。")
     if platform in ("subagent", NO_PLATFORM):
-        return [("note", f"{platform} 平台起不了新主 session：請使用者開新對話，第一句貼「{prompt}」；"
-                         f"使用者轉告「{TAKEOVER_WORD}」後，這個對話才停止派工")]
-    argv = engine_argv(engine, role["model"], role["effort"], prompt)
+        return [("note", f"無法起新主，請使用者轉告（{platform} 平台）：請使用者開新對話，第一句貼「{prompt}」；"
+                         f"使用者轉告新對話已回「{TAKEOVER_WORD}」後，這個對話才停止派工")]
     resolved_cwd = str(Path(cwd).resolve()) if cwd else None
+    if platform == "mira":
+        steps = [("run", _mira_open(role, engine, resolved_cwd or str(Path.cwd()), prompt, visible=True))]
+        if warn := hook_warning(engine, "coordinator"):
+            steps.append(("note", warn))
+        return steps
+    argv = engine_argv(engine, role["model"], role["effort"], prompt)
     steps: list[Step] = []
     if engine.get("trust_file") and resolved_cwd:
         if not auto_trust:
@@ -856,7 +989,7 @@ def plan_rotate(platform: str, role: dict[str, Any], engine: dict[str, Any], han
     steps.append(("run", _herdr_run("coordinator-" + _stamp(), resolved_cwd, None, argv, ("role=coordinator",))))
     if warn := hook_warning(engine, "coordinator"):
         steps.append(("note", warn))
-    steps.append(("note", "背景跑 wait_any 等新主回報；`platform_ctl.py takeover <新主位址>` 通過後舊主才退出"))
+    steps.append(("note", "背景跑 `platform_ctl.py takeover <新主位址> --timeout 900`，結束碼 0 後舊主才退出"))
     return steps
 
 
@@ -865,14 +998,6 @@ def _stamp() -> str:
 
 
 REPLY_BULLETS = "●⏺"  # Claude Code starts each reply with one of these
-
-
-def takeover_confirmed(screen: str) -> bool:
-    for line in screen.splitlines():
-        clean = _strip_edge_symbols(ANSI_RE.sub("", line).strip())
-        if clean == TAKEOVER_WORD:
-            return True
-    return False
 
 
 def plan_exec(argv: list[str], timeout: int, on: str | None = None) -> list[Step]:
@@ -949,6 +1074,16 @@ def _record_session_end(root: Path, addresses: set[str], keys: tuple[str, ...]) 
         record_timeline_event(root, event, spec=sess.get("spec"), detail=str(sess.get("address")))
 
 
+HANDOFF_WARNED_ROLES = ("implementer", "spec_writer")  # roles that start a new spec's work
+
+
+def _warn_handoff(root: Path) -> None:
+    """Remind to hand off before starting more spec work after a delivery; the spawn goes on either way."""
+    data, _ = read_state(root)
+    for msg in dispatch_handoff_warnings(data, root) if data is not None else []:
+        print(msg)
+
+
 def read_state(root: Path) -> tuple[dict[str, Any] | None, str]:
     """.yunstack/state.json once validate_state passed it, or (None, why not): every reader of it here goes through
  this, so a field of the wrong type is a message, never a crash."""
@@ -983,13 +1118,13 @@ def check_spec_flag(root: Path, spec: str | None) -> None:
 
 def register_session(root: Path, name: str, role: str, worktree: str, spec: str | None,
                      account: dict[str, Any] | None, machine: str | None = None,
-                     hc_address: str | None = None) -> str:
+                     hc_address: str | None = None, mira_address: str | None = None) -> str:
     """record a spawned session in .yunstack/state.json (an entry with the same name is replaced).
  The spawn already happened, so nothing here fails it: a missing, unreadable, invalid or read-only state.json,
  or a --spec that is not one of its specs (changed since check_spec_flag), is left as it is with a note to add
  the entry by hand."""
     path = state_path(root)
-    skipped = f"沒登記 {name}：手動補進 sessions"
+    skipped = f"沒登記 {name}：請手動寫進 sessions"
     data, problem = read_state(root)
     if data is None:
         return f"[WARN] {problem}，{skipped}"
@@ -1007,6 +1142,8 @@ def register_session(root: Path, name: str, role: str, worktree: str, spec: str 
         entry["machine"] = machine
     if hc_address:
         entry["hc_address"] = hc_address
+    if mira_address:
+        entry["mira_address"] = mira_address
     data["sessions"] = [s for s in data["sessions"] if s["address"] != name] + [entry]
     if not os.access(path, os.W_OK):  # POSIX lets os.replace swap out a read-only file; Windows does not
         return f"[WARN] {path} 是唯讀，{skipped}"
@@ -1023,7 +1160,25 @@ def register_session(root: Path, name: str, role: str, worktree: str, spec: str 
     return f"已登記 {name}（{role}，帳號 {entry['account']}）進 {path}"
 
 
+def _update_state(root: Path, change: Callable[[dict[str, Any]], Any]) -> None:
+    """Apply `change` to state.json in one swap; raises when it cannot be read, checked or written.
+    shortcut: no lock, like register_session; two writers in the same instant can lose one change. Add a lock when
+    several conversations really write at once."""
+    data, problem = read_state(root)
+    if data is None:
+        raise PlatformError(problem)
+    change(data)
+    if errors := validate_state(data):
+        raise PlatformError(f"寫進 state.json 的內容不對（{'；'.join(errors[:3])}）")
+    path = state_path(root)
+    temp = path.with_name(path.name + ".yunstack-tmp")
+    temp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(temp, path)
+
+
 def _default_runner(argv: list[str], env: dict[str, str], stdin_text: str | None = None) -> tuple[int, str, str]:
+    if argv[0] == platform_mira.CLI:
+        argv = [platform_mira.executable(), *argv[1:]]
     result = subprocess.run(
         argv,
         input=stdin_text,
@@ -1144,6 +1299,261 @@ def _positive_int(text: str) -> int:
     return value
 
 
+def _mira_key(root: Path, target: str) -> str:
+    """A registered name or a Mira address -> the address."""
+    if platform_mira.KEY_RE.fullmatch(target):
+        return target
+    data, problem = read_state(root)
+    if data is None:
+        raise PlatformError(f"找不到 {target!r}：{problem}")
+    entry = next((s for s in data["sessions"] if s["address"] == target), None)
+    if entry is None:
+        raise PlatformError(f"在 state.json 的 sessions 找不到 {target!r}；也可以直接給 Mira 位址（例 claude:<編號>）")
+    return _entry_key(entry)
+
+
+def _entry_key(entry: dict[str, Any]) -> str:
+    key = entry.get("mira_address")
+    if not isinstance(key, str) or not platform_mira.KEY_RE.fullmatch(key):
+        raise PlatformError(f"{entry['address']} 沒有 Mira 位址（不是在這個平台開的？），無法操作")
+    return key
+
+
+def _mira_sessions(root: Path) -> list[dict[str, Any]]:
+    data, problem = read_state(root)
+    if data is None:
+        raise PlatformError(f"{problem}：要從這裡讀進行中子 session")
+    return data["sessions"]
+
+
+def _mark_seen(root: Path, seen: dict[str, str]) -> None:
+    """Remember which turn of each conversation was reported, so wait_any wakes the main session once per turn."""
+    def mark(data: dict[str, Any]) -> None:
+        for session in data["sessions"]:
+            if session.get("mira_address") in seen:
+                session["mira_seen"] = seen[session["mira_address"]]
+    _update_state(root, mark)
+
+
+def _mira_wait_any(root: Path, args: argparse.Namespace, runner: Runner) -> int:
+    if problem := _validate_wait_done_args(DEFAULT_DONE_MARKER, 1, args.timeout or 0):
+        raise PlatformError(problem)
+    keys: dict[str, dict[str, Any]] = {}
+    for session in _mira_sessions(root):
+        try:
+            keys[_entry_key(session)] = session
+        except PlatformError as exc:
+            print(f"[WARN] 略過：{exc}")
+
+    def look() -> list[tuple[str, dict[str, Any]]] | None:
+        found, running = [], False
+        for key, session in keys.items():
+            try:
+                now = platform_mira.status(runner, key)
+            except platform_mira.MiraError as exc:
+                found.append((session["address"], {"key": key, "state": "failed", "why": str(exc), "task": None}))
+                continue
+            if now["archived"]:
+                continue
+            if now["state"] == "running":
+                running = True
+            elif now["state"] == "asking" or now["task"] != session.get("mira_seen"):
+                found.append((session["address"], now))
+        return found if found or not running else None
+
+    found = platform_mira.poll(look, args.timeout, 10)
+    if found is None:
+        print(f"[FAIL] 等待逾時（已等 {args.timeout} 秒），還沒有子 session 結算")
+        return 1
+    if not found:
+        print("[FAIL] 沒有進行中的子 session 可等（都看過或已封存）")
+        return 1
+    for name, now in found:
+        if now["state"] == "done":
+            print(f"[OK] {name}（{now['key']}）這一輪已結算，請讀回報並巡檢全部 sessions")
+        else:
+            print(f"[FAIL] {name}（{now['key']}）：{now['why']}")
+    if seen := {now["key"]: now["task"] for _, now in found if now["task"]}:
+        _mark_seen(root, seen)
+    return 0 if all(now["state"] == "done" for _, now in found) else 1
+
+
+def _mira_wait_done(root: Path, args: argparse.Namespace, key: str, runner: Runner) -> int:
+    marker = args.marker.strip()
+
+    def look() -> dict[str, Any] | None:
+        now = platform_mira.status(runner, key)
+        return None if now["state"] == "running" else now
+
+    now = platform_mira.poll(look, args.timeout, args.poll_interval)
+    if now is None:
+        print(f"[FAIL] 等待 {args.address} 完成逾時（已等 {int(args.timeout)} 秒）")
+        return 1
+    if now["state"] != "done":
+        print(f"[FAIL] {args.address}（{key}）：{now['why']}")
+        return 1
+    if not has_real_done_marker(now["text"], marker):
+        print(f"[FAIL] {args.address}（{key}）這一輪已結束，但回覆沒有單獨一行完成標記「{marker}」，不算做完；請 read 看它停在哪")
+        return 1
+    print(f"[OK] {args.address}（{key}）已印出完成標記「{marker}」且已結算")
+    if any(s.get("mira_address") == key for s in (read_state(root)[0] or {}).get("sessions") or []):
+        _mark_seen(root, {key: now["task"]})
+    _record_session_end(root, {key}, keys=("mira_address",))
+    return 0
+
+
+def _mira_read(args: argparse.Namespace, key: str, runner: Runner) -> int:
+    if args.lines < 1:
+        raise PlatformError(f"--lines 必須 ≥ 1，收到：{args.lines}")
+    now = platform_mira.status(runner, key)
+    print("\n".join(now["text"].splitlines()[-args.lines:]))
+    if now["state"] == "running":
+        print(f"[INFO] {args.address} 還在跑，以上是目前的文字")
+    elif now["state"] != "done":
+        print(f"[FAIL] {args.address}（{key}）：{now['why']}")
+        return 1
+    return 0
+
+
+def _mira_broadcast(root: Path, text: str, runner: Runner) -> int:
+    sessions = _mira_sessions(root)
+    if not sessions:
+        print("state.json 沒有進行中子 session，不用通知")
+        return 0
+    failed = 0
+    for session in sessions:  # one that cannot be reached never hides the message from the rest
+        try:
+            key = _entry_key(session)
+            if platform_mira.get_row(runner, key).get("archived"):
+                print(f"[INFO] {session['address']} 已封存，不用通知")
+                continue
+            platform_mira.send(runner, key, text)
+            print(f"[OK] 已通知 {session['address']}")
+        except (PlatformError, platform_mira.MiraError) as exc:
+            failed += 1
+            print(f"[FAIL] 沒通知到 {session['address']}：{exc}")
+    return 1 if failed else 0
+
+
+def _mira_takeover(root: Path, args: argparse.Namespace, runner: Runner) -> int:
+    if not args.address:
+        if args.timeout is not None:
+            raise PlatformError("等新主接管要給它的位址：takeover <新主位址> --timeout <秒>")
+        mine = os.environ.get(platform_mira.SESSION_ENV) or ""
+        if not platform_mira.KEY_RE.fullmatch(mine):
+            raise PlatformError(f"這個對話不在 Mira 裡（沒有 {platform_mira.SESSION_ENV}），沒辦法回報接管；"
+                                "舊主請給位址：takeover <新主位址>")
+        if args.dry_run:
+            print(f"會把 {mine} 寫進 state.json 的 coordinator.mira_address（回報已接管）")
+            return 0
+        now = dt.datetime.now(dt.timezone.utc).astimezone().isoformat(timespec="seconds")
+        _update_state(root, lambda data: data.update(coordinator={"mira_address": mine, "taken_over_at": now}))
+        print(f"[OK] {TAKEOVER_WORD}：{mine}")
+        return 0
+    key = _mira_key(root, args.address)
+    timeout = args.timeout or 0
+    if problem := _validate_wait_done_args(TAKEOVER_WORD, 5, timeout):
+        raise PlatformError(problem)
+    if args.dry_run:
+        print(f"每 5 秒看一次 state.json 的 coordinator.mira_address 是不是 {key}，最多等 {timeout:g} 秒；是才可退出舊主")
+        return 0
+
+    def look() -> tuple[bool, str] | None:
+        data, problem = read_state(root)
+        if data is None:
+            return False, problem
+        taken = (data.get("coordinator") or {}).get("mira_address") == key
+        now = platform_mira.status(runner, key)
+        if now["archived"]:
+            return False, "已經封存，沒有人接手"
+        if now["state"] in ("failed", "asking"):
+            return False, str(now["why"])
+        if taken:
+            return True, ""
+        return (False, "這一輪已經結束卻沒有接管") if now["state"] == "done" else None
+
+    ok, why = platform_mira.poll(look, timeout, 5) or (False, f"還沒回報「{TAKEOVER_WORD}」")
+    if ok:
+        print(f"[OK] {args.address} 已回報「{TAKEOVER_WORD}」，舊主可以退出")
+        return 0
+    print(f"[FAIL] {args.address}：{why}，舊主先別退出")
+    return 1
+
+
+def _mira_rotate(root: Path, args: argparse.Namespace, runner: Runner) -> int:
+    role, engine = _role(root, "coordinator")
+    if not (root / args.handoff).is_file():
+        raise PlatformError(f"找不到交接檔 {args.handoff}：沒開新主；先寫好交接檔")
+    _mira_sessions(root)  # the new coordinator reports through state.json: unusable means nothing is opened
+    steps = plan_rotate("mira", role, engine, args.handoff, cwd=str(root.resolve()))
+    if args.dry_run:
+        return execute(steps, dry_run=True)
+    key = platform_mira.open_session(runner, steps[0][1])
+    print(f"[OK] 已開新主 {key}")
+    execute(steps[1:])
+    print(f"背景跑 `platform_ctl.py takeover {key} --timeout 900`，結束碼 0 後舊主才退出")
+    return 0
+
+
+def _mira_spawn(root: Path, args: argparse.Namespace, name: str, steps: list[Step], runner: Runner) -> int:
+    if args.dry_run:
+        return execute(steps, dry_run=True)
+    data, _ = read_state(root)
+    old = next((s for s in (data or {}).get("sessions") or [] if s["address"] == name and s.get("mira_address")), None)
+    if old:  # registering replaces the entry: a conversation still open would drop out of every patrol
+        row = platform_mira.find_row(runner, _entry_key(old))
+        if row is not None and not row.get("archived"):
+            raise PlatformError(f"{name} 已經有一個還沒封存的對話（{old['mira_address']}）：先 archive 它，或用 --name 換名稱")
+    key = platform_mira.open_session(runner, next(payload for kind, payload in steps if kind == "run"))
+    print(f"[OK] 已開 {name}（Mira 位址 {key}）")
+    execute([step for step in steps if step[0] == "note"])
+    print(register_session(root, name, args.role, args.worktree, args.spec, None, mira_address=key))
+    _record_session_start(root, args.role, name, args.spec)
+    return 0
+
+
+def _mira_action(root: Path, args: argparse.Namespace, runner: Runner) -> int:
+    """wait_any, wait_done, read, send, broadcast, archive, rotate and takeover on runtime.platform: mira."""
+    if args.action == "rotate":
+        return _mira_rotate(root, args, runner)
+    if args.action == "takeover":
+        return _mira_takeover(root, args, runner)
+    if args.action in ("wait_any", "broadcast"):
+        if args.action == "wait_any":
+            steps = plan_wait_any("mira", args.bg, args.timeout)
+        if args.dry_run:
+            keys = [_entry_key(s) for s in _mira_sessions(root)]
+            if args.action == "broadcast":
+                steps = plan_broadcast("mira", keys, args.text)
+            else:
+                steps += [("run", platform_mira.row_argv(key)) for key in keys]
+            return execute(steps, dry_run=True)
+        return _mira_wait_any(root, args, runner) if args.action == "wait_any" else _mira_broadcast(root, args.text, runner)
+    key = _mira_key(root, args.address)
+    if args.action == "wait_done":
+        if args.dry_run:
+            print(f"輪詢到結算且回覆有完成標記「{args.marker.strip()}」：")
+            return execute(plan_read("mira", key), dry_run=True)
+        return _mira_wait_done(root, args, key, runner)
+    if args.action == "read":
+        return execute(plan_read("mira", key), dry_run=True) if args.dry_run else _mira_read(args, key, runner)
+    if args.action == "send":
+        if args.dry_run:
+            return execute(plan_send("mira", key, args.text), dry_run=True)
+        platform_mira.send(runner, key, args.text)
+        print(f"[OK] 已傳給 {args.address}（{key}）")
+        return 0
+    if args.dry_run:
+        return execute(plan_archive("mira", key), dry_run=True)
+    platform_mira.archive(runner, key)
+    print(f"[OK] 已封存 {args.address}（{key}），對話保留在 Mira")
+    _record_session_end(root, {key}, keys=("mira_address",))
+    return 0
+
+
+MIRA_ACTIONS = ("wait_any", "wait_done", "read", "send", "broadcast", "archive", "rotate", "takeover")
+
+
 def main(argv: list[str] | None = None, runner: Runner = _default_runner) -> int:
     try:
         sys.stdout.reconfigure(encoding="utf-8")
@@ -1186,12 +1596,16 @@ def main(argv: list[str] | None = None, runner: Runner = _default_runner) -> int
     rotate = sub.add_parser("rotate")
     rotate.add_argument("--handoff", default="HANDOFF.md")
     takeover = sub.add_parser("takeover")
-    takeover.add_argument("address")
+    takeover.add_argument("address", nargs="?", help="新主位址；新主回報自己接管時不填")
+    takeover.add_argument("--timeout", type=float, help="舊主最多等幾秒（不填只看一次）")
     triage = sub.add_parser("triage_auth", help="自動分辨 herdr 的 blocked (auth) 通知真假（真實阻塞／仍在工作／已完成待收件）")
     triage.add_argument("addresses", nargs="+")
     triage.add_argument("--json", action="store_true")
-    machines = sub.add_parser("machines", help="列出 herdr 目前已註冊的機器清單")
+    machines = sub.add_parser("machines", help="列出目前已註冊的遠端機器清單")
     machines.add_argument("--json", action="store_true")
+    caps = sub.add_parser("capabilities", help="查詢目前平台支援的能力與退路")
+    caps.add_argument("--json", action="store_true")
+    caps.add_argument("--check", help=f"檢查單一能力是否支援（可用：{', '.join(CAPABILITY_LABELS)}）")
     run = sub.add_parser("exec")
     run.add_argument("--timeout", type=int, default=60)
     run.add_argument("--on")
@@ -1202,12 +1616,43 @@ def main(argv: list[str] | None = None, runner: Runner = _default_runner) -> int
     try:
         platform = args.platform or load_valid_config(project_root=root)["runtime"]["platform"]
         if platform == NO_PLATFORM and args.action not in NO_PLATFORM_OK:
-            raise PlatformError("runtime.platform 是 none：不派工，主 session 自己照 implement 做（platforms/none.md）；"
-                                "要派工就把 runtime.platform 改成 herdr 或 subagent")
+            raise PlatformError(NO_HELPER_MSG)
+        if args.action == "capabilities":
+            cap = platform_capabilities(platform)
+            if args.check is not None:
+                if args.check not in CAPABILITY_LABELS:
+                    raise PlatformError(
+                        f"不認得的平台能力 {args.check!r}（可用：{', '.join(CAPABILITY_LABELS)}）"
+                    )
+                supported = bool(cap[args.check])
+                label = CAPABILITY_LABELS[args.check]
+                msg = (
+                    f"[OK] 目前平台支援 {label}（{args.check}）"
+                    if supported
+                    else f"[INFO] 目前平台不支援 {label}（{args.check}）：{CAPABILITY_FALLBACKS[args.check]}"
+                )
+                if args.json:
+                    print(json.dumps({
+                        "platform": platform,
+                        "capability": args.check,
+                        "supported": supported,
+                        "doc": cap["doc"],
+                        "message": msg,
+                    }, ensure_ascii=False, indent=2))
+                else:
+                    print(msg)
+                return 0 if supported else 1
+            if args.json:
+                print(json.dumps(cap, ensure_ascii=False, indent=2))
+            else:
+                print(format_capabilities(cap))
+            return 0
         if args.action == "spawn":
             if args.name is not None:
                 validate_session_name(args.name)
             check_spec_flag(root, args.spec)  # before anything starts
+            if args.role in HANDOFF_WARNED_ROLES:
+                _warn_handoff(root)
             role, engine = _role(root, args.role, args.index)
             check_task_file(args.task, args.worktree)
             account = _pick_account(root, engine, role=role, on=args.on, runner=runner) if platform == "herdr" else None
@@ -1218,6 +1663,8 @@ def main(argv: list[str] | None = None, runner: Runner = _default_runner) -> int
                                args.on, account, runtime.get("autocompact_tokens"),
                                runtime.get("auto_trust_worktree", True), main_repo(args.worktree),
                                done_marker=args.done_marker)
+            if platform == "mira":
+                return _mira_spawn(root, args, name, steps, runner)
             captured: list[str] = []
             code = execute(steps, runner=runner, dry_run=args.dry_run, captured=captured)
             if code == 0 and platform == "herdr" and not args.dry_run:
@@ -1226,18 +1673,22 @@ def main(argv: list[str] | None = None, runner: Runner = _default_runner) -> int
                                        machine=effective_on, hc_address=hc_addr))
                 _record_session_start(root, args.role, name, args.spec)
             return code
+        elif platform == "mira" and args.action in MIRA_ACTIONS:
+            if args.action == "wait_done" and (problem := _validate_wait_done_args(args.marker, args.poll_interval, args.timeout)):
+                raise PlatformError(problem)
+            return _mira_action(root, args, runner)
         elif args.action == "wait_any":
             steps = plan_wait_any(platform, args.bg, args.timeout)
             if platform == "herdr" and not args.dry_run:
                 return wait_herdr(steps[0][1], runner=runner)
         elif args.action == "wait_done":
-            if platform != "herdr":
-                print(f"[INFO] {platform} 平台不使用 herdr 完成標記輪詢")
-                return 0
             arg_err = _validate_wait_done_args(args.marker, args.poll_interval, args.timeout)
             if arg_err is not None:
                 print(f"[FAIL] {arg_err}")
                 return 1
+            if platform != "herdr":
+                print(f"[INFO] 幫手完成時會自動通知，不用輪詢（{platform} 平台）；收到通知後讀回報並巡檢全部 sessions")
+                return 0
             if args.dry_run:
                 print(f"輪詢 hc ls --all --json 與 hc read {args.address}，直到出現完成標記「{args.marker.strip()}」且已結束／閒置完成")
                 return 0
@@ -1277,21 +1728,65 @@ def main(argv: list[str] | None = None, runner: Runner = _default_runner) -> int
                                 auto_trust=runtime.get("auto_trust_worktree", True))
         elif args.action == "takeover":
             if platform != "herdr":
-                print(f"{platform} 平台由使用者轉告新對話已回「{TAKEOVER_WORD}」")
+                print(
+                    f"無法起新主，請使用者轉告（{platform} 平台）：新對話單獨印一行「{TAKEOVER_WORD}」，"
+                    "由使用者轉告後舊主才停止派工"
+                )
                 return 0
+            if not args.address and args.timeout is not None:
+                print("[FAIL] 等新主接管要給它的位址：takeover <新主位址> --timeout <秒>")
+                return 1
+            if not args.address:
+                mine = os.environ.get("HC_TERMINAL_ID")
+                if not mine:
+                    print("[FAIL] 這個對話不在 herdr 分頁裡（沒有 HC_TERMINAL_ID），沒辦法回報接管；舊主請給位址：takeover <新主位址>")
+                    return 1
+                return execute([("run", ["hc", "label", mine, TAKEOVER_LABEL])], runner, args.dry_run)
             target = resolve_herdr_addresses([args.address], runner=runner, root=root, dry_run=args.dry_run)[0]
-            read_argv = plan_read(platform, target)[0][1]
+            get_argv = ["hc", "get", target]
             if args.dry_run:
-                return execute([("run", read_argv)], dry_run=True)
-            code, screen, err = runner(read_argv, {**os.environ, "MSYS_NO_PATHCONV": "1"})
-            if code == 0 and takeover_confirmed(screen):
-                print(f"[OK] {args.address} 已回「{TAKEOVER_WORD}」，舊主可以退出")
-                return 0
-            print(f"[FAIL] {args.address} 還沒回「{TAKEOVER_WORD}」，舊主先別退出 {err.strip()}")
-            return 1
+                return execute([("run", get_argv)], dry_run=True)
+            timeout = args.timeout or 0
+            if problem := _validate_wait_done_args(TAKEOVER_LABEL, 5, timeout):
+                print(f"[FAIL] {problem}")
+                return 1
+            deadline = time.monotonic() + timeout
+            while True:
+                code, answer, err = runner(get_argv, {**os.environ, "MSYS_NO_PATHCONV": "1"})
+                try:
+                    terminal = json.loads(answer) if code == 0 else None
+                except ValueError:
+                    terminal = None
+                if not isinstance(terminal, dict):
+                    print(f"[FAIL] 查不到 {args.address}，舊主先別退出：{(err or answer).strip()[:200]}")
+                    return 1
+                if not _is_live_terminal(terminal):
+                    print(f"[FAIL] {args.address} 已經結束，沒有人接手，舊主先別退出")
+                    return 1
+                if (terminal.get("labels") or {}).get("takeover") == "1":
+                    print(f"[OK] {args.address} 已回報「{TAKEOVER_WORD}」，舊主可以退出")
+                    return 0
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    print(f"[FAIL] {args.address} 還沒回報「{TAKEOVER_WORD}」，舊主先別退出")
+                    return 1
+                time.sleep(min(5, left))
         elif args.action == "triage_auth":
             if platform != "herdr":
-                print(f"[INFO] {platform} 平台沒有 herdr blocked (auth) 通知")
+                results = [
+                    {
+                        "target": addr,
+                        "address": addr,
+                        "status": "not_applicable",
+                        "false_positive": True,
+                        "action": "此平台不會產生認證阻塞通知，不用處置",
+                    }
+                    for addr in args.addresses
+                ]
+                if args.json:
+                    print(json.dumps(results, ensure_ascii=False, indent=2))
+                else:
+                    print(f"[INFO] 此平台不會產生認證阻塞通知，不用處置（{platform} 平台）")
                 return 0
             if args.dry_run:
                 for addr in args.addresses:
@@ -1307,7 +1802,10 @@ def main(argv: list[str] | None = None, runner: Runner = _default_runner) -> int
             return 0 if all(item["false_positive"] for item in results) else 1
         elif args.action == "machines":
             if platform != "herdr":
-                print(f"[INFO] {platform} 平台沒有 herdr 遠端機器清單")
+                if args.json:
+                    print(json.dumps({"machines": []}, ensure_ascii=False, indent=2))
+                else:
+                    print(f"[INFO] 此平台不支援遠端機器清單，僅本機執行（{platform} 平台）")
                 return 0
             if args.dry_run:
                 print("hc machine ls --json")
@@ -1324,6 +1822,8 @@ def main(argv: list[str] | None = None, runner: Runner = _default_runner) -> int
                 print("已註冊 herdr 機器：（無，僅本機）")
             return 0
         else:
+            if platform == "mira" and args.on is not None:
+                raise PlatformError(MIRA_LOCAL_ONLY)
             command = args.argv[1:] if args.argv[:1] == ["--"] else args.argv
             if platform != "herdr":
                 print(f"{platform} 平台直接在本機跑：{shlex.join(command)}")

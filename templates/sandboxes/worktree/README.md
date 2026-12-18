@@ -11,12 +11,14 @@
 
 ```text
 python <yunstack>/templates/sandboxes/worktree/sandbox_worktree.py create alpha
-path=<專案的上一層>/<專案名>-sandboxes/alpha
+path=<專案>/.claude/worktrees/alpha
 branch=sandbox/alpha
 port=53122
 mode=worktree
 ```
 
+- **位置**：一律建在專案裡的 `.claude/worktrees/<名稱>`（和 Claude Code 原生 worktree 同一個地方）。名稱只能一層，用英數字、點、底線、連字號，不能以點開頭、不能含 `..`，不合就直接失敗，不留資料夾與分支。`.claude/worktrees/` 還沒被 git 忽略時，會把它加進本機的 `.git/info/exclude`（不進版控），主專案的 `git status` 照樣乾淨；想讓每台電腦都忽略，就把 `.claude/worktrees/` 加進專案的 `.gitignore`。舊版建在專案上一層的工作資料夾不會被搬或刪，照樣可以 `fetch`、`remove`。
+- **派工用的 linked worktree**：不用這支腳本，直接 `git worktree add .claude/worktrees/<規格編號> -b feat/<規格>`（腳本預設開 `sandbox/<名稱>` 分支，是給沙盒用的）。
 - **引擎對應模式**：Claude 維持 `linked worktree`（預設 `--mode worktree`／`--engine claude`）；Antigravity（`agy`）改用獨立完整複本（`--mode clone` 或 `--engine antigravity`），讓 `agy` 在沙盒內自行執行 `git commit`（`.git/index.lock` 一時被占用可用 `python <yunstack>/tools/git_cmd.py commit -- -m "<訊息>"` 有限次數自動重試；寫 `.git` 出現 `Permission denied` 時，只對那一條 git 指令改用 agy 執行指令工具的 `BypassSandbox: true` 跳出沙盒重跑（agy 沙盒把 `.git` 設成唯讀，單純重試無效）。`hc`（herdr）與 `gh`（GitHub CLI）在沙盒內被拒絕存取時也照此辦理；只限 `git`、`hc`、`gh` 三種指令，其他指令仍留在沙盒內（使用者 2026-12-15 同意））。
 - **帶回完整複本變更**：`python <yunstack>/templates/sandboxes/worktree/sandbox_worktree.py fetch <clone_path>`，把完整複本的分支提交帶回主專案。
 - `path`：派工時交給 `--worktree`，例如 `python <yunstack>/tools/platform_ctl.py spawn --role implementer --task <任務單> --worktree <path>`。

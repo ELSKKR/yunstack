@@ -220,7 +220,7 @@ class Demo:
         _fake_transcript(self.config, p)
         self.run("算里程碑花了多少 token", "cost.py", "report",
                  "--config-dir", str(self.config), "--agy-dir", str(self.agy_config),
-                 needs=("合計 1,800 tokens", "未計入"))
+                 needs=("合計 1,800 tokens", "約美金"))
         out = self.run("篩出要人看的決策", "retro_filter.py", "specs")
         try:
             report = json.loads(out)
