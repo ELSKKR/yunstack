@@ -26,7 +26,7 @@ description: 開工：拷問需求寫成需求決定文件，產出資料夾樹�
 3. 人已確認第 2 點。
 4. 已記下用量基準：`<yunstack>/tools/cost.py baseline` 印出當下時間，可加 `--note` 手抄當下用量讀數（例：5 小時用量 20%、每週用量 13%），存進狀態檔；複盤時 `cost.py report` 算這之後花了多少：
    - 指令：`python <yunstack>/tools/state_ctl.py init --milestone <里程碑> --usage "$(python <yunstack>/tools/cost.py baseline)"` 結束碼 0。
-   - 切好的規格寫進 `.yunstack/state.json` 的 `specs`（編號、狀態 `todo`、`depends_on`）；開工時已知的推定寫進 `assumptions`。
+   - 切好的規格寫進 `.yunstack/state.json` 的 `specs`（編號、狀態 `todo`、`depends_on`），一份一個 `python <yunstack>/tools/state_ctl.py add-spec <編號> --depends-on <相依,…>`，不手改 JSON；開工時已知的推定寫進 `assumptions`。
    - 指令：`python <yunstack>/tools/state_ctl.py validate` 通過。
 5. 已寫推薦檔 `.yunstack/recommendations.json`：格式 `{"設定路徑": {"value": 值, "reason": "理由"}}`，理由寫依據（例：需求決定文件的 Q 編號、偵測到的檔案）；找不到依據的設定不寫。設定面板打開時先填好推薦值、標「推薦」，使用者按「完成」才寫入。
 6. 已再呼叫一次 setup 跑第二段：先寫好第 5 點的推薦檔，再由你跑 `python <yunstack>/tools/settings_panel.py --setup` 打開面板給使用者看推薦值（照 setup 的做法放背景等「完成」），不用對話或選項框代替；指令：`python <yunstack>/tools/workflow_config.py --check-complete` 通過。

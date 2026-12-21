@@ -11,9 +11,10 @@ and writes its proof.md entry, keeping the entries written by hand.
 
 Usage:
  python tools/check_spec.py specs/001-demo [--stage pre|post]
- python tools/check_spec.py specs/001-demo --collect
+ python tools/check_spec.py specs/001-demo --collect [--restamp <編號>,<編號>]   (情境 evidence redone on this code)
  python tools/check_spec.py specs/001-demo --preset prototype
  python tools/check_spec.py specs/001-demo --stage post --project ../my-app   (spec folder relative to that project)
+ python tools/check_spec.py specs/014-demo --stage post --base feat/013-demo   (stacked branches: compare with the lower branch)
  python tools/check_spec.py --selftest
 """
 from __future__ import annotations
@@ -477,6 +478,8 @@ def review_findings(text: str) -> tuple[list[dict[str, str]], list[str]]:
         return [], [f"{REVIEW_FILE} 表頭必須是「" + "｜".join(REVIEW_COLUMNS) + "」"]
     findings, problems = [], []
     for cells in rows[1:]:
+        if tuple(cells) == REVIEW_COLUMNS:
+            continue  # a round written with its own table repeats the header: still one list of findings
         line = "| " + " | ".join(cells) + " |"
         if len(cells) != len(REVIEW_COLUMNS):
             problems.append(f"{REVIEW_FILE} 這列欄數和表頭不同：{line}")
@@ -704,7 +707,7 @@ def _branch_changes(root: Path, base: str, git_ctx: dict[str, Any] | None = None
             git_ctx["in_git"] = False
         return None
     if merge_base.returncode != 0:
-        return f"找不到比對基準 {base}（git.main_branch），查不了功能分支有沒有混進工作流文件"
+        return f"找不到比對基準 {base}（--base，沒給時是 git.main_branch），查不了功能分支有沒有混進工作流文件"
     mb = merge_base.stdout.strip()
     diff_res = _git(root, "diff", "--no-renames", "--name-only", "--relative", mb)
     if git_missing(diff_res):
@@ -853,11 +856,21 @@ def _stamped(body: str, tree: str) -> str:
     return f"\n- {STAMP}：{tree}\n" + body.lstrip("\n")
 
 
-def collect_proof(spec_dir: Path | str, project_root: Path | str, stamp_manual: bool = True) -> list[tuple[str, str, int]]:
+# a manual block whole (fences inside it included), or a fence outside one (its text is command output, skipped)
+MANUAL_OR_FENCE_RE = re.compile(
+    r"(?P<manual><!-- manual -->.*?<!-- /manual -->)|^(?P<fence>`{3,}|~{3,})[^\n]*\n.*?^(?P=fence)[ \t]*$", re.S | re.M)
+STAMP_LINE_RE = re.compile(rf"^[ \t]*-[ \t]*{STAMP}[ \t]*[：:].*\n?", re.M)  # the forms proof_item reads
+
+
+def collect_proof(spec_dir: Path | str, project_root: Path | str, stamp_manual: bool = True,
+                  restamp: set[str] | frozenset[str] = frozenset()) -> list[tuple[str, str, int]]:
     """Run every `指令：` condition and write its proof.md entry; returns (FR/NFR number, command, exit code).
 
  Entries get the code version they ran on; with stamp_manual, hand-written 情境 evidence without one gets it too
  (run --collect right after making it). evidence_freshness passes False so old manual evidence is never re-stamped.
+ A command entry is rewritten, but text between `<!-- manual -->` and `<!-- /manual -->` in it is kept (browser
+ evidence written next to a command). `restamp` numbers: 情境 evidence redone on the current code gets its
+ 程式版本 line replaced with the current one instead of being deleted by hand first.
 
  Raises ValueError, before running anything, when a condition has no FR/NFR number (a pre-spec).
  """
@@ -868,6 +881,9 @@ def collect_proof(spec_dir: Path | str, project_root: Path | str, stamp_manual: 
         raise ValueError("完成條件沒有 FR／NFR 編號，收不了證據" + CONDITION_FORMAT + "：" + "；".join(unnumbered))
     proof = spec_path / PROOF_FILE
     before, entries = parse_proof(read_text(proof)) if proof.exists() else ("# 證據（proof）\n\n", {})
+    manual = {condition_id(c) for c in conditions if condition_command(c) is None and condition_id(c) in entries}
+    if unknown := sorted(set(restamp) - manual):
+        raise ValueError("--restamp 只收已經寫了證據的情境條件，這些不是：" + "、".join(unknown))
     results = []
     tree = _code_version(Path(project_root))
     stamp = f"- {STAMP}：{tree}\n" if tree else ""
@@ -887,13 +903,19 @@ def collect_proof(spec_dir: Path | str, project_root: Path | str, stamp_manual: 
             ran[command] = (code, tail, number)
         fence = "~~~" if "```" in tail else "```"
         body = f"\n{stamp}- 指令：`{command}`\n- 結束碼：{code}\n{shared}- 輸出末段：\n\n{fence}text\n{tail}\n{fence}\n"
+        kept = [found.group("manual") for found in MANUAL_OR_FENCE_RE.finditer(entries[number][1])
+                if found.group("manual")] if number in entries else []
+        body += "".join(f"\n{block}\n" for block in kept)
         entries[number] = (f"## {first_line(condition)}", body)
         results.append((number, command, code))
     for condition in conditions:
         number = condition_id(condition)
         if tree and stamp_manual and condition_command(condition) is None and number in entries:
             heading, body = entries[number]
-            if body.strip() and not _exempt(body) and proof_item(body, STAMP) is None:
+            if number in restamp and body.strip():
+                body = STAMP_LINE_RE.sub("", body)
+                entries[number] = (heading, _stamped(body, tree))
+            elif body.strip() and not _exempt(body) and proof_item(body, STAMP) is None:
                 entries[number] = (heading, _stamped(body, tree))
     order = {condition_id(condition): index for index, condition in enumerate(conditions)}
     ordered = sorted(entries.items(), key=lambda item: order.get(item[0], len(order)))  # spec order; stray entries last
@@ -941,13 +963,14 @@ def _evidence_freshness(spec_dir: Path, project_root: Path) -> tuple[list[str], 
         if version is None:
             problems.append(f"{number} 的情境證據沒記程式版本：確認是用目前程式做的，就跑 --collect 補上")
         elif version != tree:
-            problems.append(f"{number} 的情境證據是程式改動前做的，要重做：重做後刪掉「{STAMP}」那行再跑 --collect，"
+            problems.append(f"{number} 的情境證據是程式改動前做的，要重做：重做後跑 --collect --restamp {number}，"
                             "或改標「待人工驗收」")
     return refreshed, problems
 
 
 def _check_lite(
     spec_path: Path, config: dict[str, Any], stage: str, root: Path, git_ctx: dict[str, Any] | None = None,
+    base: str | None = None,
 ) -> list[str]:
     spec = spec_path / "spec.md"
     if not spec.exists():
@@ -1003,11 +1026,12 @@ def _check_lite(
         git_ctx = {}
 
     git_cfg = config["git"]
-    changes = _branch_changes(root, git_cfg["main_branch"], git_ctx)
+    compare = base or git_cfg["main_branch"]  # --base: a branch stacked on another feature branch compares with it
+    changes = _branch_changes(root, compare, git_ctx)
 
     # Item 5: red-light evidence when the tdd module is on.
     if bool((config.get("modules") or {}).get("tdd", True)):
-        problems.extend(_tdd_red_problems(spec_path, root, git_cfg.get("main_branch"), git_ctx))
+        problems.extend(_tdd_red_problems(spec_path, root, compare, git_ctx))
 
     # every condition has evidence or 「待人工驗收」.
     if bool((config.get("modules") or {}).get("proof", True)):
@@ -1024,7 +1048,9 @@ def _check_lite(
     problems.extend(_stale_commit_problems(spec_path, root, git_ctx))
 
     # the feature branch carries no workflow documents; an empty git.workflow_docs turns this off.
-    if git_cfg["workflow_docs"]:
+    if isinstance(changes, str):
+        problems.append(changes)  # the base is not found: every branch check below would pass unseen
+    elif git_cfg["workflow_docs"]:
         problems.extend(_workflow_doc_problems(spec_path, root, changes, git_cfg["workflow_docs"]))
 
     # compensating check for safety_hooks.protected_paths when pre-hook is absent.
@@ -1252,14 +1278,16 @@ def check(
     project_root: Path | str | None = None,
     stage: str = "post",
     _git_ctx: dict[str, Any] | None = None,
+    base: str | None = None,
 ) -> list[str]:
-    """Validate one spec directory according to workflow config."""
+    """Validate one spec directory according to workflow config; `base` (default git.main_branch) is the branch the
+ feature branch is compared with, the lower branch when branches are stacked."""
     spec_path = Path(spec_dir)
     root = Path(project_root) if project_root else spec_path.parent.parent
     if config is None:
         config = load_valid_config(project_root=root)
     try:
-        return _check_lite(spec_path, config, stage, root, _git_ctx)
+        return _check_lite(spec_path, config, stage, root, _git_ctx, base)
     except UnreadableFile as exc:
         return [str(exc)]
 
@@ -1287,6 +1315,8 @@ VALUE_FLAGS = {  # flag -> what its value is, for the missing-value error
     "--project": "專案資料夾（例：--project ../my-app）",
     "--stage": "pre 或 post",
     "--preset": "preset 名稱（例：--preset prototype）",
+    "--base": "比對基準分支（例：--base feat/013-ui-polish）",
+    "--restamp": "重做過的情境證據編號，逗號分隔（例：--restamp <編號>,<編號>）",
 }
 
 
@@ -1315,12 +1345,17 @@ def main() -> None:
     if project is not None and not spec_target.is_absolute():
         spec_target = Path(project) / spec_target
     root = Path(project) if project is not None else spec_target.parent.parent
+    restamp_value = parsed.value("--restamp")
+    if restamp_value is not None and (not parsed.has("--collect") or not restamp_value.strip(", ")):
+        print("[FAIL] --restamp 要和 --collect 一起用，並給重做過的情境證據編號（例：--collect --restamp <編號>）")
+        sys.exit(2)
     if parsed.has("--collect"):
         if not (spec_target / "spec.md").is_file():
             print(f"[FAIL] 找不到 {spec_target / 'spec.md'}")
             sys.exit(1)
+        restamp = {item.strip() for item in (parsed.value("--restamp") or "").split(",") if item.strip()}
         try:
-            results = collect_proof(spec_target, root)
+            results = collect_proof(spec_target, root, restamp=restamp)
         except ValueError as exc:
             print(f"[FAIL] {exc}")
             sys.exit(1)
@@ -1356,7 +1391,7 @@ def main() -> None:
         refreshed, found = evidence_freshness(spec_target, root)
         if refreshed:
             print(f"[INFO] 程式在證據之後改過，已自動重跑指令證據：{'、'.join(refreshed)}")
-    found += check(spec_target, config=cfg, project_root=root, stage=stage)
+    found += check(spec_target, config=cfg, project_root=root, stage=stage, base=parsed.value("--base"))
     for warning in warnings(spec_target, config=cfg, project_root=root, stage=stage):
         print("[WARN] " + warning)
     for problem in found:

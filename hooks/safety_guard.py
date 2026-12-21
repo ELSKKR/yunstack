@@ -83,6 +83,81 @@ SAFE_PIPE_PRODUCERS = {
     "wc", "cut", "tr", "awk", "sed", "ps", "env", "printenv",
     "get-childitem", "gci", "get-content", "gc", "select-string", "sls",
 }
+# git subcommands that only read: a failure shows as missing output, there is no exit code to protect.
+# Subcommands that also write (branch, tag, config, remote, worktree, stash, reflog) pass only in a listing form.
+GIT_READ_SUBCOMMANDS = {
+    "show", "log", "diff", "status", "ls-files", "ls-tree", "rev-parse", "rev-list", "blame", "grep", "cat-file",
+    "describe", "shortlog", "for-each-ref", "merge-base", "name-rev", "help", "version",
+}
+GIT_LISTING_FLAGS = {  # every word must be one of these (or a value after a flag that takes one)
+    "branch": {"-a", "--all", "-r", "--remotes", "-v", "-vv", "--verbose", "-l", "--list", "--show-current",
+               "--contains", "--no-contains", "--merged", "--no-merged", "--points-at", "--sort", "--format",
+               "--color", "--no-color", "--column", "--no-column", "-i", "--ignore-case"},
+    "tag": {"-l", "--list", "-n", "--contains", "--no-contains", "--merged", "--no-merged", "--points-at", "--sort",
+            "--format", "--color", "--column", "--no-column", "-i", "--ignore-case"},
+}
+GIT_LIST_MODE_FLAGS = {"-l", "--list", "--contains", "--no-contains", "--merged", "--no-merged", "--points-at"}
+# words after these are patterns, not names to create; --sort and --format do not switch to listing
+GIT_VALUE_FLAGS = {"--sort", "--format", "--contains", "--no-contains", "--merged", "--no-merged", "--points-at"}
+# these take the next word as their value when written without =
+GIT_CONFIG_READ = {"--get", "--get-all", "--get-regexp", "--list", "-l", "--show-origin", "--show-scope", "--null",
+                   "-z", "--name-only", "--global", "--local", "--system", "--worktree", "--file", "-f",
+                   "--type", "--bool", "--int", "--path", "--includes", "--no-includes"}
+GIT_VALUE_OPTIONS = {"-C", "-c", "--git-dir", "--work-tree", "--namespace"}
+
+
+def _listing_only(sub: str, rest: list[str]) -> bool:
+    """`git branch`/`git tag` with nothing but listing flags, their values, and patterns once a flag switched to
+ listing; any other word is a name to create."""
+    allowed, listing, index = GIT_LISTING_FLAGS[sub], False, 0
+    while index < len(rest):
+        arg = rest[index]
+        flag = arg.split("=", 1)[0]
+        if arg.startswith("-"):
+            if flag not in allowed:
+                return False
+            listing = listing or flag in GIT_LIST_MODE_FLAGS
+            if flag in GIT_VALUE_FLAGS and "=" not in arg:
+                index += 1  # its value, whatever it looks like
+        elif not listing:
+            return False  # `git branch <name>` creates one
+        index += 1
+    return True
+
+
+def _git_read_only(words: list[str]) -> bool:
+    """`git [global options] <read subcommand> ...` that writes nothing."""
+    index = 1
+    while index < len(words) and words[index].startswith("-"):
+        index += 2 if words[index] in GIT_VALUE_OPTIONS else 1
+    if index >= len(words):
+        return False
+    sub, rest = words[index], words[index + 1:]
+    if sub in GIT_READ_SUBCOMMANDS:
+        return True
+    if sub in GIT_LISTING_FLAGS:
+        return _listing_only(sub, rest)
+    if sub == "config":
+        if rest and rest[0] in ("get", "list"):  # newer `git config get|list`
+            return all(arg.startswith("-") and arg.split("=", 1)[0] in GIT_CONFIG_READ for arg in rest[1:]
+                       if arg.startswith("-"))
+        flags = [arg.split("=", 1)[0] for arg in rest if arg.startswith("-")]
+        return bool(flags) and all(flag in GIT_CONFIG_READ for flag in flags) and any(
+            flag in ("--get", "--get-all", "--get-regexp", "--list", "-l") for flag in flags)
+    if sub == "remote":
+        return not rest or rest in (["-v"], ["--verbose"]) or (rest[0] in ("show", "get-url"))
+    if sub == "worktree":
+        return bool(rest) and rest[0] == "list"
+    if sub == "stash":
+        return bool(rest) and rest[0] in ("list", "show")
+    if sub == "reflog":
+        return not rest or rest[0] == "show" or (rest[0].startswith("-") and "expire" not in rest and "delete" not in rest)
+    return False
+
+
+def _safe_producer(words: list[str]) -> bool:
+    prog = _prog(words[0])
+    return prog in SAFE_PIPE_PRODUCERS or (prog == "git" and _git_read_only(words))
 HEREDOC_RE = re.compile(r"<<(-?)\s*(['\"]?)([^\s'\"<>;&|()]+)\2")
 HOME_RE = re.compile(r"\$\{HOME\}|\$HOME\b|\$env:(?:USERPROFILE|HOME)\b|%USERPROFILE%", re.IGNORECASE)
 
@@ -660,7 +735,7 @@ class Guard:
                     upstream.extend(self._unit_commands(st))
                 if not upstream:
                     continue
-                risky = [st for st in upstream if _prog(st[0]) not in SAFE_PIPE_PRODUCERS]
+                risky = [st for st in upstream if not _safe_producer(st)]
                 if not risky and end_op != "&&":
                     continue
                 lead = risky[0] if risky else upstream[0]

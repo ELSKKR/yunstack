@@ -10,7 +10,7 @@ from tests.git_repo import git, make_repo
 
 TESTS = Path(__file__).resolve().parent
 # `state_ctl.py init` is that tool's own subcommand, not git
-STATE_CTL_INIT = re.compile(r"""run_cli\("init"|state_ctl\.py"\), "init\"""")
+STATE_CTL_INIT = re.compile(r"""run_cli\("init"|state_ctl\.py"\), "init"|state_ctl\.main\(\["init\"""")
 
 
 class TestOneSharedRepoMaker(unittest.TestCase):

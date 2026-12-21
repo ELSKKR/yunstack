@@ -10,6 +10,11 @@ answer, so the person can decide on waking.
 Usage:
  python tools/state_ctl.py init --milestone --usage "<用量讀數>" [--next "<下一步>"] [--project DIR]
  python tools/state_ctl.py validate [--project DIR]
+ python tools/state_ctl.py add-spec <規格> [--depends-on 001-a,002-b] [--project DIR] # 登記一份新規格（todo）
+ python tools/state_ctl.py drop-session <位址> [--project DIR] # 子 session 封存後從 sessions 移除
+
+Live data (sessions, the coordinator) is kept in the ignored .yunstack/state/runtime.json, the rest in state.json;
+see tools/state_store.py.
  python tools/state_ctl.py dispatchable [--project DIR]
  python tools/state_ctl.py handoff [--project DIR] [--out HANDOFF.md]
  python tools/state_ctl.py mode sleep --done-when "<要做完什麼>" --allowed "<准做什麼>" --stuck-minutes N [--project DIR]
@@ -40,6 +45,9 @@ from tools.check_spec import POST_MERGE_MARK, PROOF_FILE, _merged, parse_proof, 
 from tools.cost import make_baseline, parse_baseline
 from tools.review_plan import _rounds
 from tools.git_cmd import GIT_MISSING, git_missing, run_git, state_path
+from tools.session_archive import unreported
+from tools.state_store import locked, main_copy, write_runtime, write_state
+from tools.state_store import read_state as read_store
 from tools.transcripts import parse_time
 from tools.workflow_config import ROLE_NAMES, load_valid_config
 
@@ -372,13 +380,12 @@ def _head_commit(root: Path) -> str:
 
 
 def _load(root: Path) -> tuple[Any, list[str]]:
-    path = state_path(root)
-    if not path.is_file():
+    """state.json with its runtime part (tools/state_store.py), and what is wrong with it."""
+    if not state_path(root).is_file() and main_copy(root, STATE_REL.as_posix()) is None:
         return None, [f"找不到 {STATE_REL.as_posix()}：先跑 state_ctl.py init"]
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except ValueError as exc:  # broken JSON or not UTF-8
-        return None, [f"{STATE_REL.as_posix()} 不是合法 JSON：{exc}"]
+    data, problem = read_store(root)
+    if data is None:
+        return None, [f"{STATE_REL.as_posix()} 不是合法 JSON：{problem}"]
     return data, validate_state(data)
 
 
@@ -465,6 +472,11 @@ def dispatch_handoff_warnings(data: dict[str, Any], root: Path) -> list[str]:
         return []
     return [f"[WARN] 換手後已合併 {delivered} 份規格還沒換手：建議先換手再派工（照樣派工，不擋）。"
             f"換手指令：{handoff_command(root)}"]
+
+
+def _print_unreported(root: Path, spec: str) -> None:
+    for line in unreported(root, lambda of, _role: of == spec):
+        print(line)
 
 
 def _print_handoff_reminder(root: Path, config: dict[str, Any]) -> None:
@@ -583,38 +595,57 @@ def _print_assumption_warnings(data: dict[str, Any], *, include_handoff: bool = 
             print(msg)
 
 
-def _reset_handoff_counter(root: Path, data: dict[str, Any]) -> None:
-    milestone = data.get("milestone")
-    if not isinstance(milestone, dict):
-        return
-    done_ids = sorted(
-        s["id"]
-        for s in (data.get("specs") or [])
-        if isinstance(s, dict) and s.get("status") == "done" and isinstance(s.get("id"), str)
-    )
-    milestone["delivered_since_handoff"] = 0
-    milestone["prs_merged_since_handoff"] = 0
-    milestone["handoff_done_specs"] = done_ids
-    path = state_path(root)
-    if path.is_file():
-        path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+def _reset_handoff_counter(root: Path) -> None:
+    """Re-read under the state lock, so a spawn registered meanwhile is not written back out (021)."""
+    try:
+        _reset_counter_locked(root)
+    except TimeoutError as exc:  # HANDOFF.md is written already; only the counter is behind
+        print(f"[WARN] {exc}：交接計數沒歸零，稍後重跑 handoff")
+
+
+def _reset_counter_locked(root: Path) -> None:
+    with locked(root):
+        data, errors = _load(root)
+        milestone = data.get("milestone") if isinstance(data, dict) else None
+        if errors or not isinstance(milestone, dict):
+            return
+        done_ids = sorted(
+            s["id"]
+            for s in (data.get("specs") or [])
+            if isinstance(s, dict) and s.get("status") == "done" and isinstance(s.get("id"), str)
+        )
+        milestone["delivered_since_handoff"] = 0
+        milestone["prs_merged_since_handoff"] = 0
+        milestone["handoff_done_specs"] = done_ids
+        if state_path(root).is_file():
+            write_state(root, data)
 
 
 def _record_spec_delivery(root: Path, kind: str = "spec") -> None:
     """One more delivered spec (merge) or merged fix PR (merge-pr, kind "pr") since the last handoff."""
+    try:
+        with locked(root):
+            data = _count_delivery(root, kind)
+    except TimeoutError as exc:  # the merge already happened; only the counter is behind
+        print(f"[WARN] {exc}：交接計數沒加 1，下次 handoff 前留意")
+        return
+    for msg in consecutive_handoff_warnings(data) if data is not None else []:
+        print(msg)
+
+
+def _count_delivery(root: Path, kind: str) -> dict[str, Any] | None:
     data, errors = _load(root)
     if errors or not isinstance(data, dict):
-        return
+        return None
     milestone = data.get("milestone")
     if not isinstance(milestone, dict):
-        return
+        return None
     if kind == "pr":
         milestone["prs_merged_since_handoff"] = merged_prs_count(data) + 1
     else:
         milestone["delivered_since_handoff"] = consecutive_delivered_count(data) + 1
-    state_path(root).write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    for msg in consecutive_handoff_warnings(data):
-        print(msg)
+    write_state(root, data)
+    return data
 
 
 def _switch_mode(root: Path, data: dict[str, Any], args: argparse.Namespace) -> int:
@@ -628,7 +659,7 @@ def _switch_mode(root: Path, data: dict[str, Any], args: argparse.Namespace) -> 
         for err in errors:
             print(f"[FAIL] {err}")
         return 1
-    state_path(root).write_text(json.dumps(new, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    write_state(root, new)
     print(f"[OK] 模式：{old.get('name')} → {args.name}；接著用 platform_ctl.py broadcast 通知進行中子 session")
     if old.get("name") == "sleep" and args.name != "sleep":
         print(f"\n## 夜間待決定（{len(new['questions'])} 題）\n")
@@ -661,7 +692,7 @@ def _approval(root: Path, data: dict[str, Any], args: argparse.Namespace) -> int
         return 1
     if args.action == "approve":
         spec["approved_commit"] = commit
-        state_path(root).write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        write_state(root, data)
         record_timeline_event(root, "user_wait_end", spec=args.spec, detail=f"approve {commit[:12]}")
         print(f"[OK] {args.spec} 核准於 {commit[:12]}")
         return 0
@@ -926,9 +957,11 @@ def _merge(root: Path, args: argparse.Namespace) -> int:
     config = load_valid_config(project_root=root)
     commit = _resolve_commit(root, args.commit)  # ready resolved it already: not None here
     if _merged(root / "specs" / args.spec, root, config["git"]["main_branch"], commit):
+        _print_unreported(root, args.spec)
         return 0  # ready already said the commit is on the main branch
     if config["git"]["remote_mode"] != "pr-workflow":
         print(f"[OK] git.remote_mode 是 {config['git']['remote_mode']}：沒有 PR，照 ship 在本機用 git merge --no-ff 合併")
+        _print_unreported(root, args.spec)
         _print_handoff_reminder(root, config)
         return 0
     number = _merge_open_pr(root, commit, args.spec)
@@ -936,6 +969,7 @@ def _merge(root: Path, args: argparse.Namespace) -> int:
         return 1
     record_timeline_event(root, "spec_merged", spec=args.spec, detail=f"PR #{number}")
     _record_spec_delivery(root)
+    _print_unreported(root, args.spec)
     _print_handoff_reminder(root, config)
     return 0
 
@@ -1092,6 +1126,23 @@ def _ready(root: Path, args: argparse.Namespace) -> int:
     return 0
 
 
+def _add_spec(root: Path, data: dict[str, Any], args: argparse.Namespace) -> int:
+    """Append one spec as todo; the whole file is validated first, so a duplicate or unknown dependency writes nothing."""
+    deps = [item.strip() for item in args.depends_on.split(",") if item.strip()]
+    if any(spec.get("id") == args.spec for spec in data.get("specs") or []):
+        print(f"[FAIL] 規格 {args.spec} 已經登記過")
+        return 1
+    data.setdefault("specs", []).append({"id": args.spec, "status": "todo", "depends_on": deps})
+    errors = validate_state(data)
+    if errors:
+        for err in errors:
+            print(f"[FAIL] {err}")
+        return 1
+    write_state(root, data)
+    print(f"[OK] 已登記 {args.spec}（todo，相依：{'、'.join(deps) or '無'}）")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     try:
         sys.stdout.reconfigure(encoding="utf-8")
@@ -1099,12 +1150,16 @@ def main(argv: list[str] | None = None) -> int:
         pass
     parser = argparse.ArgumentParser(description="狀態檔與交接檔")
     sub = parser.add_subparsers(dest="action", required=True)
-    for name in ("init", "baseline", "mark", "validate", "dispatchable", "handoff", "mode", "approve", "approval",
-                 "ready", "open-pr", "merge", "merge-pr"):
+    for name in ("init", "baseline", "mark", "validate", "add-spec", "drop-session", "dispatchable", "handoff", "mode",
+                 "approve", "approval", "ready", "open-pr", "merge", "merge-pr"):
         cmd = sub.add_parser(name)
         cmd.add_argument("--project", default=".")
-        if name in ("approve", "approval", "ready", "open-pr", "merge"):
+        if name in ("approve", "approval", "ready", "open-pr", "merge", "add-spec"):
             cmd.add_argument("spec", help="規格編號，例 001-due-dates")
+        if name == "add-spec":
+            cmd.add_argument("--depends-on", default="", help="相依規格編號，逗號分隔")
+        if name == "drop-session":
+            cmd.add_argument("address", help="sessions 裡的位址（名稱）")
         if name in ("approve", "approval", "ready", "merge", "merge-pr"):
             cmd.add_argument("commit")
         if name in ("ready", "merge", "merge-pr"):
@@ -1139,9 +1194,6 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[FAIL] 找不到專案資料夾：{root}")
             return 1
         path = state_path(root)
-        if path.exists():
-            print(f"[FAIL] {path} 已存在，不覆蓋")
-            return 1
         data = {
             "milestone": {
                 "name": args.milestone,
@@ -1157,8 +1209,16 @@ def main(argv: list[str] | None = None) -> int:
             for err in errors:
                 print(f"[FAIL] {err}")
             return 1
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        path.parent.mkdir(parents=True, exist_ok=True)  # the lock lives in it: without the folder there is no lock
+        try:
+            with locked(root):  # check and write as one step: two init at once must not both win
+                if path.exists():
+                    print(f"[FAIL] {path} 已存在，不覆蓋")
+                    return 1
+                write_state(root, data)
+        except TimeoutError as exc:
+            print(f"[FAIL] {exc}；沒建立 {path}，稍後重跑")
+            return 1
         print(f"[OK] 已建立 {path}")
         return 0
 
@@ -1187,6 +1247,23 @@ def main(argv: list[str] | None = None) -> int:
         return _merge(root, args)
     if args.action == "merge-pr":
         return _merge_pr(root, args)
+    if args.action in LOCKED_ACTIONS:
+        try:
+            with locked(root):  # read, change and write back as one step (021)
+                return _loaded_action(root, args)
+        except TimeoutError as exc:
+            print(f"[FAIL] {exc}；沒有改任何東西，稍後重跑")
+            return 1
+        except OSError as exc:  # e.g. a read-only runtime.json: _swap names the file and leaves no temp file
+            print(f"[FAIL] {exc}；排除原因後重跑")
+            return 1
+    return _loaded_action(root, args)
+
+
+LOCKED_ACTIONS = ("mode", "baseline", "approve", "add-spec", "drop-session")
+
+
+def _loaded_action(root: Path, args: argparse.Namespace) -> int:
     data, errors = _load(root)
     if args.action == "mode" and isinstance(data, dict):
         return _switch_mode(root, data, args)  # rewrites the mode section, so a broken one can be fixed here
@@ -1209,7 +1286,7 @@ def main(argv: list[str] | None = None) -> int:
             for err in err_after:
                 print(f"[FAIL] {err}")
             return 1
-        state_path(root).write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        write_state(root, data)
         print(f"[OK] 已更新用量基準：{data['milestone']['usage_baseline']}")
         return 0
     if errors:
@@ -1218,6 +1295,17 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     if args.action in ("approve", "approval"):
         return _approval(root, data, args)
+    if args.action == "add-spec":
+        return _add_spec(root, data, args)
+    if args.action == "drop-session":
+        kept = [s for s in data["sessions"] if s.get("address") != args.address]
+        if len(kept) == len(data["sessions"]):
+            print(f"[FAIL] sessions 裡沒有 {args.address}")
+            return 1
+        data["sessions"] = kept
+        write_runtime(root, data)
+        print(f"[OK] 已從 sessions 移除 {args.address}")
+        return 0
     if args.action == "validate":
         print(f"[OK] {state_path(root)} 驗證通過")
         _print_assumption_warnings(data)
@@ -1233,8 +1321,12 @@ def main(argv: list[str] | None = None) -> int:
     else:
         out = Path(args.out) if args.out else root / "HANDOFF.md"
         out.write_text(render_handoff(data, ci_lines(root)), encoding="utf-8")
-        _reset_handoff_counter(root, data)
+        _reset_handoff_counter(root)
         print(f"[OK] 已寫入 {out}")
+        merged = {s["id"] for s in data["specs"] if s["status"] == "done"}
+        merged |= {e.get("spec") for e in read_timeline_events(root) if e["event"] == "spec_merged"}
+        for line in unreported(root, lambda of, _role: of is None or of in merged):
+            print(line)
         _print_assumption_warnings(data, include_handoff=False)
     return 0
 

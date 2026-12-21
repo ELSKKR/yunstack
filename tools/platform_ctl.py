@@ -20,10 +20,11 @@ Usage:
  read <位址> [--lines N]
  send <位址> <文字>
  broadcast <文字> # 送給 state.json 裡全部進行中子 session
- archive <位址> # 停機保留，不刪
+ accept <位址> # 主 session 驗收通過後回報：照 runtime.auto_archive／auto_archive_keep 封存或保留，並從 sessions 移除
+ archive <位址> # 停機保留，不刪（不看上面兩項設定）
  rotate [--handoff HANDOFF.md] # 起新主 session
  takeover # 新主在自己的分頁執行：回報已接管
- takeover <位址> [--timeout 秒] # 舊主執行：新主回報接管了沒（有 --timeout 就等到它回報）；結束碼 0 才可退出舊主
+ takeover <位址> [--timeout 秒] # 舊主執行：新主回報接管了沒（有 --timeout 就等到它回報）；結束碼 0 才可退出舊主；接管後照設定封存舊主自己
  capabilities [--json] [--check <能力>] # 查詢目前平台支援的能力與退路
  exec [--timeout 秒] [--on 機器] -- <指令...> # herdr 輔助：超過 600 秒改用 hc run --bg
 """
@@ -46,14 +47,16 @@ from typing import Any, Callable, TextIO
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from tools import platform_mira
-from tools.git_cmd import main_repo as _main_repo, run_git, state_path
+from tools import platform_mira, state_store
+from tools.git_cmd import STATE_REL, main_repo as _main_repo, run_git, state_path
+from tools.session_archive import keep_reason
 from tools.state_ctl import dispatch_handoff_warnings, read_timeline_events, record_timeline_event, validate_state
 from tools.workflow_config import (
     ALLOWED_RUNTIME_PLATFORMS,
     ENGINES_DIR,
     ROLE_NAMES,
     load_valid_config,
+    model_template,
     parse_yaml_text,
     role_choices,
     role_setting,
@@ -63,7 +66,7 @@ from tools.workflow_config import (
 HC_EXEC_MAX_SECONDS = 600  # hc exec ends anything longer (measured 2026-12-09)
 CAPABILITIES = ("hooks", "context_usage", "display")
 ENGINE_KEYS = ("name", "command", "model_flag", "effort_flag", "prompt_flag", "hooks", "context_usage")
-OPTIONAL_ENGINE_KEYS = ("trust_file", "autocompact_flag", "models", "model_name")  # trust_file: worktree trust list
+OPTIONAL_ENGINE_KEYS = ("trust_file", "autocompact_flag", "models", "model_name", "model_names", "removed_models")  # trust_file: worktree trust list
 TRUST_LIST_KEY = "trustedWorkspaces"  # agy's key in its settings.json (exact paths, no parent match)
 UNVERIFIED = "未驗證"
 TAKEOVER_WORD = "已接管"
@@ -72,7 +75,7 @@ DEFAULT_DONE_MARKER = "== 任務完成 =="
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 NO_PLATFORM = "none"  # runtime.platform: none
 MIRA_LOCAL_ONLY = "mira 平台只在本機派工，不支援跨機器（--on）：跨機器請改用 herdr"
-NO_PLATFORM_OK = ("rotate", "takeover", "exec", "capabilities")  # actions that need no helper
+NO_PLATFORM_OK = ("accept", "rotate", "takeover", "exec", "capabilities")  # actions that need no helper
 NO_HELPER_MSG = (
     "沒開幫手，請主 session 自己做（runtime.platform 為 none，不派工，說明見 platforms/none.md；"
     "要派工請在設定改成支援派工的平台）"
@@ -131,7 +134,7 @@ CAPABILITY_LABELS: dict[str, str] = {
 }
 CAPABILITY_FALLBACKS: dict[str, str] = {
     "helpers": "沒開幫手，請主 session 自己做",
-    "auto_register_sessions": "沒登記請手動寫進 .yunstack/state.json 的 sessions",
+    "auto_register_sessions": "沒登記請手動寫進 .yunstack/state/runtime.json 的 sessions",
     "auto_rotate": "無法起新主，請使用者轉告",
     "multi_account": "須改用支援多帳號的平台才有效（支援清單見 platforms/README.md）",
     "multi_engine": "只支援預設引擎，跨引擎須改用支援多引擎的平台",
@@ -190,6 +193,15 @@ def validate_engine(data: Any, name: str) -> list[str]:
         errors.append(f"models 必須是「模型短名: 強度清單」，收到：{models!r}")
     if "model_name" in data and not (isinstance(data["model_name"], str) and "{model}" in data["model_name"]):
         errors.append(f"model_name 必須是含 {{model}} 的字串，收到：{data['model_name']!r}")
+    names = data.get("model_names", {})
+    if not (isinstance(names, dict) and all(
+            key in (models if isinstance(models, dict) else {}) and isinstance(v, str) and "{model}" in v
+            and "{effort}" in v for key, v in names.items())):
+        errors.append(f"model_names 必須是「models 裡的短名: 含 {{model}} 和 {{effort}} 的字串」，收到：{names!r}")
+    removed = data.get("removed_models", {})
+    if not (isinstance(removed, dict) and all(
+            isinstance(v, str) and v in (models if isinstance(models, dict) else {}) for v in removed.values())):
+        errors.append(f"removed_models 必須是「拿掉的短名: models 裡的短名」，收到：{removed!r}")
     if data.get("name") != name:
         errors.append(f"name 必須和檔名一樣（{name}），收到：{data.get('name')!r}")
     command = data.get("command")
@@ -217,10 +229,18 @@ def load_engine(name: str, engines_dir: Path = ENGINES_DIR) -> dict[str, Any]:
     return data
 
 
+def _reject_removed_model(engine: dict[str, Any], model: str) -> None:
+    """A dropped short name must not reach the CLI as if it were a full model name."""
+    if replacement := engine.get("removed_models", {}).get(model):
+        raise PlatformError(f"{engine['name']} 的模型 {model} 已移除，把 roles.yaml 的 model 改成 {replacement}")
+
+
 def engine_argv(engine: dict[str, Any], model: str, effort: str, prompt: str,
                 autocompact_tokens: int | None = None) -> list[str]:
-    if engine.get("model_name") and model in engine.get("models", {}):  # agy: the effort lives in the model name
-        argv = [*engine["command"], engine["model_flag"], engine["model_name"].format(model=model, effort=effort)]
+    _reject_removed_model(engine, model)
+    template = model_template(engine, model)
+    if template and model in engine.get("models", {}):  # agy: the effort lives in the model name
+        argv = [*engine["command"], engine["model_flag"], template.format(model=model, effort=effort)]
     else:
         argv = [*engine["command"], engine["model_flag"], model, engine["effort_flag"], effort]
     if autocompact_tokens and engine.get("autocompact_flag"):  # the worker compacts itself instead of handing off
@@ -346,7 +366,7 @@ def plan_spawn(platform: str, role_name: str, role: dict[str, Any], engine: dict
             )
         return [("note", f"用 Agent 工具派 {role_name}：model={role['model']}、effort={role['effort']}、"
                          f"run_in_background=true；prompt 寫「先到 {worktree} 工作。{prompt}」；"
-                         "沒登記請手動寫進 .yunstack/state.json 的 sessions")]
+                         "沒登記請手動寫進 .yunstack/state/runtime.json 的 sessions")]
     linked_note = [(
         "note",
         "偵測到 antigravity 跑在 linked worktree：建議改用獨立完整複本（sandbox_worktree.py create <名> --engine antigravity）"
@@ -404,7 +424,8 @@ def plan_spawn(platform: str, role_name: str, role: dict[str, Any], engine: dict
 def _mira_open(role: dict[str, Any], engine: dict[str, Any], cwd: str, prompt: str, visible: bool = False) -> list[str]:
     """Mira takes the effort separately, so an agy model name loses its effort suffix."""
     model, effort = role["model"], role["effort"]
-    template = engine.get("model_name") or ""
+    _reject_removed_model(engine, model)
+    template = model_template(engine, model)
     if model in engine.get("models", {}) and template:
         model = template.replace("{model}", model).replace("-{effort}", "").replace("{effort}", "")
     elif template.endswith("-{effort}"):
@@ -954,7 +975,7 @@ def plan_broadcast(platform: str, addresses: list[str], text: str) -> list[Step]
 def plan_archive(platform: str, address: str) -> list[Step]:
     _require_helper_platform(platform)
     if platform == "subagent":
-        return [("note", f"子代理 {address} 的紀錄留在對話裡，不用動作；把它從 state.json 的 sessions 移除")]
+        return [("note", f"子代理 {address} 的紀錄留在對話裡，不用動作；用 state_ctl.py drop-session 從 sessions 移除")]
     if platform == "mira":
         return [("run", platform_mira.stop_argv(address)), ("run", platform_mira.archive_argv(address))]
     # Stop and keep, never `hc rm`: the user must still be able to read it.
@@ -1087,23 +1108,36 @@ def _warn_handoff(root: Path) -> None:
 def read_state(root: Path) -> tuple[dict[str, Any] | None, str]:
     """.yunstack/state.json once validate_state passed it, or (None, why not): every reader of it here goes through
  this, so a field of the wrong type is a message, never a crash."""
-    path = state_path(root)
-    if not path.is_file():
-        return None, f"找不到 {path}（先跑 state_ctl.py init）"
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        return None, f"{path} 讀不了（{exc}）"
+    data, problem = state_store.read_state(root)
+    if data is None:
+        return None, problem
     errors = validate_state(data)
     if errors:
-        return None, f"{path} 格式不對（{'；'.join(errors[:3])}）"
+        return None, f"{state_path(root)} 格式不對（{'；'.join(errors[:3])}）"
     return data, ""
+
+
+REGISTERING_PLATFORMS = ("herdr", "mira")
+
+
+def require_state(root: Path) -> None:
+    """021: on a platform that registers its sessions, no readable state.json means no spawn, since a
+ session that cannot be registered is missed by accept, the unreported reminder and archiving."""
+    data, problem = read_state(root)
+    if data is not None:
+        return
+    path = state_path(root)
+    if not path.is_file() and state_store.main_copy(root, STATE_REL.as_posix()) is None:
+        ctl = (Path(__file__).resolve().parent / "state_ctl.py").as_posix()
+        raise PlatformError(f"沒有 {path}，沒開 session（開了也登記不了，驗收與巡檢都看不到它）；先跑："
+                            f'python "{ctl}" init --project "{root.resolve().as_posix()}" --milestone <里程碑名稱>')
+    raise PlatformError(f"{problem}，沒開 session（開了也登記不了，驗收與巡檢都看不到它）；先修好這個檔再派")
 
 
 def check_spec_flag(root: Path, spec: str | None) -> None:
     """Review round 2 #3 (REVIEW.md Standards 6): a --spec naming no spec raises before the session starts.
- Without a readable state.json there is nothing to check it against, so the spawn goes on and leaves it
- unregistered with a note (decisions.md); an empty --spec is never a spec id and always fails."""
+ Without a readable state.json there is nothing to check it against here; herdr and mira then refuse in
+ require_state (021), other platforms go on unregistered; an empty --spec is never a spec id and always fails."""
     if spec is None:
         return
     data, _ = read_state(root)
@@ -1119,61 +1153,60 @@ def check_spec_flag(root: Path, spec: str | None) -> None:
 def register_session(root: Path, name: str, role: str, worktree: str, spec: str | None,
                      account: dict[str, Any] | None, machine: str | None = None,
                      hc_address: str | None = None, mira_address: str | None = None) -> str:
-    """record a spawned session in .yunstack/state.json (an entry with the same name is replaced).
+    """record a spawned session in .yunstack/state/runtime.json (tools/state_store.py; an entry with the same name
+ is replaced), so dispatching never changes the version-controlled state.json. Read, change and write happen under
+ the state lock, so spawns at the same moment all stay (021).
  The spawn already happened, so nothing here fails it: a missing, unreadable, invalid or read-only state.json,
- or a --spec that is not one of its specs (changed since check_spec_flag), is left as it is with a note to add
- the entry by hand."""
-    path = state_path(root)
-    skipped = f"沒登記 {name}：請手動寫進 sessions"
-    data, problem = read_state(root)
-    if data is None:
-        return f"[WARN] {problem}，{skipped}"
-    known = [item["id"] for item in data["specs"]]
-    if spec is not None and spec not in known:
-        return f"[WARN] --spec {spec!r} 不是 state.json 的規格（可用：{'、'.join(known) or '無'}），{skipped}"
+ a --spec that is not one of its specs (changed since check_spec_flag), or a lock that never comes free, is left
+ as it is with a note to add the entry by hand."""
+    path = state_store.runtime_path(root)
+    skipped = f"沒登記 {name}：請手動寫進 .yunstack/state/runtime.json 的 sessions"
     result = run_git(worktree, "rev-parse", "--abbrev-ref", "HEAD")
     branch = result.stdout.strip() if result.returncode == 0 else "未知"
-    if spec is None:  # the branch names it, e.g. feat/003-workflow-tools
-        spec = next((s for s in known if branch == s or branch.endswith("/" + s)), None)
-    entry = {"spec": spec, "role": role, "address": name, "branch": branch,
-             "account": account["id"] if account else "預設",
-             "started_at": dt.datetime.now(dt.timezone.utc).astimezone().isoformat(timespec="seconds")}
-    if machine:
-        entry["machine"] = machine
-    if hc_address:
-        entry["hc_address"] = hc_address
-    if mira_address:
-        entry["mira_address"] = mira_address
-    data["sessions"] = [s for s in data["sessions"] if s["address"] != name] + [entry]
-    if not os.access(path, os.W_OK):  # POSIX lets os.replace swap out a read-only file; Windows does not
-        return f"[WARN] {path} 是唯讀，{skipped}"
-    temp = path.with_name(path.name + ".yunstack-tmp")
     try:
-        temp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        os.replace(temp, path)
-    except OSError as exc:  # e.g. a read-only state.json
-        try:
-            temp.unlink(missing_ok=True)
-        except OSError:  # e.g. a read-only leftover from an earlier run
-            return f"[WARN] 寫不進 {path}（{exc}），{skipped}；暫存檔 {temp} 也刪不掉，手動刪"
+        with state_store.locked(root):
+            data, problem = read_state(root)
+            if data is None:
+                return f"[WARN] {problem}，{skipped}"
+            known = [item["id"] for item in data["specs"]]
+            if spec is not None and spec not in known:
+                return f"[WARN] --spec {spec!r} 不是 state.json 的規格（可用：{'、'.join(known) or '無'}），{skipped}"
+            if spec is None:  # the branch names it, e.g. feat/003-workflow-tools
+                spec = next((s for s in known if branch == s or branch.endswith("/" + s)), None)
+            entry = {"spec": spec, "role": role, "address": name, "branch": branch,
+                     "account": account["id"] if account else "預設",
+                     "started_at": dt.datetime.now(dt.timezone.utc).astimezone().isoformat(timespec="seconds")}
+            if machine:
+                entry["machine"] = machine
+            if hc_address:
+                entry["hc_address"] = hc_address
+            if mira_address:
+                entry["mira_address"] = mira_address
+            data["sessions"] = [s for s in data["sessions"] if s["address"] != name] + [entry]
+            if path.exists() and not os.access(path, os.W_OK):  # POSIX lets os.replace swap a read-only file; Windows not
+                return f"[WARN] {path} 是唯讀，{skipped}"
+            state_store.write_runtime(root, data)
+    except TimeoutError as exc:  # the session is open; only the entry is missing
+        known = {"address": name, "role": role, "branch": branch, "spec": spec, "machine": machine,
+                 "hc_address": hc_address, "mira_address": mira_address}
+        fields = "、".join(f"{key} {value}" for key, value in known.items() if value)
+        return f"[WARN] {exc}，{skipped}（子 session 已經開了，不用重派；其他工具寫完後補上這一筆：{fields}）"
+    except OSError as exc:  # e.g. a read-only state folder
         return f"[WARN] 寫不進 {path}（{exc}），{skipped}"
     return f"已登記 {name}（{role}，帳號 {entry['account']}）進 {path}"
 
 
 def _update_state(root: Path, change: Callable[[dict[str, Any]], Any]) -> None:
-    """Apply `change` to state.json in one swap; raises when it cannot be read, checked or written.
-    shortcut: no lock, like register_session; two writers in the same instant can lose one change. Add a lock when
-    several conversations really write at once."""
-    data, problem = read_state(root)
-    if data is None:
-        raise PlatformError(problem)
-    change(data)
-    if errors := validate_state(data):
-        raise PlatformError(f"寫進 state.json 的內容不對（{'；'.join(errors[:3])}）")
-    path = state_path(root)
-    temp = path.with_name(path.name + ".yunstack-tmp")
-    temp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.replace(temp, path)
+    """Apply `change` to the runtime part in one swap, read and written under the state lock (021); raises when it
+ cannot be read, checked or written (TimeoutError, an OSError, when the lock never comes free)."""
+    with state_store.locked(root):
+        data, problem = read_state(root)
+        if data is None:
+            raise PlatformError(problem)
+        change(data)
+        if errors := validate_state(data):
+            raise PlatformError(f"寫進 state.json 的內容不對（{'；'.join(errors[:3])}）")
+        state_store.write_runtime(root, data)  # only runtime keys change here (seen turns, the coordinator)
 
 
 def _default_runner(argv: list[str], env: dict[str, str], stdin_text: str | None = None) -> tuple[int, str, str]:
@@ -1319,6 +1352,84 @@ def _entry_key(entry: dict[str, Any]) -> str:
     return key
 
 
+def _accept(root: Path, platform: str, args: argparse.Namespace, runner: Runner) -> int:
+    """The main session says this sub-session's work passed: archive or keep it per the settings, then drop it from
+    sessions. Only a registered sub-session is touched; on failure it stays registered, so the same command can be rerun."""
+    if platform == NO_PLATFORM:
+        print("none 平台沒有子 session 可封存，不用動作")
+        return 0
+    data, problem = read_state(root)
+    if data is None:
+        raise PlatformError(f"{problem}：要從這裡找 {args.address!r}")
+    keys = ("address", "mira_address", "hc_address")
+    entry = next((s for s in data["sessions"] if args.address and args.address in [s.get(k) for k in keys]), None)
+    if entry is None:
+        raise PlatformError(f"在 state.json 的 sessions 找不到 {args.address!r}：沒登記，或已經回報過；沒有動任何對話")
+    name = entry["address"]
+    reason = keep_reason(load_valid_config(project_root=root), entry["role"])
+    mine = [v for v in (os.environ.get(platform_mira.SESSION_ENV), os.environ.get("HC_TERMINAL_ID")) if v]
+    target = name
+    # herdr: only a lookup turns the name into a terminal id, so a kept session needs it too to tell whether it is this one
+    if platform == "herdr" and (not reason or os.environ.get("HC_TERMINAL_ID")):
+        # the preview looks it up too (only `hc ls`), so it names the terminal accept archives (021)
+        target = resolve_herdr_addresses([name], runner=runner, root=root)[0]
+    elif platform == "mira" and not reason:
+        target = _entry_key(entry)
+    main_session = (data.get("coordinator") or {}).get("mira_address")
+    its_own = any(a in mine for a in (target, entry.get("mira_address"), entry.get("hc_address")))
+    if entry["role"] == "coordinator" or its_own or (main_session and entry.get("mira_address") == main_session):
+        raise PlatformError(f"{name} 是主 session 或目前這個對話，不封存；accept 只收子 session")
+    if platform == "subagent":
+        done = "子代理沒有對話可封存"
+    elif reason:
+        done = f"已保留對話（{reason}）"
+    else:
+        done = f"已封存對話（{target}），內容仍可讀"
+    if args.dry_run:
+        if platform != "subagent" and not reason:
+            execute(plan_archive(platform, target), dry_run=True)
+        print(f"（不執行）{name}（{entry['role']}）：{done}，並從 sessions 移除")
+        return 0
+    try:
+        if platform == "mira" and not reason:
+            platform_mira.archive(runner, target)
+        elif platform == "herdr" and not reason and (code := execute(plan_archive(platform, target), runner=runner)):
+            raise PlatformError(f"hc 失敗（結束碼 {code}，原因見上一行）")
+        if platform != "subagent":
+            _record_session_end(root, {name}, keys=("address",))
+        _update_state(root, lambda now: now.update(
+            sessions=[s for s in now["sessions"] if [s.get(k) for k in keys] != [entry.get(k) for k in keys]]))
+    except (PlatformError, OSError, ValueError) as exc:
+        raise PlatformError(f"{name} 沒處理完：{exc}。它仍在 sessions；排除原因後重跑 accept {name}，"
+                            f"對話已經不存在就改用 state_ctl.py drop-session {name}") from exc
+    print(f"[OK] {name}（{entry['role']}）驗收通過：{done}，已從 sessions 移除")
+    return 0
+
+
+def _archive_old_main(root: Path, platform: str, opener: Callable[[], Any], runner: Runner) -> int:
+    """The new main session reported its takeover: archive the conversation this command runs in, per the settings.
+    `opener` gives the conversation the new one was opened from; any other conversation is left alone."""
+    mine = os.environ.get(platform_mira.SESSION_ENV if platform == "mira" else "HC_TERMINAL_ID") or ""
+    try:
+        if reason := keep_reason(load_valid_config(project_root=root), "coordinator"):
+            print(f"舊主對話保留（{reason}）")
+            return 0
+        if not mine or opener() != mine:
+            print("沒封存舊主：認不出舊主（這個指令不是在開出新主的那個對話裡跑的）；要封存請自己來")
+            return 0
+        print(f"封存舊主 {mine}（內容仍可讀）", flush=True)  # before the archive: on herdr it ends this very terminal
+        if platform == "mira":
+            platform_mira.archive(runner, mine, stop=False)
+        elif code := execute(plan_archive(platform, mine), runner=runner):
+            raise PlatformError(f"hc 失敗（結束碼 {code}，原因見上一行）")
+    except (PlatformError, OSError, ValueError) as exc:
+        print(f"[FAIL] 舊主沒封存：{exc}。新主{TAKEOVER_WORD}仍然有效，舊主照樣停止派工；排除原因後補做："
+              f'python "{Path(__file__).resolve().as_posix()}" --project "{root.resolve().as_posix()}" '
+              f"archive {mine or '<舊主位址>'}")
+        return 1
+    return 0
+
+
 def _mira_sessions(root: Path) -> list[dict[str, Any]]:
     data, problem = read_state(root)
     if data is None:
@@ -1455,7 +1566,7 @@ def _mira_takeover(root: Path, args: argparse.Namespace, runner: Runner) -> int:
     if problem := _validate_wait_done_args(TAKEOVER_WORD, 5, timeout):
         raise PlatformError(problem)
     if args.dry_run:
-        print(f"每 5 秒看一次 state.json 的 coordinator.mira_address 是不是 {key}，最多等 {timeout:g} 秒；是才可退出舊主")
+        print(f"每 5 秒看一次 state.json 的 coordinator.mira_address 是不是 {key}，最多等 {timeout:g} 秒；是才可退出舊主，並照設定封存舊主")
         return 0
 
     def look() -> tuple[bool, str] | None:
@@ -1475,17 +1586,29 @@ def _mira_takeover(root: Path, args: argparse.Namespace, runner: Runner) -> int:
     ok, why = platform_mira.poll(look, timeout, 5) or (False, f"還沒回報「{TAKEOVER_WORD}」")
     if ok:
         print(f"[OK] {args.address} 已回報「{TAKEOVER_WORD}」，舊主可以退出")
-        return 0
-    print(f"[FAIL] {args.address}：{why}，舊主先別退出")
+        return _archive_old_main(root, "mira", lambda: platform_mira.field(
+            platform_mira.get_row(runner, key), "spawnedFrom", str, "sessions", optional=True), runner)
+    print(f"[FAIL] {args.address}：{why}，舊主先別退出，也沒封存舊主")
     return 1
+
+
+def _rotate_handoff(root: Path, handoff: str, required: bool = True, dry_run: bool = False) -> str:
+    """The handoff file the new coordinator reads: the main branch's copy when the main session sits on a feature
+ branch (tools/state_store.py); when there is none anywhere, raises, or with required=False keeps the name given."""
+    found = state_store.handoff_file(root, handoff, write=not dry_run)
+    if found is None and not required:
+        return handoff
+    if found is None:
+        raise PlatformError(f"找不到交接檔 {handoff}（工作目錄和主幹都沒有）：沒開新主；先寫好交接檔")
+    return Path(found).resolve().relative_to(root.resolve()).as_posix() if Path(found).resolve().is_relative_to(
+        root.resolve()) else found
 
 
 def _mira_rotate(root: Path, args: argparse.Namespace, runner: Runner) -> int:
     role, engine = _role(root, "coordinator")
-    if not (root / args.handoff).is_file():
-        raise PlatformError(f"找不到交接檔 {args.handoff}：沒開新主；先寫好交接檔")
     _mira_sessions(root)  # the new coordinator reports through state.json: unusable means nothing is opened
-    steps = plan_rotate("mira", role, engine, args.handoff, cwd=str(root.resolve()))
+    handoff = _rotate_handoff(root, args.handoff, dry_run=args.dry_run)
+    steps = plan_rotate("mira", role, engine, handoff, cwd=str(root.resolve()))
     if args.dry_run:
         return execute(steps, dry_run=True)
     key = platform_mira.open_session(runner, steps[0][1])
@@ -1591,6 +1714,8 @@ def main(argv: list[str] | None = None, runner: Runner = _default_runner) -> int
     send.add_argument("text")
     broadcast = sub.add_parser("broadcast")
     broadcast.add_argument("text")
+    accept = sub.add_parser("accept", help="主 session 驗收通過後回報：照設定封存或保留，並從 sessions 移除")
+    accept.add_argument("address", help="子 session 名稱或位址（要登記在 sessions）")
     archive = sub.add_parser("archive")
     archive.add_argument("address")
     rotate = sub.add_parser("rotate")
@@ -1647,6 +1772,8 @@ def main(argv: list[str] | None = None, runner: Runner = _default_runner) -> int
             else:
                 print(format_capabilities(cap))
             return 0
+        if args.action == "accept":
+            return _accept(root, platform, args, runner)
         if args.action == "spawn":
             if args.name is not None:
                 validate_session_name(args.name)
@@ -1655,6 +1782,13 @@ def main(argv: list[str] | None = None, runner: Runner = _default_runner) -> int
                 _warn_handoff(root)
             role, engine = _role(root, args.role, args.index)
             check_task_file(args.task, args.worktree)
+            if platform in REGISTERING_PLATFORMS:  # before an account is picked: that may already prepare a machine
+                try:
+                    require_state(root)
+                except PlatformError as exc:
+                    if not args.dry_run:
+                        raise
+                    print(f"[WARN] 正式執行會拒絕：{exc}")
             account = _pick_account(root, engine, role=role, on=args.on, runner=runner) if platform == "herdr" else None
             effective_on = args.on or (account.get("on") if account else None)
             runtime = load_valid_config(project_root=root)["runtime"]
@@ -1724,13 +1858,14 @@ def main(argv: list[str] | None = None, runner: Runner = _default_runner) -> int
         elif args.action == "rotate":
             role, engine = _role(root, "coordinator")
             runtime = load_valid_config(project_root=root)["runtime"]
-            steps = plan_rotate(platform, role, engine, args.handoff, cwd=str(root.resolve()),
+            steps = plan_rotate(platform, role, engine, _rotate_handoff(root, args.handoff, required=False, dry_run=args.dry_run),
+                                cwd=str(root.resolve()),
                                 auto_trust=runtime.get("auto_trust_worktree", True))
         elif args.action == "takeover":
             if platform != "herdr":
                 print(
                     f"無法起新主，請使用者轉告（{platform} 平台）：新對話單獨印一行「{TAKEOVER_WORD}」，"
-                    "由使用者轉告後舊主才停止派工"
+                    "由使用者轉告後舊主才停止派工；舊主的對話程式封存不了，留給使用者自己處理"
                 )
                 return 0
             if not args.address and args.timeout is not None:
@@ -1758,17 +1893,17 @@ def main(argv: list[str] | None = None, runner: Runner = _default_runner) -> int
                 except ValueError:
                     terminal = None
                 if not isinstance(terminal, dict):
-                    print(f"[FAIL] 查不到 {args.address}，舊主先別退出：{(err or answer).strip()[:200]}")
+                    print(f"[FAIL] 查不到 {args.address}，舊主先別退出，也沒封存舊主：{(err or answer).strip()[:200]}")
                     return 1
                 if not _is_live_terminal(terminal):
-                    print(f"[FAIL] {args.address} 已經結束，沒有人接手，舊主先別退出")
+                    print(f"[FAIL] {args.address} 已經結束，沒有人接手，舊主先別退出，也沒封存舊主")
                     return 1
                 if (terminal.get("labels") or {}).get("takeover") == "1":
                     print(f"[OK] {args.address} 已回報「{TAKEOVER_WORD}」，舊主可以退出")
-                    return 0
+                    return _archive_old_main(root, "herdr", lambda: terminal.get("parent"), runner)
                 left = deadline - time.monotonic()
                 if left <= 0:
-                    print(f"[FAIL] {args.address} 還沒回報「{TAKEOVER_WORD}」，舊主先別退出")
+                    print(f"[FAIL] {args.address} 還沒回報「{TAKEOVER_WORD}」，舊主先別退出，也沒封存舊主")
                     return 1
                 time.sleep(min(5, left))
         elif args.action == "triage_auth":

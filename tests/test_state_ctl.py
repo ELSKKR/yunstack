@@ -344,6 +344,70 @@ class TestCli(unittest.TestCase):
             self.assertEqual((Path(tmp) / ".yunstack" / "state.json").read_text(encoding="utf-8"), before)
 
 
+class TestAddSpec(unittest.TestCase):
+    """register a spec without editing state.json by hand."""
+
+    def _run(self, tmp, *args):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = state_main(["add-spec", *args, "--project", tmp])
+        return code, out.getvalue()
+
+    def _specs(self, tmp):
+        return json.loads((Path(tmp) / ".yunstack" / "state.json").read_text(encoding="utf-8"))["specs"]
+
+    def test_adds_todo_spec_with_dependencies(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / ".yunstack").mkdir()
+            data = state(specs=[{"id": "001-login", "status": "done", "depends_on": []}])
+            (Path(tmp) / ".yunstack" / "state.json").write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            code, out = self._run(tmp, "002-export", "--depends-on", "001-login")
+            self.assertEqual(code, 0, out)
+            self.assertEqual(self._specs(tmp)[-1], {"id": "002-export", "status": "todo", "depends_on": ["001-login"]})
+            code, out = self._run(tmp, "003-report")
+            self.assertEqual(code, 0, out)
+            self.assertEqual(self._specs(tmp)[-1]["depends_on"], [])
+
+    def test_refuses_duplicate_or_unknown_dependency_and_writes_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / ".yunstack").mkdir()
+            data = state(specs=[{"id": "001-login", "status": "done", "depends_on": []}])
+            path = Path(tmp) / ".yunstack" / "state.json"
+            path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            before = path.read_text(encoding="utf-8")
+            for args in (("001-login",), ("002-export", "--depends-on", "999-nope")):
+                with self.subTest(args=args):
+                    code, out = self._run(tmp, *args)
+                    self.assertEqual(code, 1, out)
+                    self.assertIn("[FAIL]", out)
+                    self.assertEqual(path.read_text(encoding="utf-8"), before)
+
+
+class TestDropSession(unittest.TestCase):
+    """sessions live in .yunstack/state/runtime.json: removing one after archive needs no hand-edited JSON."""
+
+    def test_drops_one_session_without_touching_state_json(self):
+        from tools.state_store import read_state, write_runtime
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / ".yunstack").mkdir()
+            data = state()
+            path = Path(tmp) / ".yunstack" / "state.json"
+            path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            live = read_state(tmp)[0]
+            live["sessions"] = [{"spec": None, "role": "implementer", "address": a, "branch": "b", "account": "預設",
+                                 "started_at": "2026-12-19T00:00:00+08:00"} for a in ("impl-a", "impl-b")]
+            write_runtime(tmp, live)
+            before = path.read_bytes()
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = state_main(["drop-session", "impl-a", "--project", tmp])
+            self.assertEqual(code, 0, out.getvalue())
+            self.assertEqual([s["address"] for s in read_state(tmp)[0]["sessions"]], ["impl-b"])
+            self.assertEqual(path.read_bytes(), before)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(state_main(["drop-session", "nobody", "--project", tmp]), 1)
+
+
 class TestCliFailures(unittest.TestCase):
     def test_init_into_missing_folder_fails_without_traceback(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1471,6 +1535,56 @@ class TestHandoffReminderAfterMerge(ReadyCase):
         self.assertEqual(code, 0, out)
         self.assertIn("已在主幹", out)
         self.assertNotIn(state_ctl.HANDOFF_REMINDER_MARK, out)
+
+
+class TestUnreportedSessions(ReadyCase):
+    """A merged spec and a handoff name the sub-sessions nobody reported as accepted yet; neither is blocked by it."""
+    run_state = TestHandoffReminderAfterMerge.run_state
+    ROWS = [("003-report", "implementer", "impl-003"), ("003-report", "notifier_summary", "sum-003"),
+            ("001-login", "implementer", "impl-001"), ("002-export", "spec_writer", "writer-002"),
+            (None, "advisor", "advisor-1"), (None, "coordinator", "main-1")]
+
+    def setUp(self):
+        super().setUp()
+        data = copy.deepcopy(VALID)
+        data["specs"][0]["status"] = "done"
+        data["sessions"] = [{"spec": spec, "role": role, "address": name, "branch": "b"} for spec, role, name in self.ROWS]
+        (self.root / ".yunstack" / "state.json").write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+    def named(self, out):
+        import re
+        return re.findall(r"platform_ctl\.py.* accept (\S+)", out)
+
+    def test_merge_names_every_session_of_that_spec_before_the_handoff_block(self):
+        for mode in ("pr-workflow", "local-only"):
+            with self.subTest(remote_mode=mode):
+                self.write_workflow("", extra=f"git:\n  remote_mode: {mode}\n")
+                code, out = self.run_state("merge", "003-report", self.head)
+                self.assertEqual(code, 0, out)
+                self.assertEqual(self.named(out), ["impl-003", "sum-003"])
+                self.assertIn("impl-003（implementer）", out)
+                self.assertLess(out.index("accept sum-003"), out.index(state_ctl.HANDOFF_REMINDER_MARK))
+
+    def test_a_failed_merge_names_none(self):
+        self.prs = []
+        code, out = self.run_state("merge", "003-report", self.head)
+        self.assertEqual((code, self.named(out)), (1, []), out)
+
+    def test_handoff_names_merged_specs_and_sessions_without_a_spec(self):
+        self.assertEqual(self.named(self.run_state("handoff")[1]), ["impl-001", "advisor-1"])
+        state_ctl.record_timeline_event(self.root, "spec_merged", spec="003-report")
+        code, out = self.run_state("handoff")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.named(out), ["impl-003", "sum-003", "impl-001", "advisor-1"])
+
+    def test_switched_off_kept_or_unreadable_settings_print_none_and_never_block(self):
+        for extra, left in (("runtime:\n  auto_archive: false\n", []),
+                            ("runtime:\n  auto_archive_keep: [advisor]\n", ["impl-001"]),
+                            ("runtime:\n  auto_archive_keep: [nobody]\n", [])):
+            with self.subTest(extra=extra):
+                self.write_workflow("", extra=extra)
+                code, out = self.run_state("handoff")
+                self.assertEqual((code, self.named(out)), (0, left), out)
 
 
 class TestDispatchableHandoffWarning(unittest.TestCase):

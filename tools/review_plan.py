@@ -28,7 +28,8 @@ With --spec (item 6):
 
 
 - base defaults to verification.review_rules_ref (unwritten: git.main_branch), the same ref the reviewers read
- REVIEW.md from.
+ REVIEW.md from. A base given on the command line is also check_spec's base: on a branch stacked on another
+ feature branch, give the lower branch and neither the diff nor the post check counts the lower branch's files.
 - --write-tasks writes one task file per reviewer under .yunstack/state/review/<spec>/ and adds its path as
  `task`: range, what the role looks at, the reproduction it must attach, the spec, and the scan of this
  PR from every review.static_analysis tool, or why it could not be read.
@@ -60,6 +61,7 @@ from tools.check_spec import (
     UNHANDLED_PREFIX, check, evidence_freshness, missing_scan_problems, read_text, review_findings, stop_reasons,
 )
 from tools.git_cmd import run_git, untracked_outside_workspaces
+from tools.session_archive import unreported
 from tools.workflow_config import (
     ANALYZERS_DIR, BY_RISK, load_valid_config, parse_yaml_text, role_choices, validate_roles,
 )
@@ -212,6 +214,7 @@ def review_plan(root: Path | str, base: str | None = None, high_risk: bool = Fal
     except (OSError, ValueError) as exc:
         raise PlanError(str(exc)) from exc
     review = config["review"]
+    explicit_base = base  # given on the command line: check_spec compares with it too (stacked branches)
     base = base or config["verification"]["review_rules_ref"]  # unwritten it is git.main_branch
     round_info: dict[str, Any] = {"round": None, "kind": "完整審查", "since": None}
     git_ctx: dict[str, Any] = {}
@@ -232,7 +235,8 @@ def review_plan(root: Path | str, base: str | None = None, high_risk: bool = Fal
             raise PlanError("根因掃描沒寫，不排下一輪：\n" + "\n".join("- " + p for p in missing))
         stop_loss = _stop_loss(text, findings, review["max_rounds"])
         _, problems = evidence_freshness(spec_path, root)  # reruns stale command evidence before the check reads it
-        problems += check(spec_path, config=config, project_root=root, stage="post", _git_ctx=git_ctx)  # reports unreadable files itself
+        problems += check(spec_path, config=config, project_root=root, stage="post", _git_ctx=git_ctx,
+                          base=explicit_base)  # reports unreadable files itself
         if stop_loss:  # the open importants are what the convergence round and triage are for
             problems = [p for p in problems if not p.startswith((UNHANDLED_PREFIX, TODO_REFUSED_PREFIX))]
         if problems:
@@ -610,6 +614,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[FAIL] {exc}")
         return 1
     print(json.dumps(plan, ensure_ascii=False, indent=2) if args.json else render_text(plan))
+    if args.spec:
+        spec = Path(args.spec).name
+        hints = unreported(Path(args.project), lambda of, role: of == spec and (
+            role in ("implementer", "blackbox_tester") or role.startswith("reviewer_")))
+        if hints:
+            print("\n".join(hints), file=sys.stderr)  # stdout may be JSON
     return 0
 
 

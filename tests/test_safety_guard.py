@@ -467,6 +467,32 @@ class TestPipeExitCodeGuard(unittest.TestCase):
                     reasons = check(cmd, shell, proj, proj, STRICT)
                     self.assertEqual(reasons, [], f"must not false-block: {cmd} -> {reasons}")
 
+    def test_read_only_git_pipes_are_allowed_but_writing_git_is_not(self):
+        """reading git history or the working tree has no exit code worth protecting."""
+        from hooks.safety_guard import STRICT, check
+
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp) / "proj"
+            proj.mkdir()
+            for cmd in ("git show abc123:docs/a.md | tail -20", "git log --oneline -20 | head",
+                        "git -C ../other diff --stat main | tail -5", "git --no-pager status --short | head",
+                        "git ls-files | head -50", "git branch -a | head", "git rev-parse HEAD | head -1",
+                        "git blame app.py | head -40", "git ls-tree --name-only HEAD docs/ | head",
+                        "git branch --list 'feat/*' | head", "git tag -l | tail", "git config --get user.name | head",
+                        "git remote -v | head", "git worktree list | head", "git stash list | head",
+                        "git branch --sort=-committerdate | head", "git branch --sort -committerdate --list 'f*' | head"):
+                with self.subTest(cmd=cmd):
+                    self.assertEqual(check(cmd, "bash", proj, proj, STRICT), [], cmd)
+            for cmd in ("git commit -m x | tail -5", "git push origin feat | tail -3", "git merge feat | head",
+                        "git -C ../other pull | tail", "git show HEAD | tail -5 && git commit -m x",
+                        "git branch --track new origin/x | head", "git branch -df old | head", "git branch -u origin/x | tail",
+                        "git tag --annotate v1 -m x | head", "git config user.name list | head",
+                        "git config --get-regexp x --add y z | head", "git remote set-branches o x | head",
+                        "git worktree add ../x | head", "git branch --sort=refname newb | head",
+                        "git tag --sort=refname t1 | head", "git branch --format=%(refname) newb | head"):
+                with self.subTest(cmd=cmd):
+                    self.assertTrue(check(cmd, "bash", proj, proj, STRICT), cmd)
+
     def test_blocks_bash_pipe_stderr_and_multistage_pipelines(self):
         from hooks.safety_guard import STRICT, check
 

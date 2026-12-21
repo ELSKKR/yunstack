@@ -673,6 +673,194 @@ class TestPresetBase(PanelCase):
         self.assertEqual(sp.Target(self.project, "mine").base()["retro"], wc.load_preset("yy")["retro"])
 
 
+    def test_rename_follows_every_way_base_can_be_written(self):
+        """021: quotes or a trailing comment on `base:` used to keep the old name, so unhiding the old one
+ later changed what the preset reads."""
+        home = Path(os.environ["YUNSTACK_HOME"]) / "presets"
+        home.mkdir(parents=True)
+        files = {
+            "plain": "base: personal-app\n",
+            "commented": "# my notes\nbase: personal-app  # built on the app preset\nretro:\n  max_human_items: 9  # keep\n",
+            "double": 'base: "personal-app" # quoted\n',
+            "single": "base: 'personal-app'\n",
+            "spaced": "base  :   personal-app   \n",
+            "other": "base: team-prod  # personal-app is not its base\n",
+        }
+        for stem, text in files.items():
+            (home / f"{stem}.yaml").write_text(text, encoding="utf-8")
+        (home / "personal-app.yaml").write_text("git:\n  main_branch: trunk\n", encoding="utf-8")
+        before = {stem: wc.load_preset(stem) for stem in files}
+        sp.rename_preset("personal-app", "yy")
+        for stem in files:
+            with self.subTest(stem=stem):
+                text = (home / f"{stem}.yaml").read_text(encoding="utf-8")
+                data = wc.parse_yaml_text(text)
+                self.assertEqual(wc.preset_base(data, stem), "team-prod" if stem == "other" else "yy")
+                old_lines = [l for l in files[stem].splitlines() if not l.lstrip().startswith("base")]
+                self.assertEqual([l for l in text.splitlines() if not l.lstrip().startswith("base")], old_lines)
+        self.assertIn("# built on the app preset", (home / "commented.yaml").read_text(encoding="utf-8"))
+        self.assertIn("# quoted", (home / "double.yaml").read_text(encoding="utf-8"))
+        self.assertEqual((home / "other.yaml").read_text(encoding="utf-8"), files["other"])
+        sp.unhide_preset("personal-app")
+        for stem in files:
+            with self.subTest(after_unhide=stem):
+                after = wc.load_preset(stem)
+                self.assertEqual({k: v for k, v in after.items() if k != "preset"},
+                                 {k: v for k, v in before[stem].items() if k != "preset"})
+
+    def test_rename_follows_a_base_written_under_an_earlier_name(self):
+        """A file still naming the built-in that was renamed to yy reads yy; renaming yy again must move it too,
+ or unhiding the built-in later sends it back to the factory values."""
+        home = Path(os.environ["YUNSTACK_HOME"]) / "presets"
+        home.mkdir(parents=True)
+        (home / "yy.yaml").write_text("base: personal-app\ngit:\n  main_branch: trunk\n", encoding="utf-8")
+        (home / "mine.yaml").write_text("base: personal-app  # written before the first rename\n", encoding="utf-8")
+        (home / "_index.json").write_text('{"renamed": {"personal-app": "yy"}, "hidden": ["personal-app"]}',
+                                          encoding="utf-8")
+        before = wc.load_preset("mine")
+        self.assertEqual(before["git"]["main_branch"], "trunk")
+        sp.rename_preset("yy", "zz")
+        sp.unhide_preset("personal-app")
+        after = wc.load_preset("mine")
+        self.assertEqual(after["git"]["main_branch"], "trunk")
+        self.assertIn("# written before the first rename", (home / "mine.yaml").read_text(encoding="utf-8"))
+
+class TestAutoArchivePanel(PanelCase):
+    KEEP = "runtime.auto_archive_keep"
+
+    def test_shows_the_default_and_saves_both_settings(self):
+        self.serve()
+        rows = self.items()
+        self.assertEqual((rows["runtime.auto_archive"]["current"], rows["runtime.auto_archive"]["preset"]), (True, True))
+        self.assertEqual((rows[self.KEEP]["current"], rows[self.KEEP]["preset"]), ([], []))
+        self.assertEqual(rows[self.KEEP]["checks"], list(wc.ROLE_NAMES))  # picked from a list, not typed
+        status, data = self.save({"runtime.auto_archive": False, self.KEEP: ["advisor", "coordinator"]})
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["restart"], [])  # read every time a session is accepted: nothing to restart
+        cfg = wc.load_valid_config(project_root=self.root)
+        self.assertIs(cfg["runtime"]["auto_archive"], False)
+        self.assertEqual(cfg["runtime"]["auto_archive_keep"], ["advisor", "coordinator"])
+        self.assertEqual(self.items()[self.KEEP]["current"], ["advisor", "coordinator"])
+
+    def test_unknown_role_is_not_saved_and_is_named_beside_the_setting(self):
+        self.serve()
+        before = self.workflow()
+        status, data = self.save({self.KEEP: ["advizor"]})
+        self.assertEqual(status, 400)
+        self.assertIn("advizor", data["errors"][self.KEEP])
+        self.assertEqual(self.workflow(), before)
+
+    def test_unattended_apply_takes_one_role_or_a_json_list(self):
+        for value, want in (("advisor", ["advisor"]), ('["advisor", "implementer"]', ["advisor", "implementer"])):
+            with self.subTest(value=value):
+                path, parsed = sp.parse_set_arg(f"{self.KEEP}={value}")
+                sp.apply_settings(self.root, changes={path: parsed})
+                self.assertEqual(wc.load_valid_config(project_root=self.root)["runtime"]["auto_archive_keep"], want)
+        with self.assertRaisesRegex(sp.PanelError, "advizor"):
+            sp.apply_settings(self.root, changes={self.KEEP: "advizor"})
+
+    def test_a_preset_can_hold_the_settings(self):
+        self.serve()
+        self.call("/api/preset-new", {"name": "mine", "base": "personal-app"})
+        status, data = self.save({self.KEEP: ["advisor"]}, preset_target="mine")
+        self.assertEqual(status, 200, data)
+        self.assertEqual(wc.load_preset("mine")["runtime"]["auto_archive_keep"], ["advisor"])
+
+
+class TestRenamedPresetWithBetaPrefix(PanelCase):
+    """`preset: beta/<old name>` reads the renamed preset everywhere, the same as `preset: <old name>`."""
+
+    def setUp(self):
+        super().setUp()
+        home = Path(os.environ["YUNSTACK_HOME"]) / "presets"
+        home.mkdir(parents=True)
+        (home / "newname.yaml").write_text("base: personal-app\ngit:\n  main_branch: trunk\nretro:\n  max_human_items: 9\n",
+                                           encoding="utf-8")
+        (home / "_index.json").write_text('{"renamed": {"team-prod": "newname"}, "hidden": ["team-prod"]}', encoding="utf-8")
+
+    def rows(self, preset):
+        (self.root / ".yunstack" / "workflow.yaml").write_text(f"preset: {preset}\n", encoding="utf-8")
+        project = sp.Project(self.root)
+        state = project.state("zh", sp.Target(project))
+        return {i["path"]: (i["current"], i["preset"]) for s in state["sections"] for i in s["items"]}
+
+    def test_current_and_preset_values_both_follow_the_new_name(self):
+        rows = self.rows("beta/team-prod")
+        self.assertEqual(rows["retro.max_human_items"], (9, 9))
+        self.assertEqual(rows["git.main_branch"], ("trunk", "trunk"))
+        self.assertEqual(rows, self.rows("team-prod"))
+
+    def test_setup_compares_the_main_branch_with_the_renamed_preset(self):
+        for detected, written in (("trunk", False), ("main", True)):
+            with self.subTest(detected=detected), tempfile.TemporaryDirectory() as tmp:
+                with mock.patch("tools.settings_panel.detect_default_branch", return_value=detected):
+                    lines = sp.apply_settings(tmp, setup=True, preset="beta/team-prod", roles_template="single-claude")
+                self.assertEqual(any("main_branch" in line for line in lines), written, lines)
+
+    def test_renaming_moves_a_project_written_with_the_prefix(self):
+        (self.root / ".yunstack" / "workflow.yaml").write_text("preset: beta/newname\n", encoding="utf-8")
+        self.serve()
+        self.assertEqual(self.call("/api/preset-rename", {"old": "newname", "new": "third"})[0], 200)
+        self.assertIn("preset: third", self.workflow())
+
+
+class TestBlankPresetBase(PanelCase):
+    """`base:` written but not a preset name is a mistake in that file: the panel stays open and says so, like load_preset."""
+
+    def test_marked_broken_with_the_same_reason_and_editing_says_it(self):
+        home = Path(os.environ["YUNSTACK_HOME"]) / "presets"
+        home.mkdir(parents=True)
+        cases = [("mine", 'base: ""\n'), ("research", "base:\nreview:\n  max_rounds: 9\n")]
+        cases += [(name, f"base: {value}\n") for name in ("mine", "research") for value in ("false", "0", "[]", "{}")]
+        for name, text in cases:
+            with self.subTest(name=name, text=text):
+                (home / f"{name}.yaml").write_text(text, encoding="utf-8")
+                with self.assertRaises(ValueError) as caught:
+                    wc.load_preset(name)
+                self.serve()
+                broken = {p["value"]: p for p in self.state()["presets"]}[name]["broken"]
+                self.assertEqual(broken, str(caught.exception))
+                self.assertIn("base:", broken)
+                status, data = self.call(f"/api/state?preset={name}")
+                self.assertEqual((status, data.get("error")), (400, broken))
+                status, data = self.call("/api/save", {"changes": {"review.max_rounds": 8}, "preset_target": name})
+                self.assertEqual((status, data.get("error")), (400, broken))
+
+    def test_edited_text_with_a_wrong_base_is_never_read_as_its_own_base(self):
+        target = sp.Target(sp.Project(self.root), "research")
+        for value in ("false", "0", "[]", "{}", '""', ""):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "base:"):
+                target.base(f"base: {value}\n")
+
+    def test_a_preset_named_like_a_number_or_true_can_still_be_a_base(self):
+        self.serve()
+        for name in ("123", "true", "null"):
+            with self.subTest(name=name):
+                child, renamed = f"on-{name}", f"new-{name}"
+                for body in ({"name": name, "base": "personal-app"}, {"name": child, "base": name}):
+                    status, data = self.call("/api/preset-new", body)
+                    self.assertEqual(status, 200, data)
+                self.assertEqual(wc.load_preset(child)["preset"], child)
+                self.assertEqual(self.state(preset=child)["target"]["base"], name)
+                self.assertEqual(self.call("/api/preset-rename", {"old": name, "new": renamed})[0], 200)
+                self.assertEqual(self.state(preset=child)["target"]["base"], renamed)
+        self.assertEqual(self.call("/api/preset-rename", {"old": "new-123", "new": "456"})[0], 200)
+        self.assertEqual(self.state(preset="on-123")["target"]["base"], "456")
+
+    def test_unwritten_base_edits_an_override_on_the_factory_preset(self):
+        home = Path(os.environ["YUNSTACK_HOME"]) / "presets"
+        home.mkdir(parents=True)
+        factory = wc.load_preset("research")
+        (home / "research.yaml").write_text("review:\n  max_rounds: 9\n", encoding="utf-8")
+        self.serve()
+        state = self.state(preset="research")
+        self.assertEqual(state["target"]["base"], "research")
+        rows = self.items(state)
+        self.assertEqual((rows["review.max_rounds"]["current"], rows["review.max_rounds"]["preset"]),
+                         (9, factory["review"]["max_rounds"]))
+        self.assertEqual({p["value"]: p for p in state["presets"]}["research"]["broken"], "")
+
+
 class TestDeleteInUse(PanelCase):
     """ (審查第 2 輪使用者定): a preset anything visible still uses cannot be deleted, and the panel says who
  before the delete button is pressed."""
@@ -1145,6 +1333,22 @@ class TestNonHookEngineWarning(PanelCase):
         body = page[start:page.index("\n}\n", start)]
         self.assertIn("hook_warnings", body)
         self.assertIn("hooks", body)
+
+
+class TestAgyModelList(PanelCase):
+    """The panel offers helium with its own full-name pattern (no generation number) and no hydrogen."""
+
+    def test_role_picker_offers_helium_and_not_hydrogen(self):
+        self.serve()
+        engines = {e["value"]: e for e in self.state()["roles"]["engines"]}
+        models = {m["value"]: m["efforts"] for m in engines["antigravity"]["models"]}
+        self.assertEqual(sorted(models), ["carbon", "helium", "neon"])
+        self.assertEqual(models["helium"], ["low", "medium", "high", "xhigh"])
+
+    def test_full_helium_name_splits_back_into_short_name_and_effort(self):
+        entry = sp.short_entry({"engine": "antigravity", "model": "gemini-helium-xhigh", "effort": "high"},
+                               sp.load_engines())
+        self.assertEqual(entry, {"engine": "antigravity", "model": "helium", "effort": "xhigh"})
 
 
 class TestUnattendedSetupApply(PanelCase):

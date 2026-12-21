@@ -50,6 +50,7 @@ PRICES = {
     "claude-sonnet-5-5": (2, 0.1, 10), "claude-sonnet-5": (2, 0.2, 10), "claude-sonnet-4-6": (3, 0.3, 15),
     "claude-sonnet-4-5": (3, 0.3, 15), "claude-haiku-5-5": (0.1, 0.01, 0.5), "claude-haiku-4-5": (1, 0.1, 5),
     "gemini-4-carbon": (4, 0.2, 20), "gemini-4-neon": (3, 0.15, 15), "gemini-4-hydrogen": (1.5, 0.075, 7.5),
+    "gemini-helium": (1.5, 0.075, 7.5),  # copied 2026-12-21, same page
 }
 MODEL_SUFFIX_RE = re.compile(r"-(?:\d{8}|minimal|low|medium|high|xhigh|max)$")  # a release date, or agy's effort
 # Relative weight of each token kind against the subscription quota, in Sonnet 1-hour-cache-write tokens, from the

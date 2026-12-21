@@ -24,8 +24,13 @@
 | read | 讀回報 |
 | send | 傳話給一個幫手 |
 | broadcast | 通知全部（模式切換） |
-| archive | 封存不刪 |
+| archive | 封存不刪（直接下，不看自動封存設定） |
 | rotate | 主 session 換手 |
+
+另有兩個照 `runtime.auto_archive`（沒寫算開）與 `runtime.auto_archive_keep`（保留的崗位，沒寫算沒有）決定要不要封存的動作：
+
+- `accept <位址>`：主 session 收下產出後回報驗收通過，程式封存或保留那個子 session，並從 `sessions` 移除。只收登記在 `sessions` 的；封存失敗時結束碼非 0、仍留在 `sessions`，可重跑。
+- `takeover <新主位址>`：舊主確認新主已接管後封存自己。要新主是從這個對話開出來的才封存，認不出就不動。
 
 每個平台檔寫這 7 個動作在那個平台怎麼做，以及那個平台才有的坑。另外可用 `python tools/platform_ctl.py capabilities [--json] [--check <能力>]` 查詢目前平台的能力與退路；Skill 一律只看 `<平台> <動作>` 的統一輸出與結束碼，不寫任何特定平台名稱或平台 CLI。
 

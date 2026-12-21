@@ -326,6 +326,44 @@ class TestDeadRefPrefixes(unittest.TestCase):
             self.assertEqual(dead, sorted(f"引用的檔案不存在：{ref}" for ref in refs))
 
 
+class TestDispatchedWorkIsReported(unittest.TestCase):
+    """A Skill or module that dispatches a sub-session also says when to report it accepted."""
+    FLOWS = {"spec_writer": "skills/write-spec/SKILL.md", "implementer": "skills/dispatch/SKILL.md",
+             "reviewer": "skills/review/SKILL.md", "blackbox_tester": "skills/blackbox-test/SKILL.md",
+             "notifier_summary": "skills/ship/SKILL.md", "retro": "skills/retro/SKILL.md",
+             "experimenter": "skills/run-experiment/SKILL.md", "advisor": "modules/advisor.md"}
+
+    def found(self, files):
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, text in files.items():
+                write(Path(tmp) / name, text)
+            return {Path(i["file"]).relative_to(tmp).as_posix() for i in check_consistency(tmp)
+                    if i["code"] == "DISPATCH_WITHOUT_ACCEPT"}
+
+    def test_a_file_that_dispatches_without_a_report_step_is_flagged(self):
+        call = "派工：`<平台> spawn --role experimenter --task <任務單>`\n"
+        files = {"skills/a/SKILL.md": skill("a", call), "modules/b.md": "`platform_ctl.py spawn --role advisor`\n",
+                 "skills/c/SKILL.md": skill("c", call + "收下後 `<平台> accept <位址>`\n"),
+                 "modules/d.md": call + "收下後 `python <yunstack>/tools/platform_ctl.py accept <位址>`\n",
+                 "skills/e/SKILL.md": skill("e", "不派工\n"),
+                 "skills/f/SKILL.md": skill("f", call + "驗收通過（accept）就好\n")}
+        self.assertEqual(self.found(files), {"skills/a/SKILL.md", "modules/b.md", "skills/f/SKILL.md"})
+
+    def test_every_flow_of_this_repo_dispatches_and_reports(self):
+        for flow, name in self.FLOWS.items():
+            with self.subTest(flow=flow):
+                text = (REPO / name).read_text(encoding="utf-8")
+                self.assertRegex(text, r"spawn --role")
+                self.assertRegex(text, r"(<平台>|platform_ctl\.py) accept <位址>")
+
+    def test_fixes_after_the_archive_go_to_a_new_session_and_handoff_names_the_old_main(self):
+        for name in ("dispatch", "ship"):
+            self.assertIn("另開新的實作 session", (REPO / "skills" / name / "SKILL.md").read_text(encoding="utf-8"))
+        handoff = (REPO / "skills" / "handoff" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("自動封存舊主", handoff)
+        self.assertIn("runtime.auto_archive", handoff)
+
+
 class TestConsistencyWiring(unittest.TestCase):
     def test_cli_default_run_includes_consistency_checks(self):
         with tempfile.TemporaryDirectory() as tmp:

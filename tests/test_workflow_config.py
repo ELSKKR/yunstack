@@ -1116,6 +1116,50 @@ class TestSafetyHooksSection(unittest.TestCase):
                          {"r": {"default": "off", "sleep": "block"}, "e": {}})
 
 
+class TestAutoArchiveSettings(unittest.TestCase):
+    """runtime.auto_archive (unwritten: on) and runtime.auto_archive_keep (unwritten: no role is kept)."""
+
+    def errors(self, **runtime):
+        cfg = load_preset("personal-app")
+        cfg["runtime"].update(runtime)
+        return [e for e in validate_config(cfg) if "auto_archive" in e]
+
+    def test_unwritten_is_on_and_keeps_no_role(self):
+        from tools.session_archive import keep_reason
+        cfg = load_preset("personal-app")
+        self.assertEqual(self.errors(), [])
+        for role in ("implementer", "reviewer_bugs", "coordinator"):
+            self.assertIsNone(keep_reason(cfg, role))
+
+    def test_off_keeps_every_role_and_a_listed_role_is_kept_alone(self):
+        from tools.session_archive import keep_reason
+        cfg = load_preset("personal-app")
+        cfg["runtime"]["auto_archive"] = False
+        self.assertIn("runtime.auto_archive", keep_reason(cfg, "implementer"))
+        cfg["runtime"].update(auto_archive=True, auto_archive_keep=["advisor"])
+        self.assertIn("advisor", keep_reason(cfg, "advisor"))
+        self.assertIsNone(keep_reason(cfg, "implementer"))
+
+    def test_good_values_pass(self):
+        for good in ({"auto_archive": False}, {"auto_archive_keep": []}, {"auto_archive_keep": ["advisor", "coordinator"]}):
+            with self.subTest(good=good):
+                self.assertEqual(self.errors(**good), [])
+
+    def test_unknown_role_is_named(self):
+        errors = self.errors(auto_archive_keep=["advisor", "advizor"])
+        self.assertEqual(len(errors), 1, errors)
+        self.assertTrue(errors[0].startswith("runtime.auto_archive_keep"))
+        self.assertIn("advizor", errors[0])
+        self.assertIn("roles.yaml", errors[0])
+
+    def test_wrong_types_are_errors_not_crashes(self):
+        for bad in ({"auto_archive": None}, {"auto_archive": "false"}, {"auto_archive": 1}, {"auto_archive_keep": None},
+                    {"auto_archive_keep": "advisor"}, {"auto_archive_keep": {"advisor": True}},
+                    {"auto_archive_keep": [["advisor"]]}, {"auto_archive_keep": [None]}, {"auto_archive_keep": [1]}):
+            with self.subTest(bad=bad):
+                self.assertTrue(self.errors(**bad))
+
+
 class TestUserPresets(unittest.TestCase):
     """..018: presets in the user folder (~/.yunstack/presets/, here a temp YUNSTACK_HOME)."""
 
@@ -1191,6 +1235,61 @@ class TestUserPresets(unittest.TestCase):
         self.write("b", "base: a\n")
         with self.assertRaises(ValueError):
             load_preset("a")
+
+    def test_blank_base_is_an_error_naming_the_file_and_the_key(self):
+        for blank in ('base: ""', "base:", "base: ''", 'base: " "', "base: null", "base: ~"):
+            with self.subTest(blank=blank):
+                self.write("mine", f"{blank}\nreview:\n  max_rounds: 9\n")
+                with self.assertRaises(ValueError) as caught:
+                    load_preset("mine")
+                self.assertIn("mine.yaml", str(caught.exception))
+                self.assertIn("base:", str(caught.exception))
+
+    def test_blank_base_of_a_builtin_override_or_of_another_presets_base_is_an_error_too(self):
+        self.write("personal-app", 'base: ""\nreview:\n  max_rounds: 9\n')
+        self.write("mine", "base: personal-app\n")
+        for name in ("personal-app", "mine"):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, r"personal-app\.yaml.*base:"):
+                load_preset(name)
+
+    def test_a_base_that_is_not_text_is_an_error_naming_the_file_and_the_key(self):
+        for value in ("false", "true", "0", "123", "1.5", "[]", "{}", "[personal-app]", "\n  name: personal-app"):
+            for name in ("mine", "personal-app"):
+                with self.subTest(value=value, name=name):
+                    self.write(name, f"base: {value}\nreview:\n  max_rounds: 9\n")
+                    with self.assertRaisesRegex(ValueError, rf"{name}\.yaml 讀不了：base:"):
+                        load_preset(name)
+                    (self.presets / f"{name}.yaml").unlink()
+
+    def test_preset_base_is_the_written_name_or_the_presets_own(self):
+        from tools.workflow_config import preset_base
+        self.assertEqual(preset_base({"base": "personal-app"}, "mine"), "personal-app")
+        self.assertEqual(preset_base({"base": "123"}, "mine"), "123")
+        self.assertEqual(preset_base({}, "mine"), "mine")
+        for bad in (None, "", " ", False, 0, [], {}):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "base:"):
+                preset_base({"base": bad}, "mine")
+
+    def test_unwritten_base_still_builds_on_the_factory_builtin(self):
+        factory = load_preset("personal-app")
+        self.write("personal-app", "review:\n  max_rounds: 9\n")
+        merged = load_preset("personal-app")
+        self.assertEqual(merged["review"]["max_rounds"], 9)
+        self.assertEqual(merged["git"], factory["git"])
+
+    def test_renamed_name_is_followed_with_or_without_the_beta_prefix(self):
+        from tools.workflow_config import resolve_preset
+        self.write("newname", "base: personal-app\nreview:\n  max_rounds: 9\n")
+        self.index(renamed={"oldname": "newname"}, hidden=[])
+        self.write("mine", "base: beta/oldname\n")
+        self.assertEqual(resolve_preset("beta/oldname"), resolve_preset("oldname"))
+        self.assertEqual(load_preset("mine")["review"]["max_rounds"], 9)
+
+    def test_override_whose_base_names_itself_with_the_beta_prefix(self):
+        factory = load_preset("team-prod")
+        self.write("team-prod", "base: beta/team-prod\nreview:\n  max_rounds: 9\n")
+        merged = load_preset("team-prod")
+        self.assertEqual((merged["review"]["max_rounds"], merged["git"], merged["maturity"]), (9, factory["git"], "beta"))
 
     def test_ui_language_accepts_only_zh_tw_and_en(self):
         cfg = load_preset("personal-app")

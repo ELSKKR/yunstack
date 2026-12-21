@@ -538,6 +538,40 @@ class TestCheckSpecWorkflowDocs(TemplateRepoCase):
         self.assertEqual(len(problems), 1, problems)
         self.assertIn("trunk", problems[0])
 
+    def test_stacked_branch_compares_with_given_base(self):
+        """on a branch stacked on another feature branch, --base names the lower branch."""
+        lower = self.root / "specs" / "000-lower"
+        lower.mkdir()
+        (lower / "spec.md").write_text("## 目標\n", encoding="utf-8")
+        _git(self.root, "add", "specs/000-lower")
+        _git(self.root, "commit", "-q", "-m", "lower branch work")
+        lower_branch = _git(self.root, "branch", "--show-current").strip()
+        _git(self.root, "checkout", "-q", "-b", "upper")
+        (self.root / "app.py").write_text("print(3)\n", encoding="utf-8")
+        self.assertIn("specs/000-lower/spec.md", "\n".join(self._post()))
+        cfg = load_preset("personal-app")
+        self.assertEqual(check(self.spec_dir, config=cfg, stage="post", base=lower_branch), [])
+
+    def test_untracked_folder_in_info_exclude_is_not_a_change(self):
+        """a local-only folder listed in .git/info/exclude is neither in the diff nor in the code version."""
+        from tools.check_spec import _branch_changes
+        from tools.run_checks import verification_tree_id
+        before = verification_tree_id(self.root)
+        preview = self.root / "docs" / "preview"
+        preview.mkdir(parents=True)
+        (preview / "page.html").write_text("<p>draft</p>\n", encoding="utf-8")
+        self.assertIn("docs/preview/page.html", _branch_changes(self.root, "main"))
+        with open(self.root / ".git" / "info" / "exclude", "a", encoding="utf-8") as handle:
+            handle.write("\ndocs/preview/\n")
+        self.assertNotIn("docs/preview/page.html", _branch_changes(self.root, "main"))
+        self.assertEqual(verification_tree_id(self.root), before)
+
+    def test_missing_base_fails_even_with_workflow_docs_off(self):
+        cfg = load_preset("personal-app")
+        cfg["git"]["workflow_docs"] = []
+        problems = check(self.spec_dir, config=cfg, stage="post", base="no-such-branch")
+        self.assertTrue(any("no-such-branch" in p for p in problems), problems)
+
     def test_missing_git_on_feature_branch_is_treated_as_not_in_git(self):
         from tools.check_spec import _branch_changes
 
@@ -714,6 +748,81 @@ class TestCollectProof(unittest.TestCase):
             problems = check(spec_dir, config=load_preset("personal-app"), stage="post")
         self.assertEqual(len(problems), 1, problems)
         self.assertIn("FR-001", problems[0])
+
+    def test_manual_block_in_a_command_entry_survives_collect(self):
+        """hand-written evidence between <!-- manual --> markers stays when the command reruns."""
+        spec_text = "## 目標\n示範\n\n## 完成條件\n- FR-001：會打招呼（使用者定）。\n  指令：`python -c \"print(1)\"`\n\n## 限制\n"
+        proof = ("# 證據\n\n## FR-001：會打招呼（使用者定）。\n- 指令：`old`\n- 結束碼：0\n"
+                 "<!-- manual -->\n- 瀏覽器：打開首頁看到招呼，截圖 shots/hello.png\n<!-- /manual -->\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            spec_dir = make_lite_spec(root, {"spec.md": spec_text, "proof.md": proof, "after.png": None})
+            collect_proof(spec_dir, root)
+            collect_proof(spec_dir, root)  # twice: the block is kept once, not doubled
+            text = (spec_dir / "proof.md").read_text(encoding="utf-8")
+        self.assertEqual(text.count("瀏覽器：打開首頁看到招呼"), 1, text)
+        self.assertIn("<!-- /manual -->", text)
+        self.assertNotIn("`old`", text)
+
+    def test_restamp_marks_redone_manual_evidence_with_current_code(self):
+        """--restamp replaces an old 程式版本 line instead of deleting it by hand."""
+        from tests.git_repo import make_repo
+        spec_text = "## 目標\n示範\n\n## 完成條件\n- FR-001：看得到（使用者定）。\n  情境：打開看到 X\n\n## 限制\n"
+        proof = "# 證據\n\n## FR-001：看得到（使用者定）。\n- 程式版本：" + "0" * 40 + "\n- 改後：看到 X\n"
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"CI": ""}):
+            root = make_repo(Path(tmp) / "p", files={"app.py": "1\n"})
+            spec_dir = make_lite_spec(root, {"spec.md": spec_text, "proof.md": proof, "after.png": None})
+            from tools.run_checks import verification_tree_id
+            tree = verification_tree_id(root)
+            collect_proof(spec_dir, root, restamp={"FR-001"})
+            text = (spec_dir / "proof.md").read_text(encoding="utf-8")
+        self.assertIn(f"程式版本：{tree}", text)
+        self.assertNotIn("0" * 40, text)
+        self.assertIn("改後：看到 X", text)
+
+    def test_manual_marker_inside_command_output_is_not_copied_out(self):
+        spec_text = "## 目標\n示範\n\n## 完成條件\n- FR-001：印標記（使用者定）。\n  指令：`python emit.py`\n\n## 限制\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "emit.py").write_text("print('<!-- manual -->x<!-- /manual -->')\n", encoding="utf-8")
+            spec_dir = make_lite_spec(root, {"spec.md": spec_text, "proof.md": None, "after.png": None})
+            for _ in range(3):
+                collect_proof(spec_dir, root)
+            text = (spec_dir / "proof.md").read_text(encoding="utf-8")
+        self.assertEqual(text.count("<!-- manual -->x<!-- /manual -->"), 1, text)
+
+    def test_fenced_text_inside_a_manual_block_survives_collect(self):
+        spec_text = "## 目標\n示範\n\n## 完成條件\n- FR-001：會打招呼（使用者定）。\n  指令：`python -c \"print(1)\"`\n\n## 限制\n"
+        proof = ("# 證據\n\n## FR-001：會打招呼（使用者定）。\n<!-- manual -->\n```text\nconsole: hello\n```\n"
+                 "<!-- /manual -->\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            spec_dir = make_lite_spec(root, {"spec.md": spec_text, "proof.md": proof, "after.png": None})
+            collect_proof(spec_dir, root)
+            collect_proof(spec_dir, root)
+            text = (spec_dir / "proof.md").read_text(encoding="utf-8")
+        self.assertEqual(text.count("console: hello"), 1, text)
+
+    def test_restamp_refuses_a_number_without_manual_evidence(self):
+        spec_text = "## 目標\n示範\n\n## 完成條件\n- FR-001：看得到（使用者定）。\n  情境：打開看到 X\n\n## 限制\n"
+        proof = "# 證據\n\n## FR-001：看得到（使用者定）。\n- 改後：看到 X\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            spec_dir = make_lite_spec(Path(tmp), {"spec.md": spec_text, "proof.md": proof, "after.png": None})
+            with self.assertRaisesRegex(ValueError, "FR-999"):
+                collect_proof(spec_dir, Path(tmp), restamp={"FR-999"})
+            self.assertEqual((spec_dir / "proof.md").read_text(encoding="utf-8"), proof)
+
+    def test_restamp_replaces_a_half_width_colon_stamp_too(self):
+        from tests.git_repo import make_repo
+        spec_text = "## 目標\n示範\n\n## 完成條件\n- FR-001：看得到（使用者定）。\n  情境：打開看到 X\n\n## 限制\n"
+        proof = "# 證據\n\n## FR-001：看得到（使用者定）。\n  - 程式版本: " + "0" * 40 + "\n- 改後：看到 X\n"
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"CI": ""}):
+            root = make_repo(Path(tmp) / "p", files={"app.py": "1\n"})
+            spec_dir = make_lite_spec(root, {"spec.md": spec_text, "proof.md": proof, "after.png": None})
+            collect_proof(spec_dir, root, restamp={"FR-001"})
+            text = (spec_dir / "proof.md").read_text(encoding="utf-8")
+        self.assertNotIn("0" * 40, text)
+        self.assertEqual(text.count("程式版本"), 1, text)
 
     def test_collect_refuses_a_spec_without_numbers(self):
         spec_text = "## 目標\n示範\n\n## 完成條件\n- 會打招呼。指令：`python -c \"print(1)\"`\n\n## 限制\n"
@@ -1051,6 +1160,16 @@ class TestCheckSpecReview(unittest.TestCase):
             review = REVIEW_HEAD + f"| 1 | reviewer_bugs | important | 正確性 | app.py:5 | x | {bad} |\n"
             self.assertEqual(len(self._post(review)), 1, bad)
 
+    def test_a_table_per_round_is_read_as_one_table(self):
+        """a later round's own table repeats the header; it is a header, not a finding."""
+        review = (
+            "## 第 2 輪（def5678）\n審查等級：lite（修正輪）\n\n" + REVIEW_HEAD
+            + "| 2 | reviewer_spec | nit | 規格不過 | app.py:7 | 截圖舊 | |\n\n"
+            + "## 第 1 輪（abc1234）\n審查等級：lite\n\n" + REVIEW_HEAD
+            + "| 1 | reviewer_spec | nit | 規格不過 | app.py:3 | 證據缺 | |\n"
+        )
+        self.assertEqual(self._post(review), [])
+
     def test_unknown_severity_location_or_header_fails(self):
         self.assertTrue(self._post(REVIEW_HEAD + "| 1 | reviewer_bugs | Important | 邏輯 | app.py:5 | x | |\n"))
         self.assertTrue(self._post(REVIEW_HEAD + "| 1 | reviewer_bugs | nit | 正確性 | app.py | x | |\n"))
@@ -1220,8 +1339,17 @@ class TestCommandLine(unittest.TestCase):
 
     def test_bad_command_lines_exit_2(self):
         assert_bad_inputs(self, "check_spec.py", bad_cases(
-            ("--project", "--stage", "--preset"), "--collect", switches=("--collect", "--selftest"),
+            ("--project", "--stage", "--preset", "--base", "--restamp"), "--collect", switches=("--collect", "--selftest"),
             prefix=["specs/001-demo"]))
+
+    def test_restamp_without_collect_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            spec_dir = make_lite_spec(Path(tmp))
+            for extra in (["--restamp", "FR-001"], ["--collect", "--restamp", ","]):
+                with self.subTest(extra=extra):
+                    result = run_tool("check_spec.py", str(spec_dir), *extra, cwd=Path(tmp))
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+                    self.assertIn("--restamp", result.stdout)
 
     def test_without_a_spec_folder_or_with_two(self):
         for argv, needle in ((["--stage", "pre"], "規格資料夾"), (["specs/a", "specs/b"], "specs/b")):
@@ -1708,6 +1836,30 @@ class TestStaleTddRed(TemplateRepoCase):
         _git(self.root, "add", str(spec / "decisions.md"))
         _git(self.root, "commit", "-q", "-m", "update decisions only")
         self.assertEqual(self._post(spec), [])
+
+    def test_review_record_and_evidence_after_tdd_red_do_not_fail(self):
+        """only program and test files call for a newer red light; review.md, proof.md, screenshots
+ and style sheets after tdd-red.md do not."""
+        _git(self.root, "checkout", "-q", "-b", "feat/review-only")
+        spec = make_lite_spec(self.root, name="012-review")
+        (self.root / "tools").mkdir()
+        (self.root / "tests").mkdir()
+        (self.root / "tools" / "demo.py").write_text("x = 1\n", encoding="utf-8")
+        (self.root / "tests" / "test_demo.py").write_text("assert True\n", encoding="utf-8")
+        _git(self.root, "add", "-A")
+        _git(self.root, "commit", "-q", "-m", "delivery")
+        (spec / "review.md").write_text(REVIEW_HEAD + "| 1 | reviewer_spec | nit | 證據 | app.py:1 | x | |\n",
+                                        encoding="utf-8")
+        (spec / "proof.md").write_text((spec / "proof.md").read_text(encoding="utf-8") + "\n補一句\n",
+                                       encoding="utf-8")
+        (spec / "shots").mkdir()
+        (spec / "shots" / "after.png").write_bytes(b"png")
+        (self.root / "style.css").write_text("a { color: red; }\n", encoding="utf-8")
+        _git(self.root, "add", "-A")
+        _git(self.root, "commit", "-q", "-m", "review round 1 record")
+        self.assertEqual([p for p in self._post(spec) if "tdd-red" in p], [])
+        (self.root / "tests" / "test_demo.py").write_text("assert 1\n", encoding="utf-8")
+        self.assertTrue(any("tests/test_demo.py" in p for p in self._post(spec)))
 
     def test_na_reason_inside_fenced_code_block_does_not_bypass_stale_check(self):
         _git(self.root, "checkout", "-q", "-b", "feat/fenced-na")

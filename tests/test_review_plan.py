@@ -129,6 +129,64 @@ class FixRoundCase(ReviewPlanCase):
         return review_plan(self.root, "main", spec=self.SPEC, **kw)
 
 
+class TestUnreportedSessions(FixRoundCase):
+    """Planning a round names this spec's implementer and earlier reviewers still waiting for `accept`; it never blocks."""
+
+    def sessions(self, *rows, text=None):
+        data = {"milestone": {"name": "m", "base_commit": "abc", "usage_baseline": "x"},
+                "mode": {"name": "default", "wake_at": None}, "assumptions": [], "questions": [], "decisions": [],
+                "specs": [{"id": i, "status": "active", "depends_on": []} for i in ("002-demo", "003-other")],
+                "sessions": [{"spec": spec, "role": role, "address": name, "branch": "b"} for spec, role, name in rows],
+                "next_step": "x"}
+        (self.root / ".yunstack" / "state.json").write_text(text or json.dumps(data), encoding="utf-8")
+
+    def settings(self, runtime):
+        (self.root / ".yunstack" / "workflow.yaml").write_text(self.workflow + runtime, encoding="utf-8")
+
+    ROWS = [("002-demo", "implementer", "impl-002"), ("002-demo", "reviewer_bugs", "bugs-r1"),
+            ("002-demo", "reviewer_verifier", "verify-r1"), ("002-demo", "blackbox_tester", "box-r1"),
+            ("002-demo", "spec_writer", "writer-002"), ("003-other", "implementer", "impl-003"),
+            (None, "reviewer_bugs", "bugs-x")]
+
+    def test_first_and_later_rounds_name_the_sessions_and_the_command(self):
+        self.sessions(*self.ROWS)
+        for number in (1, 2):
+            with self.subTest(round=number):
+                run = self.run_cli("--spec", self.SPEC, "--json")
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertEqual(json.loads(run.stdout)["round"], number)  # stdout stays JSON
+                for name, role in (("impl-002", "implementer"), ("bugs-r1", "reviewer_bugs"),
+                                   ("verify-r1", "reviewer_verifier"), ("box-r1", "blackbox_tester")):
+                    self.assertRegex(run.stderr, rf"{name}（{role}）.*platform_ctl\.py.* accept {name}")
+                for name in ("writer-002", "impl-003", "bugs-x"):
+                    self.assertNotIn(name, run.stderr)
+                self.reviewed()
+
+    def test_silent_when_nothing_would_be_archived(self):
+        self.sessions(*self.ROWS)
+        for runtime, left in (("runtime:\n  auto_archive: false\n", []), ("runtime:\n  platform: none\n", []),
+                              ("runtime:\n  auto_archive_keep: [implementer, reviewer_verifier, blackbox_tester]\n",
+                               ["bugs-r1"])):
+            with self.subTest(runtime=runtime):
+                self.settings(runtime)
+                run = self.run_cli("--spec", self.SPEC)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertEqual(re.findall(r" accept (\S+)", run.stderr), left)
+
+    def test_missing_or_broken_state_never_blocks_the_plan(self):
+        for text in (None, "{", "[]", '{"sessions": [1, {"role": 2}, {"address": null}]}', '{"sessions": null}'):
+            with self.subTest(text=text):
+                if text:
+                    self.sessions(text=text)
+                run = self.run_cli("--spec", self.SPEC)
+                self.assertEqual((run.returncode, "accept" in run.stderr), (0, False), run.stderr)
+
+    def test_a_failed_plan_prints_no_hint(self):
+        self.sessions(*self.ROWS)
+        run = self.run_cli("--spec", "specs/404-none")
+        self.assertEqual((run.returncode, run.stderr), (1, ""))
+
+
 class TestFullRound(FixRoundCase):
     def test_first_round_with_a_spec_is_a_full_review(self):
         plan = self.plan()
@@ -617,6 +675,26 @@ class TestRulesRef(FixRoundCase):
     def test_unwritten_rules_ref_is_the_main_branch(self):
         self.assertEqual(review_plan(self.root, spec=self.SPEC)["base"], "main")
 
+
+
+class TestStackedBase(FixRoundCase):
+    """an explicit base reaches check_spec too, so a stacked branch is compared with the lower branch."""
+
+    workflow = "preset: personal-app\n"  # workflow documents on: the lower branch's spec folder must not count
+
+    def test_explicit_base_is_the_check_spec_base(self):
+        self.commit("spec")
+        _git(self.root, "checkout", "-q", "-b", "lower")
+        lower = self.root / "specs" / "001-lower"
+        lower.mkdir(parents=True)
+        (lower / "spec.md").write_text("## 目標\n", encoding="utf-8")
+        self.commit("lower work")
+        _git(self.root, "checkout", "-q", "-b", "upper")
+        with self.assertRaises(PlanError) as caught:
+            review_plan(self.root, "main", spec=self.SPEC)
+        self.assertIn("specs/001-lower/spec.md", str(caught.exception))
+        plan = review_plan(self.root, "lower", spec=self.SPEC)
+        self.assertEqual(plan["base"], "lower")
 
 
 class TestReviewRound1Fixes(unittest.TestCase):

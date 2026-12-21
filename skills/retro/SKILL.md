@@ -50,6 +50,7 @@ description: 里程碑複盤：算這個里程碑花了多少 token、拆分開�
    - **格式規則與檢查**：正文不超過 100 行、每節第一句為白話結論、術語第一次出現附白話說明、正文表格每格不超過 15 字（附錄明細表不受限）；寫完後執行 `python <yunstack>/tools/retro_filter.py --check-report <報告路徑>` 結束碼 0 才算完成。
 2. 每條改善候選照 rule-maintenance 判斷放哪層、能否寫成程式、能刪或合併哪一條舊的。
 3. 報告讀回確認後，回報檔案路徑與 3 個最重要的發現。
+4. 主 session 收下報告後，用 `<平台> accept <位址>` 回報 `retro_writer` 驗收通過；派過 `retro_scanner` 的，收下摘要後也各回報一次。
 
 ## 限制
 

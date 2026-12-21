@@ -168,12 +168,13 @@ def send(runner: Runner, key: str, text: str) -> None:
         raise MiraError(f"傳給 {key} 卻由 {got} 回應，請到 Mira 確認")
 
 
-def archive(runner: Runner, key: str) -> None:
-    """Stop a running turn, then archive; the conversation stays readable."""
+def archive(runner: Runner, key: str, stop: bool = True) -> None:
+    """Stop a running turn, then archive; the conversation stays readable. stop=False: the conversation running this
+    command archives itself, and stopping its turn would end the command first."""
     row = get_row(runner, key)
     if row.get("archived"):
         return
-    if row.get("runState") == "running":
+    if stop and row.get("runState") == "running":
         field(call(runner, stop_argv(key)), "stopped", str, "stop")
     field(call(runner, archive_argv(key)), "archived", bool, "session archive")
     if not get_row(runner, key).get("archived"):

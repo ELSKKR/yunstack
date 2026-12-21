@@ -10,7 +10,7 @@ from unittest import mock
 
 from tests.test_workflow_config import write_typo_workflow
 from tools import workflow_config as wc
-from tools.cost import main, make_baseline, milestone_usage, parse_baseline, render
+from tools.cost import main, make_baseline, milestone_usage, parse_baseline, render, usd
 from tools.transcripts import project_key, transcript_files
 
 TZ = dt.timezone(dt.timedelta(hours=8))
@@ -141,6 +141,10 @@ class TestEngineSummary(unittest.TestCase):
         self.assertIn("| AGY | 2 | 4,000,000 | 44.4% | $38.15 |", text)
         self.assertIn("約 71.60 美元", text)
         self.assertNotIn("無定價", text)
+
+    def test_helium_is_priced(self):  # aistudio pricing page, 2026-12-21: 1.5 / 0.075 / 7.5
+        mtok = 1_000_000
+        self.assertAlmostEqual(usd("子代理", "gemini-helium-high", [mtok, 0, mtok, mtok]), 9.075)
 
     def test_a_model_without_a_known_price_is_named_not_guessed(self):
         text = render([("a", "主體", "claude-opus-5-9", [10, 0, 0, 0]), ("a", "主體", "claude-opus-5", [0, 0, 0, 10**6])], [], "x")

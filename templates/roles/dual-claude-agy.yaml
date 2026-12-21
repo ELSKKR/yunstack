@@ -15,11 +15,11 @@ roles:
     effort: high
   reviewer_standards:
     engine: antigravity
-    model: hydrogen
+    model: helium
     effort: high
   reviewer_spec:
     engine: antigravity
-    model: hydrogen
+    model: helium
     effort: high
   reviewer_bugs:
     engine: antigravity
@@ -31,7 +31,7 @@ roles:
     effort: high
   reviewer_verifier:
     engine: antigravity
-    model: hydrogen
+    model: helium
     effort: high
   advisor:
     engine: antigravity

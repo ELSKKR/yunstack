@@ -769,7 +769,7 @@ const EN = {
   "還原成推薦前的值（{v}）": "Back to the earlier value ({v})", "恢復預設": "Restore default",
   "改回 preset 的值，存檔後這個設定跟著 preset 走。": "Back to the preset value; after saving it follows the preset.",
   "值": "Value", "一行一個": "One per line", "新增一列": "Add a row", "刪除這一列": "Delete this row",
-  "verification.checks 還沒有檢查指令。": "verification.checks has no commands yet.", "慢": "Slow",
+  "verification.checks 還沒有檢查指令。": "verification.checks has no commands yet.", "慢": "Slow", "保留": "Kept",
   "進階（{n}）": "Advanced ({n})", "進階": "Advanced",
   "換設定": "next setting", "進右側改值": "edit on the right", "回清單": "back to the list", "進選項卡片": "into the options", "回矩陣": "back to the grid",
   "規則": "Rule", "Safety Hook 規則（列是規則、欄是模式）": "Safety Hook rules (rows are rules, columns are modes)",
@@ -880,6 +880,7 @@ function isReset(value) { return value !== null && typeof value === "object" && 
 
 function show(value, item) {
   if (isReset(value)) { return show(item ? item.preset : null, item); }
+  if (item && item.kind === "role_list") { return value && value.length ? value.join("、") : T("（沒有）"); }
   if (item && item.kind === "checks") { return value && value.length ? T("{n} 項標慢", { n: value.length }) : T("（沒有）"); }
   if (item && item.kind === "records") { return value && value.length ? T("{n} 條", { n: value.length }) : T("（沒有）"); }
   if (Array.isArray(value) && value.length && typeof value[0] === "object") { return value.map(entryText).join(" ＋ "); }
@@ -1155,7 +1156,8 @@ function itemMeta(item, presetText) {
 /* 每種設定的編輯元件；清單頁右側和審查頁右欄共用 */
 function editor(item, locked, compact) {
   const name = (compact ? "b-" : "d-") + item.path;
-  if (item.kind === "checks") {
+  if (item.kind === "checks" || item.kind === "role_list") {
+    const mark = item.kind === "checks" ? T("慢") : T("保留");
     const picked = valueOf(item) || [];
     if (!item.checks.length) { return el("p", { class: "note", text: T("verification.checks 還沒有檢查指令。") }); }
     return el("fieldset", { class: "opts" }, [el("legend", { class: "sr", text: item.label }), ...item.checks.map((command) => {
@@ -1166,7 +1168,7 @@ function editor(item, locked, compact) {
         setEdit(item, item.checks.filter((c) => chosen.includes(c)));
         rerender(name + "=" + command);
       });
-      return el("label", { class: "chk" }, [box, el("code", { text: command }), box.checked ? el("span", { class: "pz", text: T("慢") }) : null]);
+      return el("label", { class: "chk" }, [box, el("code", { text: command }), box.checked ? el("span", { class: "pz", text: mark }) : null]);
     })]);
   }
   if (item.options.length) {

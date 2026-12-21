@@ -27,7 +27,7 @@ description: 中途加需求或改需求：拷問問清楚要什麼與想看到�
    | 專案級 | 新增或推翻需求決定 |
 
 3. 專案級：需求決定文件（路徑是 `workspace.decisions_doc`，`python <yunstack>/tools/workflow_config.py --show` 看）已更新並立刻合併，不放著，因為放著容易和其他分支撞號。
-4. 受影響的規格都已交給 write-spec，`check_spec.py --stage pre` 通過；新加的條件接續 FR／NFR／CON 編號，舊編號不換號（`proof.md`、`review.md` 照編號對照）；新規格與改過的相依已寫進 `.yunstack/state.json`，指令：`python <yunstack>/tools/state_ctl.py validate` 通過。
+4. 受影響的規格都已交給 write-spec，`check_spec.py --stage pre` 通過；新加的條件接續 FR／NFR／CON 編號，舊編號不換號（`proof.md`、`review.md` 照編號對照）；新規格與改過的相依已寫進 `.yunstack/state.json`（新規格用 `state_ctl.py add-spec <編號> --depends-on <相依>`），指令：`python <yunstack>/tools/state_ctl.py validate` 通過。
 5. 動到進行中的規格時，主 session 已決定每份要「暫停」「先合併再補」或「中止重做」，連同為什麼列進完成告知的「已自行決定」，方便使用者掌握改動脈絡。
 
 ## 限制

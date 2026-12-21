@@ -216,8 +216,19 @@ def select_checks_for_turn(repo: Path, settings: dict[str, Any]) -> tuple[list[s
 
     related = related_test_modules(repo, changed)
     if related:
-        return [*other, f"python -m unittest {' '.join(related)}"], False
+        return [*other, related_command(whole_suite, related)], False
     return _lightweight_checks(repo, other), False
+
+
+PYTEST_RE = re.compile(r"\bpytest\b")
+
+
+def related_command(whole_suite: list[str], modules: list[str]) -> str:
+    """The related tests run with the runner the project's whole-suite check uses: a pytest project's tests may
+ need its conftest.py, which unittest never loads."""
+    if any(PYTEST_RE.search(command) for command in whole_suite):
+        return "python -m pytest -q " + " ".join(module.replace(".", "/") + ".py" for module in modules)
+    return f"python -m unittest {' '.join(modules)}"
 
 
 def main() -> None:

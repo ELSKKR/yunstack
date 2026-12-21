@@ -7,7 +7,7 @@ description: 審查目前分支相對主幹的改動：照 review_plan 派 stand
 
 `<yunstack>` 指 yunstack 所在資料夾；在 yunstack repo 裡就是 `.`。`<規格>` 指 ship 給的 `specs/<編號-名稱>`；沒給就只回報、不寫檔。流程參考開源 code-review 指令，出處見同資料夾 `NOTICE.md`。
 
-1. 比對基準 `base` 是 `verification.review_rules_ref`（沒寫時是 `git.main_branch`）；第 2 步的工具自己讀，不用傳。要不要審由 ship 照 `review.acceptance` 決定，本 Skill 被叫到就審。
+1. 比對基準 `base` 是 `verification.review_rules_ref`（沒寫時是 `git.main_branch`）；第 2 步的工具自己讀，不用傳。疊分支（這個分支開在另一個還沒合併的功能分支上）時，第 2 步在 `review_plan.py` 後面加下層分支名稱當 `base`，`check_spec.py` 也加 `--base <下層分支>`，下層分支的檔案才不會算進這份改動。要不要審由 ship 照 `review.acceptance` 決定，本 Skill 被叫到就審。
 2. 派誰：執行 `python <yunstack>/tools/review_plan.py --spec <規格> --write-tasks --json`（沒有 `<規格>` 時不加 `--spec`）；ship 說命中高風險時加 `--high-risk`。照印出的崗位、個數與等級派，不自己增減、不在清單外加派（不想派某崗位就在 `review.levels` 設 0），避免審查寬鬆或重複派工。
    - 結束碼不是 0 就停下、不派任何審查者，把印出的原文交回 ship：`check_spec` 沒過或「根因掃描沒寫」的退回 implement；「停下等使用者」的交 ship 問使用者。
    - `kind` 是「收斂輪」：照 `note` 先做涵蓋整份改動的根因掃描寫進 review.md，再派清單上的審查者，每個都新開 session，不沿用之前任何一輪的審查 session。
@@ -21,6 +21,7 @@ description: 審查目前分支相對主幹的改動：照 review_plan 派 stand
 8. 寫進 `<規格>/review.md`，全檔只有一張表，欄位「輪次｜崗位｜等級｜類別｜位置｜說明｜處理」：
    - 第 6 步留下的發現每條一列，加在表格末尾，處理欄留空；前幾輪的列不刪不改。沒附該崗位重現的發現（複查員補了重現的除外）剔除，不寫進表，避免未驗證的猜測干擾實作者。
    - 表格上方每輪一個標題 `## 第 N 輪（<HEAD commit>）`（N 用第 2 步印的 `round`），給下一輪找範圍；標題下一行寫 `審查等級：<第 2 步印出的等級>`，修正輪寫 `審查等級：<等級>（修正輪）`，收斂輪寫 `審查等級：<等級>（收斂輪）`（完成告知的「風險」讀這行；review_plan 讀「修正輪」「收斂輪」判斷輪次）。新一輪的標題加在最上面。
+   - 這輪的發現都寫完後（沒有 `<規格>` 時是主 session 收下全部發現後），對這輪派的每個審查者與 verifier 各執行一次 `python <yunstack>/tools/platform_ctl.py accept <位址>` 回報驗收通過；沒寫完不回報，還可能要回頭問。
    - 根因掃描：某輪有 `important` 標「已修」、或這輪是收斂輪，就在該輪標題底下寫 `### 根因掃描（第 N 輪）`，用到同一個判斷的每個呼叫處一行：`- <檔案:行號或函式>：已修 <commit>` 或 `- <呼叫處>：不用修：<理由>`。只認這個寫法，寫在別處或自由文字都當沒寫，review_plan 不排下一輪、`check_spec --stage post` 也擋。
 9. 回報：第一行寫「發現 N 條（important a、nit b、pre-existing c）」；接著是等級、派了哪些崗位各用哪個模型（有沒有派 `reviewer_spec`，ship 要看）、verifier 刪了幾條；再列各條發現。敏感檔由 ship 自己查，不用轉交。
 

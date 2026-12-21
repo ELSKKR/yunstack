@@ -388,7 +388,23 @@ def check_consistency(root: Path | str, *, include_platform_leaks: bool = True) 
                                  f"檔頭 name 必須等於資料夾名 {folder}，收到：{meta.get('name')}"))
         if not meta.get("description"):
             issues.append(_issue("FAIL", "SKILL_FRONTMATTER", path, 1, f"{folder}：檔頭缺 description"))
+    for path in [*skill_files, *sorted(root.glob("modules/*.md"))]:
+        issues += _check_dispatch_reports(path)
     return issues + _check_shortcuts(root)
+
+
+DISPATCH_RE = re.compile(r"\bspawn --role\b")
+REPORT_RE = re.compile(r"(?:<平台>|platform_ctl\.py) accept\b")
+
+
+def _check_dispatch_reports(path: Path) -> list[dict[str, Any]]:
+    """A file that dispatches a sub-session must also say to report it accepted, or it is never archived."""
+    text = path.read_text(encoding="utf-8", errors="replace")
+    call = DISPATCH_RE.search(text)
+    if not call or REPORT_RE.search(text):
+        return []
+    return [_issue("FAIL", "DISPATCH_WITHOUT_ACCEPT", path, text.count("\n", 0, call.start()) + 1,
+                   "有派工步驟（spawn --role），卻沒寫收下產出後用 `<平台> accept <位址>` 回報驗收通過")]
 
 
 SHORTCUT_FIELDS = ("description", "disable-model-invocation")

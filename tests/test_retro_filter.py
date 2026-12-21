@@ -834,6 +834,29 @@ class TestPackDevTimeBreakdown(unittest.TestCase):
             self.assertEqual(buckets["等 CI"]["source"], "實測時間點")
             self.assertEqual(buckets["審查"]["seconds"], 1200.0, buckets["審查"])
 
+    def _mark(self, root, steps):
+        from tools.state_ctl import main as state_main
+        for ev, ts in steps:
+            self.assertEqual(state_main(["mark", ev, "--spec", "001-demo", "--at", ts, "--project", str(root)]), 0)
+
+    def test_implementation_is_the_time_no_other_stage_took(self):
+        """實作 spans the whole spec, so the stages inside it are taken out; shares stay within 100%."""
+        from tools.retro_filter import compute_dev_time
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "proj"
+            (root / ".yunstack").mkdir(parents=True)
+            self._mark(root, [
+                ("spec_start", "2026-12-14T10:00:00+08:00"), ("implement_start", "2026-12-14T10:00:00+08:00"),
+                ("tests_start", "2026-12-14T10:10:00+08:00"), ("tests_end", "2026-12-14T10:40:00+08:00"),
+                ("review_start", "2026-12-14T10:50:00+08:00"), ("review_end", "2026-12-14T11:20:00+08:00"),
+                ("implement_end", "2026-12-14T11:40:00+08:00"), ("spec_merged", "2026-12-14T11:40:00+08:00"),
+            ])
+            buckets = {b["stage"]: b for b in compute_dev_time(root, "001-demo", [], None)["buckets"]}
+        self.assertEqual(buckets["實作"]["seconds"], 2400.0, buckets["實作"])
+        self.assertEqual(buckets["跑測試"]["seconds"], 1800.0)
+        self.assertEqual(buckets["審查"]["seconds"], 1800.0)
+        self.assertLessEqual(sum(b["percent"] or 0 for b in buckets.values()), 100.0)
+
     def _main_session(self, base, calls):
         """A project whose main session ran `calls`: (tool name, input, asked at, answered at)."""
         from tests.test_cost import write_jsonl
@@ -1201,6 +1224,7 @@ class TestDevTimeAgainstCommits(unittest.TestCase):
         self.assertIn("64.0 分", text)
         self.assertIn("124.0 分", text)
         self.assertIn("commit", text)
+        self.assertIn("建議引用 commit 時間窗", text)  # the user's 2026-12-19 choice: keep both numbers, say which
 
     def test_small_gaps_by_either_measure_do_not_warn(self):
         from tools.retro_filter import render_dev_time

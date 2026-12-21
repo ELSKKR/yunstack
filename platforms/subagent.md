@@ -14,9 +14,10 @@
 | archive | 從 sessions 移除 |
 | rotate | 請使用者開新對話 |
 
-- **spawn**：model 與 effort 讀 `.yunstack/roles.yaml` 的崗位；prompt 先指定工作資料夾，再叫它讀任務單。輸出會印「沒登記請手動寫進 `.yunstack/state.json` 的 `sessions`」，主 session 照此手動寫入。
+- **spawn**：model 與 effort 讀 `.yunstack/roles.yaml` 的崗位；prompt 先指定工作資料夾，再叫它讀任務單。輸出會印「沒登記請手動寫進 `.yunstack/state/runtime.json` 的 `sessions`」，主 session 照此手動寫入。
 - **send**：子代理跑完就結束，收不到後續訊息，只能重派。
 - **rotate／takeover**：統一回報「無法起新主，請使用者轉告」；新對話第一句貼 `platform_ctl.py rotate` 印出的那句，新對話單獨印一行「已接管」、使用者轉告後，舊對話才停止派工。
+- **accept**：沒有對話可封存，只把登記從 `sessions` 移除，結束碼 0。**takeover** 也封存不了舊主的對話，說明後結束碼 0。
 - **wait_done／triage_auth／machines**：子代理跑完會自動通知，不用輪詢；不會產生認證阻塞通知，也不支援遠端機器清單（皆回報 `[INFO]` 與結束碼 0，加 `--json` 回合法 JSON）。
 - **capabilities**：支援 `helpers`；不支援 `auto_register_sessions`、`auto_rotate`、`multi_account`、`multi_engine`、`worktree_hooks`、`auth_triage`、`remote_machines`。
 

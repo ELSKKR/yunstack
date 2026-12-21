@@ -33,7 +33,7 @@ description: 跑一次對照實驗：登記實驗單、在隔離分支跑完、�
 - 跑的地方：
   - 每組一條 `exp/<編號-名稱>-<組名>` 分支，各用自己的 worktree；不合併進主幹。
   - 刪不刪這些分支，照 decision-rules 第 1 列問人。
-- 派工：`<平台> spawn --role experimenter --task <任務單> --worktree <資料夾>`。
+- 派工：`<平台> spawn --role experimenter --task <任務單> --worktree <資料夾>`；主 session 收下那一次的數據、寫進 `results.md` 後，用 `<平台> accept <位址>` 回報驗收通過。
 - 每一次都開新的 session，保持各組基準一致、不受先前對話污染，從同一個起始 commit 開始；除了要比的那個變因，模型與開關都相同。
 - 嚴謹級的保留題，在其他題跑完、判定方法鎖定後才跑，只跑一次。
 - 跑完照 `plan.md` 的判定門檻下結論，不事後改門檻。

@@ -48,6 +48,8 @@ RECOMMEND_REL = Path(".yunstack") / "recommendations.json"  # written by start-p
 PRESET_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,39}")
 STRICTNESS = {"off": 0, "ask": 1, "block": 2}
 UNWRITTEN = {
+    "runtime.auto_archive": True,
+    "runtime.auto_archive_keep": [],
     "review.completion_report": True,
     "retro.auto_run": False,
     "verification.slow_checks": [],
@@ -57,6 +59,7 @@ MAX_BODY = 16 * 1024 * 1024  # the page sends a few KB; this only stops a huge b
 DEFAULT_ROLE = {"engine": "claude", "model": "opus", "effort": "medium"}  # setup default for every role (審查第 1 輪使用者定)
 DEFAULT_FROM = {"spec_writer": "implementer", "retro_writer": "retro_scanner"}  # old roles.yaml fallback
 RESTART_PREFIXES = ("roles.", "runtime.", "modules.")  # running sub-sessions read these only when they start
+NO_RESTART_PREFIX = "runtime.auto_archive"  # except these two, read each time a session is accepted
 
 
 class PanelError(Exception):
@@ -323,6 +326,7 @@ def load_engines() -> dict[str, dict[str, Any]]:
         engines[path.stem] = {
             "models": data.get("models") or {},
             "model_name": data.get("model_name"),
+            "model_names": data.get("model_names") or {},
             "hooks": data.get("hooks") is True,
         }
     return engines
@@ -349,17 +353,18 @@ def hook_warnings_for(lang: str) -> dict[str, str]:
 
 
 def short_entry(entry: dict[str, Any], engines: dict[str, dict[str, Any]]) -> dict[str, Any]:
-    """An old full model name (e.g. gemini-4-carbon-high) split back into short name + effort by model_name."""
+    """An old full model name (e.g. gemini-4-carbon-high) split back into short name + effort by its pattern."""
     info = engines.get(entry.get("engine")) or {}
-    template, model = info.get("model_name"), str(entry.get("model", ""))
-    if not template or model in info.get("models", {}):
+    model = str(entry.get("model", ""))
+    if model in info.get("models", {}):
         return entry
-    pattern = "^" + re.escape(template).replace(re.escape("{model}"), "(?P<model>.+?)").replace(
-        re.escape("{effort}"), "(?P<effort>[a-z]+)") + "$"
-    match = re.match(pattern, model)
-    if not match or match.group("model") not in info["models"]:
-        return entry
-    return {**entry, "model": match.group("model"), "effort": match.groupdict().get("effort") or entry.get("effort")}
+    for short in info.get("models", {}):
+        if not (template := wc.model_template(info, short)):
+            continue
+        pattern = re.escape(template.replace("{model}", short)).replace(re.escape("{effort}"), "(?P<effort>[a-z]+)")
+        if match := re.fullmatch(pattern, model):
+            return {**entry, "model": short, "effort": match.groupdict().get("effort") or entry.get("effort")}
+    return entry
 
 
 #---------- user presets (..018) ----------
@@ -414,7 +419,7 @@ def create_preset(name: Any, base: Any, help_text: str = "") -> None:
         raise PanelError(preset_problem(base))
     folder = preset_files()
     folder.mkdir(parents=True, exist_ok=True)
-    (folder / f"{name}.yaml").write_text(preset_header(name, help_text) + f"base: {base}\n", encoding="utf-8")
+    (folder / f"{name}.yaml").write_text(preset_header(name, help_text) + f"base: {yaml_scalar(base)}\n", encoding="utf-8")
 
 
 def all_preset_names() -> list[str]:
@@ -422,17 +427,37 @@ def all_preset_names() -> list[str]:
     return catalog["stable"] + catalog["beta"] + catalog["user"]
 
 
+BASE_LINE = re.compile(r"""^base[ \t]*:[ \t]*(?:"[^"\n]*"|'[^'\n]*'|[^#\n]*?)([ \t]+#[^\n]*)?[ \t]*$""", re.M)
+
+
+def _rebase(text: str, name: str, new: str) -> str:
+    """`text` with its `base:` line naming `new`; the line's own comment and every other line stay. Checked by
+ reading it back the way load_preset does (021), so a `base:` it cannot rewrite raises ValueError."""
+    fixed = BASE_LINE.sub(lambda m: f"base: {yaml_scalar(new)}{m.group(1) or ''}", text, count=1)
+    if wc.preset_base(wc.parse_yaml_text(fixed), name) != new:
+        raise ValueError("認不出 base: 那一行")
+    return fixed
+
+
 def rename_preset(old: Any, new: Any) -> None:
     """Old name keeps working for other projects through the index."""
     new = check_new_name(new)
     folder = preset_files()
     index = wc.preset_index()
+    fixes: dict[str, str] = {}
     texts, problems = {}, []
     for path in sorted(folder.glob("*.yaml")):  # 審查第 4 輪: check every file before touching any
         try:
-            texts[path.stem] = wc.read_user_preset(path.stem)[0]
+            texts[path.stem], data = wc.read_user_preset(path.stem)
         except ValueError as exc:
             problems.append(str(exc))
+            continue
+        # resolved like load_base does: a base still naming an earlier name of `old` follows too
+        if path.stem not in (old, new) and wc.resolve_preset(wc.preset_base(data, path.stem)) == old:
+            try:
+                fixes[path.stem] = _rebase(texts[path.stem], path.stem, new)
+            except ValueError as exc:
+                problems.append(f"{path} 的 base: 改不了（{exc}），手動改成 base: {new}")
     if problems:
         raise PanelError("改名會動到共用資料夾每個 preset 檔，先處理讀不了的：" + "；".join(problems))
     if old in builtin_names():
@@ -453,13 +478,8 @@ def rename_preset(old: Any, new: Any) -> None:
         (folder / f"{old}.yaml").unlink()
     else:
         raise PanelError(f"沒有 {old} 這個 preset")
-    for stem, body in texts.items():  # presets built on the old name follow it; the renamed copy keeps its own base
-        if stem in (old, new):
-            continue
-        other = folder / f"{stem}.yaml"
-        fixed = re.sub(rf"^base:\s*{re.escape(old)}\s*$", f"base: {new}", body, flags=re.M)
-        if fixed != body:
-            other.write_text(fixed, encoding="utf-8")
+    for stem, fixed in fixes.items():  # presets built on the old name follow it; the renamed copy keeps its own base
+        (folder / f"{stem}.yaml").write_text(fixed, encoding="utf-8")
     renamed = {key: (new if value == old else value) for key, value in index["renamed"].items()}
     renamed[old] = new
     index["renamed"] = renamed
@@ -502,7 +522,7 @@ def preset_users(name: str, project_preset: str) -> list[str]:
     def base_of(preset: str) -> str:
         if preset_problem(preset):  # an unreadable file builds on nothing; preset_problem tells the user which file
             return preset
-        return str(wc.read_user_preset(preset)[1].get("base") or preset)
+        return wc.preset_base(wc.read_user_preset(preset)[1], preset)
 
     users = []
     chain, current = [], wc.resolve_preset(project_preset)
@@ -575,7 +595,7 @@ class Target:
         if self.preset is None:
             name = wc.resolve_preset(wc.written_preset(self.raw(text)))
             return wc.load_preset(name)
-        base = str(wc.parse_yaml_text(self.text() if text is None else text).get("base") or self.preset)
+        base = wc.preset_base(wc.parse_yaml_text(self.text() if text is None else text), self.preset)
         return wc.load_base(self.preset, base)
 
     def merged(self, text: str | None = None) -> dict[str, Any]:
@@ -661,7 +681,7 @@ class Project:
         return {
             "lang": lang, "name": self.root.name, "project": str(self.root), "setup": self.setup, "fresh": self.fresh,
             "target": {"preset": target.preset, "base": None if target.preset is None else
-                       str(wc.parse_yaml_text(text).get("base") or target.preset)},
+                       wc.preset_base(wc.parse_yaml_text(text), target.preset)},
             "preset": merged.get("preset"), "version": self.version(),
             "presets": presets, "renamed": index["renamed"],
             "modes": [{"value": m, "help": pick(TEXTS["modes"][m], lang)} for m in wc.SAFETY_MODES],
@@ -711,6 +731,8 @@ class Project:
                "search": " ".join([path, spec["label"]["zh"], spec["label"]["en"], spec["help"]["zh"], spec["help"]["en"]])}
         if kind == "checks":
             row["checks"] = list((merged.get("verification") or {}).get("checks") or [])
+        if kind == "role_list":
+            row["checks"] = list(wc.ROLE_NAMES)
         if kind == "records":
             row["fields"] = [{"key": f["key"], "label": f[lang], "number": bool(f.get("number"))} for f in spec["fields"]]
         if kind == "bool" and path.startswith("modules."):
@@ -861,7 +883,7 @@ def normalize(value: Any, kind: str, path: str = "") -> Any:
                 except ValueError:
                     return value.strip()  # validate_config reports it
         return value
-    if kind == "list" and isinstance(value, str):
+    if kind in ("list", "role_list") and isinstance(value, str):
         return [line.strip() for line in value.splitlines() if line.strip()]
     if kind == "text" and isinstance(value, str) and value.strip() == "":
         return None
@@ -890,7 +912,7 @@ def loosened_rules(old: dict[str, Any], new: dict[str, Any]) -> list[dict[str, s
 def restart_notes(paths: list[str]) -> list[str]:
     """What needs a restart before the new value counts; codes the page turns into sentences."""
     notes = []
-    if any(p.startswith(RESTART_PREFIXES) for p in paths):
+    if any(p.startswith(RESTART_PREFIXES) and not p.startswith(NO_RESTART_PREFIX) for p in paths):
         notes.append("sessions")
     if any(p in ("safety_hooks.protected_paths", "safety_hooks.rules.protected_paths") for p in paths):
         notes.append("claude_settings")
@@ -1051,7 +1073,8 @@ def make_handler(project: Project, token: str, on_ready, on_finish):
             if path == "/api/preset-rename":
                 rename_preset(body.get("old"), body.get("new"))
                 old_name = body.get("old")
-                if not project.setup and wc.parse_yaml_text(Target(project).text()).get("preset") == old_name:
+                written = wc.parse_yaml_text(Target(project).text()).get("preset")
+                if not project.setup and str(written).removeprefix("beta/") == old_name:
                     project.save({"preset": body.get("new")}, None, True)  # this project follows the new name
                 return self._send(200, {})
             if path == "/api/preset-delete":

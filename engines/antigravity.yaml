@@ -8,9 +8,13 @@ model_flag: --model     # 模型名見 agy models，名稱本身帶強度（例 
 # roles.yaml 寫短名＋強度（model: carbon、effort: high），派工時照 model_name 組成完整名，不另傳 effort_flag
 # 清單查自 agy models；Orchestrator 系列和 agy 代跑的 Claude 不列（使用者決定）
 model_name: gemini-4-{model}-{effort}
+model_names:            # 名稱格式和上面不同的型號（helium 沒有代號 4）
+  helium: gemini-{model}-{effort}
+removed_models:         # 拿掉的短名: 改用哪個；roles.yaml 還寫舊名時派工直接失敗
+  hydrogen: helium
 models:
   carbon: [low, medium, high]
-  hydrogen: [low, medium, high, xhigh]
+  helium: [low, medium, high, xhigh]
   neon: [low, medium, high, xhigh]
 effort_flag: --effort   # none、low、medium、high、xhigh、max；和模型名裡的強度衝突時誰優先：未驗證
 prompt_flag: -i         # 帶第一句提示開互動 session；旗標查自 agy --help，實際啟動：未驗證

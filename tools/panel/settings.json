@@ -66,6 +66,42 @@
      ]
     },
     {
+     "path": "runtime.auto_archive",
+     "kind": "bool",
+     "label": {
+      "zh": "自動封存",
+      "en": "Auto archive"
+     },
+     "help": {
+      "zh": "子 session 做完、主 session 驗收通過後，還有換手後的舊主 session，要不要自動從對話清單封存；封存後仍讀得到內容。",
+      "en": "Whether accepted sub-sessions, and the old main session after a handoff, leave the conversation list; archived ones stay readable."
+     },
+     "options": [
+      {
+       "value": true,
+       "zh": "驗收通過就封存，下面列的保留崗位除外。",
+       "en": "Archive once accepted, except the kept roles below."
+      },
+      {
+       "value": false,
+       "zh": "做完的對話全部留在清單上，要收就自己封存。",
+       "en": "Every finished conversation stays in the list until you archive it."
+      }
+     ]
+    },
+    {
+     "path": "runtime.auto_archive_keep",
+     "kind": "role_list",
+     "label": {
+      "zh": "保留的崗位",
+      "en": "Kept roles"
+     },
+     "help": {
+      "zh": "勾選的崗位做完後不自動封存；勾 coordinator 會保留換手後的舊主 session。自動封存關掉時全部保留，這裡沒有作用。",
+      "en": "Ticked roles are not archived when done; coordinator keeps the old main session after a handoff. With auto archive off everything is kept."
+     }
+    },
+    {
      "path": "runtime.auto_trust_worktree",
      "kind": "bool",
      "label": {

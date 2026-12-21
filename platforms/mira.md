@@ -7,18 +7,19 @@ Mira 是桌面 App，每個幫手是側欄裡的一個對話。`tools/platform_c
 | 動作 | 實際做法 |
 |---|---|
 | spawn | `prompt --cwd --agent --model --effort --timeout 15000` 開新對話，過了 15 秒就讓它在背景跑 |
-| wait_any | 輪詢 state.json 裡每個對話的狀態，有任一個新結算就回（背景） |
+| wait_any | 輪詢 sessions（`.yunstack/state/runtime.json`）裡每個對話的狀態，有任一個新結算就回（背景） |
 | wait_done | 輪詢指定對話，結算且最後回覆有單獨一行完成標記才算完成 |
 | read | 讀最後一輪的回覆（`history`）；還在跑就讀目前文字（`watch`） |
 | send | 先確認對話存在，再 `send --session` |
-| broadcast | 對 state.json 每個沒封存的對話 send |
+| broadcast | 對 sessions（`.yunstack/state/runtime.json`）每個沒封存的對話 send |
 | archive | 還在跑就先 `stop`，再 `session archive`；不刪 |
 | rotate | 開新對話當新主，`takeover` 確認 |
 
-- **spawn**：引擎、模型、強度讀 `.yunstack/roles.yaml`。claude 的模型別名直接傳；antigravity 的短名組成完整名（例 `neon` 變 `gemini-4-neon`），強度另用 `--effort` 傳。開成功後把名稱和 Mira 位址（`mira_address`）登記進 state.json。
+- **spawn**：引擎、模型、強度讀 `.yunstack/roles.yaml`。claude 的模型別名直接傳；antigravity 的短名組成完整名（例 `neon` 變 `gemini-4-neon`），強度另用 `--effort` 傳。開成功後把名稱和 Mira 位址（`mira_address`）登記進 `.yunstack/state/runtime.json` 的 `sessions`（不進版控）。專案沒有 state.json 或讀不了時拒絕派工、不開對話，同 herdr。
 - **位址**：登記名稱（例 `implementer-001-login`）或 Mira 位址（例 `claude:<編號>`）都可以用。
-- **wait_any**：每個對話的每一輪只叫醒一次（state.json 的 `mira_seen` 記住看過哪一輪），所以做完但還沒封存的幫手不會一直叫醒主 session。
-- **rotate**：新主執行 `takeover`（不給位址），把自己的 `MIRASIM_SESSION_KEY` 寫進 state.json 的 `coordinator`；舊主在背景跑 `takeover <新主位址> --timeout 900`，結束碼 0 才退出，逾時或新主中斷都是非 0。
+- **wait_any**：每個對話的每一輪只叫醒一次（`.yunstack/state/runtime.json` 的 `mira_seen` 記住看過哪一輪），所以做完但還沒封存的幫手不會一直叫醒主 session。
+- **rotate**：新主執行 `takeover`（不給位址），把自己的 `MIRASIM_SESSION_KEY` 寫進 `.yunstack/state/runtime.json` 的 `coordinator`；舊主在背景跑 `takeover <新主位址> --timeout 900`，結束碼 0 才退出，逾時或新主中斷都是非 0。確認接管後，新主的 `spawnedFrom` 等於舊主自己的 `MIRASIM_SESSION_KEY` 就照設定封存舊主；這時不先 `stop`，因為停掉自己這一輪會讓指令在封存前就中斷。
+- **accept**（輔助）：要封存的照 archive 做；保留的不碰對話。兩種都記下結束時間並從 sessions 移除。已經封存的當成功。
 - **能力**：不支援跨機器（`--on` 直接報錯，要跨機器請用 herdr）、不支援 `accounts.local.yaml` 的多帳號設定（換帳號由 Mira 自己做），也不會有認證阻塞通知；其他能力都支援。
 
 ## 前提
@@ -47,7 +48,8 @@ Mira 是桌面 App，每個幫手是側欄裡的一個對話。`tools/platform_c
 | 問題 | 結論 | 實測 |
 |---|---|---|
 | 逾時後對話會不會續跑 | 支援 | `--timeout 5000` 派一個要跑 25 秒的工作，回 `settled: false`，之後讀得到完整回覆 |
-| 指定 antigravity 的 neon／hydrogen | 支援 | `gemini-4-neon` 配 high、`gemini-4-hydrogen` 配 medium 都正常回覆，對話紀錄的模型與強度相符；新資料夾沒有問信任 |
+| 對話能不能封存自己（2026-12-20） | 支援 | 前景與背景指令都能封存自己那個對話；背景指令做完的通知再叫醒它一輪，仍維持已封存 |
+| 指定 antigravity 的 neon／hydrogen | 支援 | `gemini-4-neon` 配 high、`gemini-4-hydrogen` 配 medium 都正常回覆，對話紀錄的模型與強度相符；新資料夾沒有問信任；2026-12-21 加測 `gemini-helium` 配 low 正常回覆 |
 | 子對話做完會不會自動回報 | 支援 | 指令先逾時離開的，第一輪結束時開它的對話會收到通知；通知只說結束，不含內容，要自己 read |
 
 ## 坑
@@ -59,9 +61,10 @@ Mira 是桌面 App，每個幫手是側欄裡的一個對話。`tools/platform_c
 | 對不存在的對話 `archive`、`history`、`watch`，都回成功 | 同上；封存後再查一次確認 |
 | 一輪結束不等於做完（可能只是停下來等背景工作） | `wait_done` 要看到完成標記；沒看到就報錯，不當成完工 |
 | 訊息以 `--` 開頭，分開寫的 `--text` 會被當成旗標拒收 | 一律寫成 `--text=<文字>` |
-| 同名的幫手還沒封存就再派一次，舊的會從 state.json 消失 | 拒絕派工，要先 archive 或換 `--name` |
+| 同名的幫手還沒封存就再派一次，舊的會從 sessions 消失 | 拒絕派工，要先 archive 或換 `--name` |
 | 第一輪就失敗時，對話已經開了但沒登記 | 錯誤訊息附 Mira 位址，可直接用位址 read 或 archive |
 | 對話停下來等人按允許或回答問題 | `wait_done`、`wait_any`、`read` 都以非 0 回報，請到 Mira 回答 |
+| 背景 `wait_done` 和 Mira 的「做完沒回覆」通知（`completed_without_reply`）各來一次 | 是同一件完成，不是兩個子 session 做完；以 `wait_done` 的結果為準（它驗過完成標記），Mira 那則只代表一輪結束，收到後不用另外處理 |
 
 ## hook 與設定
 
@@ -72,7 +75,7 @@ Mira 是桌面 App，每個幫手是側欄裡的一個對話。`tools/platform_c
 
 - `runtime.autocompact_tokens` 傳不進去：開對話的指令沒有這個旗標，壓縮照 Mira 自己的設定。改 `workflow.yaml` 的壓縮門檻不會影響 Mira，要到 Mira 各 claude 帳號自己的設定改；健檢的 `mira-compact` 會比對兩邊。
 - Mira 沒有指令或 API 能寫入帳號設定，所以壓縮門檻、使用者層設定同步、照崗位固定帳號都不由程式套用，只能在 Mira 裡手動改。
-- 換手後，舊主派的幫手做完只會通知舊主。新主要靠 `wait_any` 或照 state.json 巡檢。
+- 換手後，舊主派的幫手做完只會通知舊主。新主要靠 `wait_any` 或照 sessions（交接檔或 `.yunstack/state/runtime.json`）巡檢。
 - 對還在跑的幫手 send，訊息會排隊；這時馬上 `wait_done`，可能先看到前一輪的完成標記。補派工作時用不同的 `--marker`。
 - antigravity 在 linked worktree 裡能不能自己 commit：未驗證，建議照樣用獨立完整複本。
 - 手機推播分不出「一輪做完」和「等人回答」：手機 App 只有任務提醒與背景通知兩個開關，也不會因為電腦正在用就不推；本機的 chat 指令只給本人視窗用，不能拿來改走聊天訊息推播。主 session 不需要人時就不要結束這一輪；人在電腦前時可以先關掉任務提醒。

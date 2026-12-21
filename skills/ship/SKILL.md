@@ -5,7 +5,7 @@ description: 一份規格做完後，依序跑審查、產生完成告知 HTML�
 
 # ship
 
-`<yunstack>` 指 yunstack 所在資料夾；在 yunstack repo 裡就是 `.`。`<規格>` 指這次的 `specs/<編號-名稱>`。
+`<yunstack>` 指 yunstack 所在資料夾；在 yunstack repo 裡就是 `.`。`<規格>` 指這次的 `specs/<編號-名稱>`。`<平台>` 指 `python <yunstack>/tools/platform_ctl.py`。
 
 ## 何時用
 
@@ -17,8 +17,8 @@ description: 一份規格做完後，依序跑審查、產生完成告知 HTML�
 
 ## 完成條件
 
-1. 指令：`python <yunstack>/tools/check_spec.py <規格> --stage post` 通過。自己再跑一次，不只看回報，避免只憑口頭摘要遺漏缺項；第 3 步處理完 `review.md` 後再跑一次（處理欄空白的 `important` 會被擋）。也在專案根目錄跑 `python <yunstack>/tools/run_checks.py`：每回合的 Stop hook 不跑 `verification.slow_checks`，ship 這裡全部跑，確保慢速檢查在合併前全過。
-2. 先跑 `python <yunstack>/tools/change_scope.py <base>`（`base` 同 review Skill 第 1 步），不論驗收方式一定跑，才能偵測敏感檔與實際改動範圍。照它印的 `acceptance:` 跑審查與結果驗收，不直接看 `review.acceptance`：設定是 `result` 但改動含可讀的程式碼或設定檔時，它印 `both`。有「不過」就退回 implement，附原文。
+1. 指令：`python <yunstack>/tools/check_spec.py <規格> --stage post` 通過。疊分支時加 `--base <下層分支>`。自己再跑一次，不只看回報，避免只憑口頭摘要遺漏缺項；第 3 步處理完 `review.md` 後再跑一次（處理欄空白的 `important` 會被擋）。也在專案根目錄跑 `python <yunstack>/tools/run_checks.py`：每回合的 Stop hook 不跑 `verification.slow_checks`，ship 這裡全部跑，確保慢速檢查在合併前全過。
+2. 先跑 `python <yunstack>/tools/change_scope.py <base>`（`base` 同 review Skill 第 1 步），不論驗收方式一定跑，才能偵測敏感檔與實際改動範圍。照它印的 `acceptance:` 跑審查與結果驗收，不直接看 `review.acceptance`：設定是 `result` 但改動含可讀的程式碼或設定檔時，它印 `both`。有「不過」就退回 implement，附原文；原本的實作 session 進 ship 時已回報驗收通過（見 dispatch），所以退回一律由 dispatch 另開新的實作 session。
    - `code`：只跑 review Skill。
    - `result`：不跑 review，只跑 blackbox-test Skill。
    - `both`：先跑 review，過了才跑 blackbox-test（結果驗收要開沙盒，比較貴）。
@@ -35,7 +35,7 @@ description: 一份規格做完後，依序跑審查、產生完成告知 HTML�
    - 停損（由 review_plan 判斷，照它印的 `kind` 走，不停下等人）：修正輪還在收斂（這輪 `important` 比上一輪少、沒有一條是上一輪修正帶出的）就再排修正輪；沒在收斂、上次完整審查後修正輪已 4 次，或完整審查到 `review.max_rounds` 還有沒處理的 `important`，就排收斂輪（先根因掃描整份改動，再派新開的審查員看整份改動；每份規格只有一次）。結果驗收退回後修好再送，也重跑第 2 步，review 照修正輪審。
    - 分流（收斂輪之後，`kind` 是「分流」）：剩下的 `important` 有任一條是 `reviewer_security` 報的、類別「安全」、或位置在 `review.sensitive_paths` 的檔案上，review_plan 印「停下等使用者」、結束碼 1：一定停下問使用者要修還是關掉（「關掉：<理由>（使用者定 <日期>）」），不自動放行。其餘印「可以合併」：處理欄寫「轉待辦：<一句話>」，完成告知列成已知限制，照樣往下合併；合併後在主幹把每條記進 `.yunstack/state.json` 的 `todos`（`text`、`from_spec`、`finding`）。改動碰到敏感檔但剩下那條不在敏感檔上，照樣轉待辦，合併仍走下方「等你測」。
 4. 完成報告看 `review.completion_report`（沒寫算 true）：三樣是白話總覽、`report.html`、使用者回 OK 時記下的 commit。
-   - true：先請「完成告知總覽」崗位（`.yunstack/roles.yaml` 的 `notifier_summary`）寫 `<規格>/overview.md`：用改前、改後對照，白話、簡潔。再跑 `python <yunstack>/tools/report.py <規格>`，預設存成 `<規格>/report.html`；要放別處加 `--out <檔案>`。「怎麼測、風險、怎麼還原」三區由它從 `proof.md`、`review.md` 產生，不另外寫。
+   - true：先請「完成告知總覽」崗位（`<平台> spawn --role notifier_summary --task <任務單> --worktree <資料夾>`）寫 `<規格>/overview.md`：用改前、改後對照，白話、簡潔；主 session 讀過、收下後用 `<平台> accept <位址>` 回報。再跑 `python <yunstack>/tools/report.py <規格>`，預設存成 `<規格>/report.html`；要放別處加 `--out <檔案>`。「怎麼測、風險、怎麼還原」三區由它從 `proof.md`、`review.md` 產生，不另外寫。
    - false：三樣都不做：不派 `notifier_summary`、不產 `report.html`、不記 OK 時的 commit，也不因為缺它們擋合併。
 5. 照下方合併門檻決定：已合併，或列進「等你測」並附完成告知路徑。
    - 使用者測完回 OK 時，執行 `python <yunstack>/tools/state_ctl.py approve <規格> <當下 commit>` 記下核准。

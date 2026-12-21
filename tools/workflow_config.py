@@ -54,7 +54,8 @@ DEFAULT_STOP_HOOK_FREQUENCY = "related"
 ALLOWED_MATURITIES = {"stable", "beta"}
 ALLOWED_REMOTE_MODES = {"local-only", "pr-workflow", "upstream-fork"}
 ALLOWED_RUNTIME_PLATFORMS = {"subagent", "herdr", "mira", "none"}  # none: no helpers, the main session works itself
-RUNTIME_KEYS = ("platform", "auto_handoff", "auto_trust_worktree", "autocompact_tokens")
+RUNTIME_KEYS = ("platform", "auto_handoff", "auto_trust_worktree", "autocompact_tokens",
+                "auto_archive", "auto_archive_keep")  # the last two are read by tools/session_archive.py
 WORKSPACE_KEYS = ("decisions_doc",)
 REMOVED_KEYS = {  # settings taken out; a config that still has one fails with this reason
     ("evidence_grade",): "只是標籤，沒有任何地方顯示或使用",
@@ -324,13 +325,20 @@ def preset_index() -> dict[str, Any]:
 
 
 def resolve_preset(name: str) -> str:
-    """Follow renames: a project still naming the old preset gets the new one."""
+    """Follow renames: a project still naming the old preset gets the new one. The optional `beta/` prefix is dropped
+ here, so every reader follows `beta/<old name>` the same way as `<old name>`."""
     renamed = preset_index()["renamed"]
     seen = set()
+    name = name.removeprefix("beta/")
     while name in renamed and name not in seen:
         seen.add(name)
-        name = renamed[name]
+        name = renamed[name].removeprefix("beta/")
     return name
+
+
+def model_template(engine: dict[str, Any], model: str) -> str:
+    """The full-name pattern of one short model name: `model_names` overrides the engine's `model_name`."""
+    return (engine.get("model_names") or {}).get(model) or engine.get("model_name") or ""
 
 
 def list_presets(presets_dir: Path | None = None) -> dict[str, list[str]]:
@@ -346,13 +354,30 @@ def list_presets(presets_dir: Path | None = None) -> dict[str, list[str]]:
     return {"stable": stable, "beta": beta, "user": user, "hidden": sorted(set(preset_index()["hidden"]) & builtin)}
 
 
+def preset_base(data: dict[str, Any], name: str) -> str:
+    """The preset that preset `name` builds on, from its file's settings: the one reading of `base:`. No key: its own
+ name (the factory built-in). Written but not a preset name in text (empty, false, 0, a list): ValueError."""
+    if "base" not in data:
+        return name
+    base = data["base"]
+    if base is None or (isinstance(base, str) and not base.strip()):
+        raise ValueError("base: 是空的（要寫一個 preset 名稱；想用原廠的同名 preset 當底就刪掉這一行）")
+    if not isinstance(base, str):
+        raise ValueError(f"base: 要是一個 preset 名稱（文字），讀到 {json.dumps(base, ensure_ascii=False)}"
+                         "（名稱是數字或 true 這類字就加雙引號；想用原廠的同名 preset 當底就刪掉這一行）")
+    return base
+
+
 def read_user_preset(name: str) -> tuple[str, dict[str, Any]]:
     """The one reader of a file in the user's presets folder: (text, settings), or ValueError naming the file and
- what to do (審查第 4 輪: unreadable, not UTF-8, bad YAML, root not a mapping all end here)."""
+ what to do (審查第 4 輪: unreadable, not UTF-8, bad YAML, root not a mapping, `base:` written but not a name all end
+ here). No `base` key at all is fine: the preset then builds on the factory built-in of its own name."""
     path = user_presets_dir() / f"{name}.yaml"
     try:
         text = path.read_text(encoding="utf-8")
-        return text, parse_yaml_text(text)
+        data = parse_yaml_text(text)
+        preset_base(data, name)
+        return text, data
     except (OSError, ValueError) as exc:  # UnicodeDecodeError and JSONDecodeError are ValueErrors
         raise ValueError(f"{path} 讀不了：{exc}。修好這個檔，或在設定面板 preset 管理刪掉它"
                          f"（用到它的專案先把 .yunstack/workflow.yaml 的 preset: 換成別的）") from exc
@@ -368,7 +393,8 @@ def load_preset(preset_name: str, presets_dir: Path | None = None, _seen: tuple[
             if clean_name in _seen:
                 raise ValueError(f"preset 的 base 繞成圈：{' → '.join((*_seen, clean_name))}")
             data = read_user_preset(clean_name)[1]
-            base = load_base(clean_name, str(data.pop("base", clean_name)), _seen)
+            base = load_base(clean_name, preset_base(data, clean_name), _seen)
+            data.pop("base", None)
             data.pop("preset", None)
             merged = deep_merge(base, data)
             merged["preset"] = clean_name
@@ -383,7 +409,7 @@ def load_base(preset_name: str, base_name: str, _seen: tuple[str, ...] = ()) -> 
  override (base is its own name) or the renamed copy of that built-in (the rename points back to it)."""
     resolved = resolve_preset(base_name)
     if base_name == preset_name or resolved == preset_name:
-        return _load_builtin(base_name, PRESETS_DIR)
+        return _load_builtin(base_name.removeprefix("beta/"), PRESETS_DIR)
     catalog = list_presets()
     if resolved.removeprefix("beta/") not in catalog["stable"] + catalog["beta"] + catalog["user"]:
         raise FileNotFoundError(  # the project's preset: is fine; the preset's own base is what went missing
@@ -608,9 +634,16 @@ def validate_config(cfg: dict[str, Any]) -> list[str]:
             f"runtime.platform 必須是 {sorted(ALLOWED_RUNTIME_PLATFORMS)}，收到：{runtime.get('platform')}"
         )
 
-    for key in ("auto_handoff", "auto_trust_worktree"):
+    for key in ("auto_handoff", "auto_trust_worktree", "auto_archive"):
         if key in runtime and not isinstance(runtime[key], bool):
             errors.append(f"runtime.{key} 必須是 true/false，收到：{runtime[key]!r}")
+    if "auto_archive_keep" in runtime:
+        keep = runtime["auto_archive_keep"]
+        if not _str_list(keep):
+            errors.append(f"runtime.auto_archive_keep 必須是崗位名稱清單（可為空 []），收到：{keep!r}")
+        elif unknown := [role for role in keep if role not in ROLE_NAMES]:
+            errors.append(f"runtime.auto_archive_keep 有 .yunstack/roles.yaml 沒有的崗位：{'、'.join(unknown)}"
+                          f"（可用：{', '.join(ROLE_NAMES)}）")
     tokens = runtime.get("autocompact_tokens")
     if "autocompact_tokens" in runtime and (
         isinstance(tokens, bool) or not isinstance(tokens, int) or tokens < MIN_AUTOCOMPACT_TOKENS

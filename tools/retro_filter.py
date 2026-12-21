@@ -39,6 +39,7 @@ from tools.cost import (collect_remote_usage, config_dirs as cost_config_dirs, m
                         render as render_cost, uncounted_engines)
 from tools.git_cmd import git_missing, run_git, state_path
 from tools.state_ctl import TODO_FIELDS, read_timeline_events, todo_lines
+from tools.state_store import read_state as read_store
 from tools.transcripts import (agy_transcript_files, default_agy_dirs, expand_projects, parse_time, project_key,
                                read_records, session_times, time_table, transcript_files, unreadable_lines)
 from tools.workflow_config import load_valid_config
@@ -269,13 +270,37 @@ COMMIT_GAP_RATIO = 0.2  # tool time and commit window differ by more than this s
 COMMIT_GAP_SECONDS = 600  # ... and by more than this: both have to hold for a warning
 
 
-def spec_commit_window(root: Path, spec_name: str) -> float | None:
-    """Seconds from the first to the last commit that touched specs/<spec>; None without git or with under two times."""
+def spec_commit_times(root: Path, spec_name: str) -> tuple[float, float] | None:
+    """(first, last) commit time of the commits that touched specs/<spec>; None without git or with under two times."""
     res = run_git(root, "log", "--format=%ct", "--", f"specs/{spec_name}")
     if res.returncode != 0:
         return None
     stamps = [int(word) for word in res.stdout.split() if word.isdigit()]
-    return float(max(stamps) - min(stamps)) if len(stamps) > 1 and max(stamps) > min(stamps) else None
+    return (float(min(stamps)), float(max(stamps))) if len(stamps) > 1 and max(stamps) > min(stamps) else None
+
+
+def spec_commit_window(root: Path, spec_name: str) -> float | None:
+    """Seconds from the first to the last commit that touched specs/<spec>; None without git or with under two times."""
+    times = spec_commit_times(root, spec_name)
+    return times[1] - times[0] if times else None
+
+
+def _subtract_intervals(intervals: list[tuple[float, float]],
+                        taken: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    """The parts of `intervals` outside every interval in `taken` (both merged first)."""
+    left = []
+    cuts = _merge_intervals(taken)
+    for start, end in _merge_intervals(intervals):
+        cursor = start
+        for cut_start, cut_end in cuts:
+            if cut_end <= cursor or cut_start >= end:
+                continue
+            if cut_start > cursor:
+                left.append((cursor, cut_start))
+            cursor = max(cursor, cut_end)
+        if cursor < end:
+            left.append((cursor, end))
+    return left
 
 
 def commit_gap_warning(total: float | None, commit: float | None) -> str | None:
@@ -286,7 +311,7 @@ def commit_gap_warning(total: float | None, commit: float | None) -> str | None:
         return None
     return (f"[WARN] 工具算的總經過時間 {_format_minutes(total)}，和這份規格的 commit 時間窗（第一個到最後一個 commit）"
             f"{_format_minutes(commit)} 差距超過 {COMMIT_GAP_RATIO:.0%} 且超過 {COMMIT_GAP_SECONDS // 60} 分鐘："
-            "兩個數字都列出，引用時對照第 6 節 commit 紀錄，不要只取其中一個")
+            "兩個數字都列出，引用時對照第 6 節 commit 紀錄，不要只取其中一個；時間點只記到一部分時，建議引用 commit 時間窗")
 
 
 def _rel_posix(path: Path, root: Path) -> str:
@@ -566,16 +591,10 @@ def compute_dev_time(
     # Collect transcript session spans for legacy fallback & total window estimation
     session_spans: dict[tuple[str, str], list[float]] = {}
     session_roles: dict[str, str] = {}
-    st_file = state_path(root)
-    if st_file.is_file():
-        try:
-            st_data = json.loads(st_file.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            st_data = {}
-        if isinstance(st_data, dict):
-            for s in st_data.get("sessions") or []:
-                if isinstance(s, dict) and isinstance(s.get("address"), str) and isinstance(s.get("role"), str):
-                    session_roles[s["address"]] = s["role"]
+    st_data, _ = read_store(root)  # sessions live in the runtime part (tools/state_store.py)
+    for s in (st_data.get("sessions") or []) if isinstance(st_data, dict) else []:
+        if isinstance(s, dict) and isinstance(s.get("address"), str) and isinstance(s.get("role"), str):
+            session_roles[s["address"]] = s["role"]
 
     transcript_role_hints: dict[str, str] = {}
     waiting: dict[Any, tuple[str, float]] = {}
@@ -649,11 +668,13 @@ def compute_dev_time(
     # Compute each of the 5 required buckets
     buckets: list[dict[str, Any]] = []
     known_total = 0.0
+    stage_intervals: dict[str, list[tuple[float, float]]] = {}
     for label, start_ev, end_ev in _PHASE_PAIRS:
         timed = _clip_intervals(_pair_events(events, start_ev, end_ev), start_ts, end_ts)
         seen = _clip_intervals(tool_spans.get(label, []), start_ts, end_ts)
         intervals = _merge_intervals([*timed, *seen])
         if intervals:
+            stage_intervals[label] = intervals
             sec = sum(e - s for s, e in intervals)
             known_total += sec
             buckets.append({
@@ -676,6 +697,7 @@ def compute_dev_time(
                     matched.append((s_ts, e_ts))
             merged = _clip_intervals(_merge_intervals(matched), start_ts, end_ts)
             if merged:
+                stage_intervals[label] = merged
                 sec = sum(e - s for s, e in merged)
                 known_total += sec
                 buckets.append({
@@ -686,7 +708,8 @@ def compute_dev_time(
                 })
                 continue
         if label == "實作" and (found := _worktree_estimate(root, spec_name, files or [], session_spans,
-                                                            transcript_role_hints, start_ts, end_ts)):
+                                                            transcript_role_hints, start_ts, end_ts,
+                                                            intervals_out=stage_intervals.setdefault(label, []))):
             sec, source = found
             known_total += sec
             buckets.append({"stage": label, "seconds": sec,
@@ -694,6 +717,17 @@ def compute_dev_time(
             continue
         sec, source = no_time(label, start_ev)
         buckets.append({"stage": label, "seconds": sec, "percent": sec, "source": source})  # 0 is 0%, unknown stays unknown
+
+    # 實作 is whatever the spec's sessions were doing that no other stage took: a main session that also ran the tests
+    # and waited for the reviewers spans all of it, so counting it whole put the shares far past 100%.
+    others = [span for label, spans in stage_intervals.items() if label != "實作" for span in spans]
+    for item in buckets:
+        if item["stage"] == "實作" and stage_intervals.get("實作") and others:
+            sec = sum(e - s for s, e in _subtract_intervals(stage_intervals["實作"], others))
+            known_total -= item["seconds"] - sec
+            item["seconds"] = sec
+            item["percent"] = round(sec / total_seconds * 100.0, 1) if total_seconds else None
+            item["source"] += "，扣掉和其他階段重疊的時間"
 
     return {
         "start_ts": start_ts,
@@ -706,7 +740,8 @@ def compute_dev_time(
 
 
 def _worktree_estimate(root: Path, spec_name: str, files: list[Any], session_spans: dict[tuple[str, str], list[float]],
-                       role_hints: dict[str, str], start_ts: float | None, end_ts: float | None) -> tuple[float, str] | None:
+                       role_hints: dict[str, str], start_ts: float | None, end_ts: float | None,
+                       intervals_out: list[tuple[float, float]] | None = None) -> tuple[float, str] | None:
     """Implementation time from the transcripts of the spec's worktree, for a session no dispatch tool opened."""
     keys = {project_key(path): path.name for path in spec_worktrees(root, spec_name)}
     mains = {session: path for session, part, path in files
@@ -719,6 +754,8 @@ def _worktree_estimate(root: Path, spec_name: str, files: list[Any], session_spa
             if any(_clip_intervals([tuple(span)], start_ts, end_ts)
                    for (s, _), span in session_spans.items() if s == session)]
     sources = "、".join(f"{keys[Path(path).parent.name]}/{Path(path).name}" for path in used)
+    if intervals_out is not None:
+        intervals_out.extend(merged)
     return sum(e - s for s, e in merged), f"由逐字稿推估（{sources}）"
 
 

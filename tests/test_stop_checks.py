@@ -343,3 +343,27 @@ class TestChangedFilesLeaveOutWorkspaces(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestRelatedRunnerFollowsChecks(unittest.TestCase):
+    """related mode runs the related tests with the runner the whole-suite check uses."""
+
+    def _select(self, checks):
+        from hooks.stop_checks import select_checks_for_turn
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = make_repo(Path(tmp) / "p", files={
+                "tools/__init__.py": "", "tests/__init__.py": "", "tools/alpha.py": "VAL = 1\n",
+                "tests/test_alpha.py": "from tools.alpha import VAL\ndef test_ok():\n    assert VAL == 1\n",
+            })
+            (repo / "tools" / "alpha.py").write_text("VAL = 1  # edited\n", encoding="utf-8")
+            return select_checks_for_turn(repo, {"stop_hook": True, "stop_hook_frequency": "related",
+                                                 "checks": checks})
+
+    def test_pytest_suite_runs_related_tests_with_pytest(self):
+        checks, full = self._select(["python -m pytest -q"])
+        self.assertEqual(checks, ["python -m pytest -q tests/test_alpha.py"])
+        self.assertFalse(full)
+
+    def test_unittest_suite_keeps_unittest(self):
+        checks, _ = self._select(["python -m unittest discover -s tests"])
+        self.assertEqual(checks, ["python -m unittest tests.test_alpha"])

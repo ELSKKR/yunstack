@@ -65,9 +65,38 @@ class TestEngines(unittest.TestCase):
     def test_agy_short_model_name_carries_the_effort(self):
         self.assertEqual(engine_argv(AGY, "carbon", "high", "go"), ["agy", "--model", "gemini-4-carbon-high", "-i", "go"])
 
+    def test_agy_helium_full_name_has_no_generation_number(self):  # agy models: gemini-helium-high
+        for effort in ("low", "medium", "high", "xhigh"):
+            self.assertEqual(engine_argv(AGY, "helium", effort, "go"),
+                             ["agy", "--model", f"gemini-helium-{effort}", "-i", "go"])
+
+    def test_shipped_antigravity_roles_only_name_listed_models(self):
+        from tools.workflow_config import parse_yaml_text
+        for path in sorted((REPO / "templates" / "roles").glob("*.yaml")):
+            for name, role in parse_yaml_text(path.read_text(encoding="utf-8"))["roles"].items():
+                for entry in role if isinstance(role, list) else [role]:
+                    if entry["engine"] == "antigravity":
+                        with self.subTest(file=path.name, role=name):
+                            self.assertIn(entry["model"], AGY["models"])
+
+    def test_a_removed_model_fails_naming_its_replacement(self):  # old roles.yaml still says hydrogen
+        role = {"engine": "antigravity", "model": "hydrogen", "effort": "high"}
+        for build in (lambda: engine_argv(AGY, "hydrogen", "high", "go"),
+                      lambda: plan_spawn("mira", "implementer", role, AGY, "t.md", ".")):
+            with self.assertRaisesRegex(PlatformError, "hydrogen.*helium"):
+                build()
+        bad = {**AGY, "removed_models": {"hydrogen": "argon"}}
+        self.assertTrue(any("removed_models" in e for e in validate_engine(bad, "antigravity")))
+
+    def test_model_names_must_be_templates_for_listed_models(self):
+        for bad in ("gemini-{model}", {"helium": "gemini-helium"}, {"argon": "gemini-{model}-{effort}"}):
+            with self.subTest(bad=bad):
+                errors = validate_engine({**AGY, "model_names": bad}, "antigravity")
+                self.assertTrue(any("model_names" in e for e in errors), errors)
+
     def test_engines_list_their_models_and_efforts(self):
         self.assertEqual(sorted(CLAUDE["models"]), ["fable", "haiku", "opus", "sonnet"])
-        self.assertEqual(sorted(AGY["models"]), ["carbon", "hydrogen", "neon"])
+        self.assertEqual(sorted(AGY["models"]), ["carbon", "helium", "neon"])
         self.assertNotIn("xhigh", AGY["models"]["carbon"])  # agy models has no gemini-4-carbon-xhigh
 
     def test_models_must_map_names_to_effort_lists(self):
@@ -343,8 +372,8 @@ def _git(root, *args):
     return subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True, text=True).stdout
 
 
-class TestSpawnRegisters(unittest.TestCase):
-    """a herdr spawn records name, account, role and start time in .yunstack/state.json."""
+class SpawnCase(unittest.TestCase):
+    """A git project with a valid state.json, roles and a task file; spawns go to a fake herdr."""
 
     def setUp(self):
         from tests.test_state_ctl import VALID
@@ -372,9 +401,15 @@ class TestSpawnRegisters(unittest.TestCase):
         return result, out.getvalue()
 
     def sessions(self):
-        return json.loads(self.state.read_text(encoding="utf-8"))["sessions"]
+        from tools.state_store import read_state
+        return read_state(self.root)[0]["sessions"]
+
+
+class TestSpawnRegisters(SpawnCase):
+    """a herdr spawn records name, account, role and start time in .yunstack/state.json."""
 
     def test_spawn_adds_the_session_and_keeps_the_rest(self):
+        before = self.state.read_bytes()
         code, out = self.spawn("--name", "impl-002")
         self.assertEqual(code, 0, out)
         added = self.sessions()[-1]
@@ -385,8 +420,10 @@ class TestSpawnRegisters(unittest.TestCase):
         self.assertLess(abs((dt.datetime.now(dt.timezone.utc) - started).total_seconds()), 300)
         self.assertEqual(self.sessions()[0]["address"], "implementer-001-login")
         from tools.state_ctl import validate_state
-        self.assertEqual(validate_state(json.loads(self.state.read_text(encoding="utf-8"))), [])
-        self.assertIn("state.json", out)
+        from tools.state_store import read_state
+        self.assertEqual(validate_state(read_state(self.root)[0]), [])
+        self.assertEqual(self.state.read_bytes(), before)  # registering never changes the version-controlled file
+        self.assertIn("runtime.json", out)
 
     def test_spawning_the_same_name_again_replaces_its_entry(self):
         self.spawn("--name", "impl-002")
@@ -420,20 +457,6 @@ class TestSpawnRegisters(unittest.TestCase):
                   "--task", "t.md", "--worktree", str(self.root)])
         self.assertEqual(len(self.sessions()), 1)
 
-    def test_missing_or_broken_state_does_not_stop_the_spawn(self):
-        for content in (None, "{not json"):
-            with self.subTest(content=content):
-                if content is None:
-                    self.state.unlink(missing_ok=True)
-                else:
-                    self.state.write_text(content, encoding="utf-8")
-                self.ran.clear()
-                code, out = self.spawn("--name", "impl-002")
-                self.assertEqual((code, len(self.ran)), (0, 1), out)
-                self.assertIn("沒登記", out)
-                if content is not None:
-                    self.assertEqual(self.state.read_text(encoding="utf-8"), content)
-
     def assert_not_registered(self, *extra):
         """The spawn ran and is reported as done (exit 0); state.json is untouched; no temp file is left."""
         before = self.state.read_bytes()
@@ -444,9 +467,12 @@ class TestSpawnRegisters(unittest.TestCase):
         self.assertNotIn("Traceback", out)
         self.assertEqual(self.state.read_bytes(), before)
         self.assertEqual(list(self.state.parent.glob("*.yunstack-tmp")), [])
+        self.assertEqual(list((self.state.parent / "state").glob("*.yunstack-tmp")), [])
 
     def test_state_with_bad_entries_does_not_crash_after_the_spawn(self):
-        """Review round 1 #3: a null session or a spec id that is not text used to raise after the spawn."""
+        """Review round 1 #3: a null session or a spec id that is not text used to raise after the spawn. Since 021
+ the spawn refuses such a state.json first; the state can still break between that check and the registration,
+ so registering itself is checked directly."""
         from tests.test_state_ctl import VALID
         for name, change in (("null session", lambda d: d["sessions"].append(None)),
                              ("number spec id", lambda d: d["specs"].insert(0, {"id": 5, "status": "todo", "depends_on": []})),
@@ -460,7 +486,14 @@ class TestSpawnRegisters(unittest.TestCase):
                 data = json.loads(json.dumps(VALID))
                 change(data)
                 self.state.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-                self.assert_not_registered()
+                before = self.state.read_bytes()
+                from tools.platform_ctl import register_session
+                out = register_session(self.root, "impl-002", "implementer", str(self.root), None, None)
+                self.assertIn("沒登記", out)
+                self.assertEqual(self.state.read_bytes(), before)
+                code, out = self.spawn("--name", "impl-002")
+                self.assertNotEqual(code, 0, out)
+                self.assertNotIn("Traceback", out)
 
     def test_spec_flag_must_name_a_spec_in_state(self):
         """Review round 2 #3 (REVIEW.md Standards 6): a wrong --spec fails before the session starts."""
@@ -475,9 +508,9 @@ class TestSpawnRegisters(unittest.TestCase):
                 self.assertIn("001-login", out)  # names the specs it knows
                 self.assertEqual(self.state.read_bytes(), before)
 
-    def test_spec_flag_without_a_readable_state_still_spawns(self):
-        """decisions.md: with no state.json to check against, --spec cannot be checked; the spawn goes on unregistered
- as says. An empty --spec is never a spec, so it fails either way."""
+    def test_spec_flag_without_a_readable_state_opens_nothing(self):
+        """021: with no readable state.json the spawn is refused whatever --spec says (it used to go on
+ unregistered). An empty --spec is never a spec, so it fails either way."""
         for content in (None, "{not json", "[]"):
             with self.subTest(content=content):
                 if content is None:
@@ -486,8 +519,9 @@ class TestSpawnRegisters(unittest.TestCase):
                     self.state.write_text(content, encoding="utf-8")
                 self.ran.clear()
                 code, out = self.spawn("--name", "impl-002", "--spec", "003-report")
-                self.assertEqual((code, len(self.ran)), (0, 1), out)
-                self.assertIn("沒登記", out)
+                self.assertNotEqual(code, 0, out)
+                self.assertEqual(self.ran, [], out)
+                self.assertIn("沒開 session", out)
                 self.ran.clear()
                 code, out = self.spawn("--name", "impl-002", "--spec", " ")
                 self.assertNotEqual(code, 0, out)
@@ -496,32 +530,31 @@ class TestSpawnRegisters(unittest.TestCase):
 
     def test_read_only_state_is_not_reported_as_a_failed_spawn(self):
         import stat
-        os.chmod(self.state, stat.S_IREAD)
+        from tools.state_store import read_state, runtime_path, write_runtime
+        write_runtime(self.root, read_state(self.root)[0])
+        runtime = runtime_path(self.root)
+        os.chmod(runtime, stat.S_IREAD)
         try:
             self.assert_not_registered()
         finally:
-            os.chmod(self.state, stat.S_IREAD | stat.S_IWRITE)  # before tearDown removes the folder
+            os.chmod(runtime, stat.S_IREAD | stat.S_IWRITE)  # before tearDown removes the folder
 
-    def test_stale_read_only_temp_file_is_not_reported_as_a_failed_spawn(self):
-        """Review round 2 #5: removing the leftover temp file can fail too; the spawn is still reported as done."""
+    def test_stale_read_only_temp_file_does_not_block_registering(self):
+        """Review round 2 #5 once had a leftover temp file fail the write; since 021 every write uses a temp file of
+ its own, so a leftover one is simply left alone."""
         import stat
-        temp = self.state.with_name(self.state.name + ".yunstack-tmp")
+        from tools.state_store import runtime_path
+        temp = runtime_path(self.root).with_name("runtime.json.yunstack-tmp")
+        temp.parent.mkdir(parents=True, exist_ok=True)
         temp.write_text("stale", encoding="utf-8")
         os.chmod(temp, stat.S_IREAD)
-        folder = self.state.parent
-        if os.name != "nt":  # POSIX deletes a read-only file; only a read-only folder keeps it (CI fix)
-            os.chmod(folder, stat.S_IREAD | stat.S_IEXEC)
-        before = self.state.read_bytes()
         try:
             code, out = self.spawn("--name", "impl-002")
         finally:
-            os.chmod(folder, stat.S_IRWXU)
-            os.chmod(temp, stat.S_IREAD | stat.S_IWRITE)
+            if temp.exists():  # POSIX may already have removed it; Windows keeps it read-only until tearDown
+                os.chmod(temp, stat.S_IREAD | stat.S_IWRITE)
         self.assertEqual((code, len(self.ran)), (0, 1), out)
-        self.assertIn("沒登記", out)
-        self.assertIn(temp.name, out)  # says which leftover to delete by hand
-        self.assertEqual(self.state.read_bytes(), before)
-
+        self.assertIn("已登記 impl-002", out)
 
 class TestTrustMainRepo(unittest.TestCase):
     """an agy spawned in a git worktree also gets the main repo on its trusted list,
@@ -673,6 +706,8 @@ class TestTaskFile(unittest.TestCase):
             (root / ".yunstack").mkdir()
             (root / ".yunstack" / "workflow.yaml").write_text("preset: personal-app\n", encoding="utf-8")
             (root / ".yunstack" / "roles.yaml").write_text(roles_yaml(VALID_ROLES), encoding="utf-8")
+            from tests.test_state_ctl import VALID
+            (root / ".yunstack" / "state.json").write_text(json.dumps(VALID, ensure_ascii=False), encoding="utf-8")
             (root / "empty.md").write_text(" \n", encoding="utf-8")
             for task, word in (("nope/task.md", "不存在"), ("empty.md", "空的")):
                 with self.subTest(task=task):
@@ -743,8 +778,10 @@ class TestWorktreeState(unittest.TestCase):
                             runner=lambda argv, env: ran.append(argv) or (0, "", ""))
             self.assertEqual(code, 0, out.getvalue())
             self.assertFalse((wt / ".yunstack" / "state.json").exists())
-            saved = json.loads(state_file.read_text(encoding="utf-8"))
+            from tools.state_store import read_state
+            saved = read_state(main_dir)[0]
             self.assertEqual([s["address"] for s in saved["sessions"]], ["impl-005"])
+            self.assertTrue((main_dir / ".yunstack" / "state" / "runtime.json").is_file())  # the main repo's, not wt's
 
             b_out = io.StringIO()
             with redirect_stdout(b_out):
@@ -1187,7 +1224,8 @@ class TestRemoteSessionResolution(unittest.TestCase):
                 runner=lambda argv, env: (0, "gem2/t12\n", ""),
             )
             self.assertEqual(code, 0, out)
-            saved = json.loads(state_file.read_text(encoding="utf-8"))
+            from tools.state_store import read_state
+            saved = read_state(root)[0]
             self.assertEqual(validate_state(saved), [])
             entry = next(s for s in saved["sessions"] if s["address"] == "impl-gem2")
             self.assertEqual(entry.get("machine"), "gem2")
@@ -1252,6 +1290,8 @@ class TestAgyMultiAccountSpawn(unittest.TestCase):
         (root / ".yunstack" / "workflow.yaml").write_text("preset: personal-app\n", encoding="utf-8")
         roles = {**VALID_ROLES, "implementer": {"engine": "antigravity", "model": "neon", "effort": "high"}}
         (root / ".yunstack" / "roles.yaml").write_text(roles_yaml(roles), encoding="utf-8")
+        from tests.test_state_ctl import VALID
+        (root / ".yunstack" / "state.json").write_text(json.dumps(VALID, ensure_ascii=False), encoding="utf-8")
         (root / "task.md").write_text("實作任務\n", encoding="utf-8")
         if with_accounts:
             (root / ".yunstack" / "accounts.local.yaml").write_text(
@@ -2016,9 +2056,9 @@ class TestUnifiedPlatformOutput(unittest.TestCase):
                 ["--platform=herdr", "spawn", "--role", "implementer", "--task", "task.md", "--worktree", str(root)],
                 runner=lambda argv, env: (0, "", ""),
             )
-            self.assertEqual(code_herdr, 0, out_herdr)
-            self.assertIn("沒登記", out_herdr)
-            self.assertIn("請手動寫", out_herdr)
+            self.assertEqual(code_herdr, 2, out_herdr)  # 021: herdr registers, so no state.json opens nothing
+            self.assertIn("沒開 session", out_herdr)
+            self.assertIn("state_ctl.py", out_herdr)
 
     def test_rotate_and_takeover_report_unified_manual_handoff_on_non_auto_rotate_platforms(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -2032,6 +2072,23 @@ class TestUnifiedPlatformOutput(unittest.TestCase):
                     rc_tk, out_tk = self._run_main(root, ["--platform", plat, "takeover"])
                     self.assertEqual(rc_tk, 0, out_tk)
                     self.assertIn("無法起新主，請使用者轉告", out_tk)
+
+    def test_rotate_on_a_feature_branch_hands_over_the_main_branchs_handoff(self):
+        """the main session sits on a feature branch; HANDOFF.md was committed on the main branch only."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_repo(Path(tmp) / "p", files={"README.md": "x\n"})
+            self._make_project(str(root), platform="none")
+            _git(root, "add", "-A")
+            _git(root, "commit", "-qm", "project")
+            (root / "HANDOFF.md").write_text("# 交接檔\n主幹寫的\n", encoding="utf-8")
+            _git(root, "add", "-A")
+            _git(root, "commit", "-qm", "handoff on main")
+            _git(root, "checkout", "-q", "-b", "feat/009-x", "HEAD~1")
+            self.assertFalse((root / "HANDOFF.md").exists())
+            code, out = self._run_main(root, ["--platform", "none", "rotate"])
+            self.assertEqual(code, 0, out)
+            self.assertIn(".yunstack/state/HANDOFF.md", out)
+            self.assertIn("主幹寫的", (root / ".yunstack" / "state" / "HANDOFF.md").read_text(encoding="utf-8"))
 
     def test_subagent_and_none_handle_wait_done_triage_auth_and_machines_uniformly(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -2155,7 +2212,9 @@ class MiraCase(unittest.TestCase):
         self.state.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
 
     def read_state(self):
-        return json.loads(self.state.read_text(encoding="utf-8"))
+        """state.json with its runtime part: sessions and the coordinator live in .yunstack/state/runtime.json."""
+        from tools.state_store import read_state
+        return read_state(self.root)[0]
 
     def add_session(self, name, key=None, role="reviewer_bugs"):
         data = self.read_state()
@@ -2214,6 +2273,13 @@ class TestMiraSpawn(MiraCase):
                 self.assertEqual(argv[argv.index("--agent") + 1], "antigravity")
                 self.assertEqual(argv[argv.index("--model") + 1], "gemini-4-neon")
                 self.assertEqual(argv[argv.index("--effort") + 1], "high")
+
+    def test_antigravity_helium_keeps_its_own_name_on_mira(self):
+        for model in ("helium", "gemini-helium-high"):
+            with self.subTest(model=model):
+                (argv,) = runs(plan_spawn("mira", "implementer", {"engine": "antigravity", "model": model, "effort": "high"},
+                                          AGY, "t.md", str(self.root)))
+                self.assertEqual(argv[argv.index("--model") + 1], "gemini-helium")
 
     def test_index_picks_the_listed_model(self):
         from unittest import mock
@@ -2629,6 +2695,419 @@ class TestMiraRotate(MiraCase):
         self.assertEqual(self.state.read_text(encoding="utf-8"), before)
 
 
+class TestMiraAccept(MiraCase):
+    """accept <address>: the main session says a sub-session's work passed; the settings decide archive or keep."""
+    REVIEWER = "reviewer_bugs-r1"
+    REVIEWER_KEY = "claude:rev-1"
+
+    def setUp(self):
+        super().setUp()
+        self.add_session(self.REVIEWER, self.REVIEWER_KEY)
+        self.mira.add(self.KEY, text="好")
+        self.mira.add(self.REVIEWER_KEY, text="好")
+
+    def settings(self, lines):
+        (self.root / ".yunstack" / "workflow.yaml").write_text(
+            f"preset: personal-app\nruntime:\n  platform: mira\n{lines}", encoding="utf-8")
+
+    def names(self):
+        return [s["address"] for s in self.read_state()["sessions"]]
+
+    def archived(self):
+        return [k for k, row in self.mira.rows.items() if row.get("archived")]
+
+    def changed(self):
+        return [v for v in self.mira.verbs() if v not in ("sessions", "history", "watch")]
+
+    def test_unwritten_settings_archive_every_role_and_drop_it_from_sessions(self):
+        for name, key in ((self.NAME, self.KEY), (self.REVIEWER, self.REVIEWER_KEY)):
+            with self.subTest(name=name):
+                code, out = self.run_main("accept", name)
+                self.assertEqual(code, 0, out)
+                self.assertIn("已封存", out)
+                self.assertIn(key, self.archived())
+                self.assertNotIn(name, self.names())
+        self.assertNotIn("stop", self.mira.verbs())
+        self.assertEqual(self.events(), ["implement_end", "review_end"])
+
+    def test_off_keeps_every_role_untouched_but_drops_it_and_records_the_end(self):
+        self.settings("  auto_archive: false\n")
+        self.mira.rows[self.KEY]["runState"] = "running"
+        for name in (self.NAME, self.REVIEWER):
+            code, out = self.run_main("accept", name)
+            self.assertEqual(code, 0, out)
+            self.assertIn("已保留", out)
+            self.assertIn("runtime.auto_archive", out)
+        self.assertEqual((self.names(), self.mira.calls), ([], []))
+        self.assertEqual(self.events(), ["implement_end", "review_end"])
+
+    def test_a_kept_role_stays_and_the_others_are_archived(self):
+        self.settings("  auto_archive_keep:\n    - reviewer_bugs\n")
+        code, out = self.run_main("accept", self.REVIEWER)
+        self.assertEqual(code, 0, out)
+        self.assertIn("reviewer_bugs", out)
+        self.assertEqual(self.run_main("accept", self.NAME)[0], 0)
+        self.assertEqual((self.archived(), self.names()), ([self.KEY], []))
+
+    def test_nothing_but_accept_archives_a_finished_session(self):
+        self.mira.add(self.KEY, text="報告\n== 任務完成 ==")
+        for args in (["wait_done", self.NAME], ["wait_any", "--bg"], ["read", self.NAME], ["send", self.NAME, "退回：補測試"]):
+            with self.subTest(args=args):
+                self.assertEqual(self.run_main(*args)[0], 0)
+        self.assertEqual((self.archived(), self.names()), ([], [self.NAME, self.REVIEWER]))
+
+    def test_mira_address_and_an_already_archived_conversation_work(self):
+        self.mira.rows[self.KEY]["archived"] = True
+        code, out = self.run_main("accept", self.KEY)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.changed(), [])
+        self.assertEqual(self.names(), [self.REVIEWER])
+
+    def test_failed_archive_keeps_the_session_and_can_be_redone(self):
+        def down(argv, env=None):
+            return (1, "", "host is not answering") if argv[2:4] == ["session", "archive"] else self.mira(argv, env)
+
+        code, out = self.run_main("accept", self.NAME, runner=down)
+        self.assertNotEqual(code, 0)
+        self.assertIn("host is not answering", out)
+        self.assertIn("accept", out)
+        self.assertIn(self.NAME, self.names())
+        self.assertEqual(self.events(), [])
+        self.assertEqual(self.run_main("accept", self.NAME)[0], 0)
+        self.assertNotIn(self.NAME, self.names())
+
+    def test_a_conversation_gone_from_mira_fails_and_says_how_to_drop_it(self):
+        del self.mira.rows[self.KEY]
+        code, out = self.run_main("accept", self.NAME)
+        self.assertNotEqual(code, 0)
+        self.assertIn("drop-session", out)
+        self.assertIn(self.NAME, self.names())
+
+    def test_only_registered_sub_sessions_are_touched(self):
+        self.mira.add("claude:users-own", text="我的對話")
+        for target in ("claude:users-own", "nobody", ""):
+            with self.subTest(target=target):
+                code, out = self.run_main("accept", target)
+                self.assertNotEqual(code, 0)
+                self.assertIn("sessions", out)
+        self.assertEqual(self.mira.calls, [])
+
+    def test_this_conversation_and_the_main_session_are_never_archived(self):
+        self.add_session("main", "claude:main-1", role="coordinator")
+        self.mira.add("claude:main-1", "running")
+        code, out = self.run_main("accept", self.NAME, env={"MIRASIM_SESSION_KEY": self.KEY})
+        self.assertNotEqual(code, 0)
+        self.assertEqual(self.run_main("takeover", env={"MIRASIM_SESSION_KEY": self.REVIEWER_KEY})[0], 0)
+        self.assertNotEqual(self.run_main("accept", self.REVIEWER, env={"MIRASIM_SESSION_KEY": ""})[0], 0)
+        self.assertNotEqual(self.run_main("accept", "main")[0], 0)
+        self.assertEqual((self.archived(), len(self.names())), ([], 3))
+
+    def test_this_conversation_is_refused_when_the_settings_keep_it_too(self):
+        before = self.state.read_text(encoding="utf-8")
+        for lines in ("  auto_archive: false\n", "  auto_archive_keep:\n    - implementer\n"):
+            self.settings(lines)
+            for args in (["accept", self.NAME], ["accept", self.KEY], ["--dry-run", "accept", self.NAME]):
+                with self.subTest(lines=lines, args=args):
+                    code, out = self.run_main(*args, env={"MIRASIM_SESSION_KEY": self.KEY})
+                    self.assertNotEqual(code, 0, out)
+                    self.assertIn("目前這個對話", out)
+                    self.assertEqual((self.state.read_text(encoding="utf-8"), self.events()), (before, []))
+
+    def test_bad_settings_or_state_change_nothing(self):
+        for lines in ("  auto_archive_keep:\n    - advizor\n", "  auto_archive: maybe\n"):
+            self.settings(lines)
+            for extra in ([], ["--platform=mira"]):
+                with self.subTest(lines=lines, extra=extra):
+                    code, out = self.run_main(*extra, "accept", self.NAME)
+                    self.assertNotEqual(code, 0)
+                    self.assertIn("runtime.auto_archive", out)
+        self.settings("")
+        good = self.state.read_text(encoding="utf-8")
+        for text in (b"{", b"\xff\xfe", b"[]"):
+            self.state.write_bytes(text)
+            self.assertNotEqual(self.run_main("accept", self.NAME)[0], 0)
+        self.state.unlink()
+        self.assertNotEqual(self.run_main("accept", self.NAME)[0], 0)
+        self.state.write_text(good, encoding="utf-8")
+        self.assertEqual(self.mira.calls, [])
+        self.assertEqual(self.names(), [self.NAME, self.REVIEWER])
+
+    def test_dry_run_says_what_would_happen_and_changes_nothing(self):
+        code, out = self.run_main("--dry-run", "accept", self.NAME)
+        self.assertEqual(code, 0, out)
+        self.assertIn("session archive", out)
+        self.settings("  auto_archive: false\n")
+        code, out = self.run_main("--dry-run", "accept", self.NAME)
+        self.assertEqual(code, 0, out)
+        self.assertIn("保留", out)
+        self.assertEqual((self.mira.calls, self.events(), len(self.names())), ([], [], 2))
+
+    def test_direct_archive_ignores_the_settings(self):
+        self.settings("  auto_archive: false\n  auto_archive_keep:\n    - implementer\n")
+        self.mira.rows[self.KEY]["runState"] = "running"
+        self.assertEqual(self.run_main("archive", self.NAME)[0], 0)
+        self.assertEqual(self.archived(), [self.KEY])
+
+    def test_works_from_a_linked_worktree(self):
+        tree = self.root / ".claude" / "worktrees" / "x"
+        _git(self.root, "worktree", "add", "-q", str(tree), "-b", "feat/x")
+        self.addCleanup(_git, self.root, "worktree", "remove", "--force", str(tree))
+        (tree / ".yunstack").mkdir(exist_ok=True)
+        (tree / ".yunstack" / "workflow.yaml").write_text("preset: personal-app\nruntime:\n  platform: mira\n", encoding="utf-8")
+        code, out = self.run_main("--project", str(tree), "accept", self.NAME)
+        self.assertEqual(code, 0, out)
+        self.assertNotIn(self.NAME, self.names())
+
+
+class AcceptCase(unittest.TestCase):
+    STATE = {"milestone": {"name": "m", "base_commit": "abc", "usage_baseline": "x"},
+             "mode": {"name": "default", "wake_at": None}, "assumptions": [],
+             "specs": [{"id": "011-demo", "status": "active", "depends_on": []}],
+             "sessions": [{"spec": "011-demo", "role": "implementer", "address": "impl-1", "branch": "feat/x"}],
+             "questions": [], "decisions": [], "next_step": "x"}
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        (self.root / ".yunstack").mkdir()
+        (self.root / ".yunstack" / "state.json").write_text(json.dumps(self.STATE), encoding="utf-8")
+        self.calls = []
+        self.fail_at = None
+
+    def run_main(self, platform, *args, runtime="", env=None):
+        from contextlib import redirect_stdout
+        from unittest import mock
+        (self.root / ".yunstack" / "workflow.yaml").write_text(
+            f"preset: personal-app\nruntime:\n  platform: {platform}\n{runtime}", encoding="utf-8")
+
+        def runner(argv, env):
+            self.calls.append(argv)
+            if argv[:2] == ["hc", "ls"]:
+                return 0, json.dumps([{"id": "t1", "name": "impl-1", "state": "live"}]), ""
+            return (3, "", "daemon is down") if argv[1] == self.fail_at else (0, "", "")
+
+        out = io.StringIO()
+        with redirect_stdout(out), mock.patch.dict(os.environ, {"HC_TERMINAL_ID": "", **(env or {})}):
+            code = main(["--project", str(self.root), *args], runner=runner)
+        return code, out.getvalue()
+
+    def names(self):
+        from tools.state_store import read_state
+        return [s["address"] for s in read_state(self.root)[0]["sessions"]]
+
+    def events(self):
+        from tools.state_ctl import read_timeline_events
+        return [e["event"] for e in read_timeline_events(self.root)]
+
+
+class TestAcceptOnOtherPlatforms(AcceptCase):
+    def test_herdr_labels_then_stops_the_terminal(self):
+        code, out = self.run_main("herdr", "accept", "impl-1")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.calls[1:], [["hc", "label", "t1", "archived=1"], ["hc", "kill", "t1"]])
+        self.assertEqual((self.names(), self.events()), ([], ["implement_end"]))
+
+    def test_herdr_kept_session_is_not_stopped_and_its_end_is_recorded(self):
+        for runtime in ("  auto_archive: false\n", "  auto_archive_keep: [implementer]\n"):
+            with self.subTest(runtime=runtime):
+                self.setUp()
+                code, out = self.run_main("herdr", "accept", "impl-1", runtime=runtime)
+                self.assertEqual(code, 0, out)
+                self.assertEqual((self.calls, self.names(), self.events()), ([], [], ["implement_end"]))
+
+    def test_herdr_failure_keeps_the_session(self):
+        for verb in ("label", "kill"):
+            with self.subTest(verb=verb):
+                self.fail_at = verb
+                code, out = self.run_main("herdr", "accept", "impl-1")
+                self.assertNotEqual(code, 0)
+                self.assertIn("daemon is down", out)
+                self.assertIn("[FAIL]", out)
+                self.assertEqual((self.names(), self.events()), (["impl-1"], []))
+
+    def test_herdr_never_stops_its_own_terminal(self):
+        for runtime in ("", "  auto_archive: false\n", "  auto_archive_keep: [implementer]\n"):
+            for hc_address in (None, "t1"):  # only a session opened on another machine has hc_address written
+                with self.subTest(runtime=runtime, hc_address=hc_address):
+                    self.setUp()
+                    if hc_address:
+                        state = json.loads(json.dumps(self.STATE))
+                        state["sessions"][0]["hc_address"] = hc_address
+                        (self.root / ".yunstack" / "state.json").write_text(json.dumps(state), encoding="utf-8")
+                    code, out = self.run_main("herdr", "accept", "impl-1", runtime=runtime, env={"HC_TERMINAL_ID": "t1"})
+                    self.assertNotEqual(code, 0, out)
+                    self.assertEqual([c for c in self.calls if c[1] != "ls"], [])
+                    self.assertEqual((self.names(), self.events()), (["impl-1"], []))
+
+    def test_subagent_only_drops_the_entry(self):
+        for runtime in ("", "  auto_archive: false\n"):
+            with self.subTest(runtime=runtime):
+                self.setUp()
+                code, out = self.run_main("subagent", "accept", "impl-1", runtime=runtime)
+                self.assertEqual(code, 0, out)
+                self.assertIn("沒有對話可封存", out)
+                self.assertEqual((self.calls, self.names()), ([], []))
+
+    def test_none_has_no_sub_session_and_still_exits_0(self):
+        code, out = self.run_main("none", "accept", "impl-1")
+        self.assertEqual(code, 0, out)
+        self.assertIn("沒有子 session", out)
+        self.assertEqual(self.calls, [])
+
+    def test_accept_needs_an_address(self):
+        from contextlib import redirect_stderr
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            self.run_main("mira", "accept")
+
+
+class TestMiraOldMainArchivesItself(MiraCase):
+    """takeover <new address>, run in the old main session: once the new one reported, the old one leaves the list."""
+    OLD, NEW = "claude:old-main", "claude:new-1"
+
+    def setUp(self):
+        super().setUp()
+        self.mira.add(self.OLD, "running")
+        self.mira.add(self.NEW, "running", spawnedFrom=self.OLD)
+        self.assertEqual(self.run_main("takeover", env={"MIRASIM_SESSION_KEY": self.NEW})[0], 0)
+
+    def wait(self, *args, runtime="", mine=None, runner=None):
+        (self.root / ".yunstack" / "workflow.yaml").write_text(
+            f"preset: personal-app\nruntime:\n  platform: mira\n{runtime}", encoding="utf-8")
+        return self.run_main("takeover", self.NEW, *args, runner=runner,
+                             env={"MIRASIM_SESSION_KEY": self.OLD if mine is None else mine})
+
+    def archived(self):
+        return [k for k, row in self.mira.rows.items() if row.get("archived")]
+
+    def test_confirmed_takeover_archives_the_old_one_without_stopping_this_command(self):
+        code, out = self.wait("--timeout", "900")
+        self.assertEqual(code, 0, out)
+        self.assertIn("可以退出", out)
+        self.assertEqual(self.archived(), [self.OLD])
+        self.assertNotIn("stop", self.mira.verbs())  # stopping its own turn would end this command before it archives
+        self.assertEqual(self.wait()[0], 0)  # archived already: still a success
+        self.assertEqual(self.mira.verbs().count("session archive"), 1)
+
+    def test_switched_off_or_coordinator_kept_stays(self):
+        for runtime, why in (("  auto_archive: false\n", "runtime.auto_archive 是 false"),
+                             ("  auto_archive_keep: [coordinator]\n", "coordinator")):
+            with self.subTest(runtime=runtime):
+                code, out = self.wait(runtime=runtime)
+                self.assertEqual(code, 0, out)
+                self.assertIn(why, out)
+                self.assertEqual(self.archived(), [])
+
+    def test_unconfirmed_takeover_archives_nothing_and_says_why(self):
+        data = self.read_state()
+        data["coordinator"]["mira_address"] = "claude:someone"
+        from tools.state_store import write_runtime
+        write_runtime(self.root, data)
+        for name, row, why in (("timeout", dict(state="running"), "還沒回報"), ("cut off", dict(error="limit"), "limit")):
+            with self.subTest(name):
+                self.mira.add(self.NEW, spawnedFrom=self.OLD, **row)
+                code, out = self.wait("--timeout", "20")
+                self.assertNotEqual(code, 0)
+                self.assertIn(why, out)
+                self.assertIn("沒封存", out)
+                self.assertEqual(self.archived(), [])
+
+    def test_a_conversation_that_did_not_open_the_new_one_is_never_archived(self):
+        self.mira.add("claude:users-own", text="我的對話")
+        for mine, row in (("claude:users-own", self.OLD), ("", self.OLD), (self.OLD, None), (self.NEW, self.OLD)):
+            with self.subTest(mine=mine, opened_by=row):
+                self.mira.add(self.NEW, "running", **({"spawnedFrom": row} if row else {}))
+                code, out = self.wait(mine=mine)
+                self.assertEqual(code, 0, out)
+                self.assertIn("沒封存", out)
+                self.assertIn("認不出", out)
+                self.assertEqual(self.archived(), [])
+
+    def test_failed_archive_is_non_zero_names_the_command_and_the_takeover_stands(self):
+        def down(argv, env=None):
+            return (1, "", "host is not answering") if argv[2:4] == ["session", "archive"] else self.mira(argv, env)
+
+        code, out = self.wait(runner=down)
+        self.assertNotEqual(code, 0)
+        self.assertIn("host is not answering", out)
+        self.assertIn(f"archive {self.OLD}", out)
+        self.assertIn("已接管", out)
+        self.assertEqual(self.archived(), [])
+        self.assertEqual(self.read_state()["coordinator"]["mira_address"], self.NEW)
+
+    def test_bad_settings_archive_nothing(self):
+        code, out = self.wait(runtime="  auto_archive_keep: [advizor]\n")
+        self.assertNotEqual(code, 0)
+        self.assertIn("advizor", out)
+        self.assertEqual(self.archived(), [])
+
+    def test_dry_run_says_it_would_archive(self):
+        code, out = self.run_main("--dry-run", "takeover", self.NEW, env={"MIRASIM_SESSION_KEY": self.OLD})
+        self.assertEqual(code, 0, out)
+        self.assertIn("封存", out)
+        self.assertEqual(self.archived(), [])
+
+
+class TestOldMainOnOtherPlatforms(unittest.TestCase):
+    def call(self, platform, answer, runtime="", mine="t1t1", fail_at=None):
+        from contextlib import redirect_stdout
+        from unittest import mock
+        calls = []
+
+        def runner(argv, env):
+            calls.append(argv)
+            if argv[1] == "get":
+                return 0, json.dumps(answer), ""
+            if argv[1] == fail_at:
+                return 3, "", "daemon is down"
+            return 0, "[]" if argv[1] == "ls" else "", ""
+
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / ".yunstack").mkdir()
+            (Path(tmp) / ".yunstack" / "workflow.yaml").write_text(
+                f"preset: personal-app\nruntime:\n  platform: {platform}\n{runtime}", encoding="utf-8")
+            out = io.StringIO()
+            with redirect_stdout(out), mock.patch.dict(os.environ, {"HC_TERMINAL_ID": mine}):
+                code = main(["--project", tmp, "takeover", "t1t2"], runner=runner)
+        return code, out.getvalue(), [c for c in calls if c[1] in ("label", "kill")]
+
+    TAKEN = {"address": "t1t2", "state": "live", "labels": {"takeover": "1"}, "parent": "t1t1"}
+
+    def test_herdr_labels_and_stops_the_old_terminal_after_the_report(self):
+        code, out, calls = self.call("herdr", self.TAKEN)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(calls, [["hc", "label", "t1t1", "archived=1"], ["hc", "kill", "t1t1"]])
+
+    def test_herdr_keeps_it_when_off_kept_unconfirmed_or_unknown(self):
+        cases = [("off", self.TAKEN, "  auto_archive: false\n", "t1t1", 0, "auto_archive"),
+                 ("kept", self.TAKEN, "  auto_archive_keep: [coordinator]\n", "t1t1", 0, "coordinator"),
+                 ("not reported", {**self.TAKEN, "labels": {}}, "", "t1t1", 1, "沒封存"),
+                 ("ended", {**self.TAKEN, "state": "finished"}, "", "t1t1", 1, "沒封存"),
+                 ("opened by someone else", {**self.TAKEN, "parent": "t9"}, "", "t1t1", 0, "認不出"),
+                 ("no parent", {**self.TAKEN, "parent": None}, "", "t1t1", 0, "認不出"),
+                 ("not in a terminal", self.TAKEN, "", "", 0, "認不出")]
+        for name, answer, runtime, mine, want, text in cases:
+            with self.subTest(name):
+                code, out, calls = self.call("herdr", answer, runtime, mine)
+                self.assertEqual((code, calls), (want, []), out)
+                self.assertIn(text, out)
+
+    def test_herdr_failure_is_non_zero_and_names_the_command(self):
+        for verb in ("label", "kill"):
+            with self.subTest(verb=verb):
+                code, out, _ = self.call("herdr", self.TAKEN, fail_at=verb)
+                self.assertNotEqual(code, 0)
+                self.assertIn("daemon is down", out)
+                self.assertIn("archive t1t1", out)
+
+    def test_subagent_and_none_cannot_archive_the_main_conversation(self):
+        for platform in ("subagent", "none"):
+            with self.subTest(platform=platform):
+                code, out, calls = self.call(platform, {})
+                self.assertEqual((code, calls), (0, []), out)
+                self.assertIn("封存不了", out)
+
+
 class TestMiraBadAnswers(MiraCase):
     """Every answer read from Mira: a wrong type is a [FAIL] with a non-zero exit, never a crash or a success."""
 
@@ -2726,6 +3205,175 @@ class TestSpawnHandoffWarning(TestSpawnRegisters):
                 self.assertEqual(code, 0, out)
                 self.assertNotIn("state_ctl.py handoff", out)
                 self.assertTrue(self.ran, out)
+
+
+class TestConcurrentDispatch(SpawnCase):
+    """021: spawns, accept, seen turns and a takeover at the same moment in real processes all keep their change."""
+
+    SPAWN = ("from tools.platform_ctl import main\n"
+             "buf = io.StringIO()\n"
+             "with contextlib.redirect_stdout(buf):\n"
+             "    code = main(['--project', str(root), '--platform', 'herdr', 'spawn', '--role', 'implementer',\n"
+             "                 '--task', '.tmp/task.md', '--worktree', str(root), '--name', NAME],\n"
+             "                runner=lambda argv, env: (0, '', ''))\n"
+             "out = buf.getvalue()")
+
+    def test_spawns_at_once_all_stay_registered(self):
+        from tests.test_state_store import run_together
+        before = [s["address"] for s in self.sessions()]
+        names = [f"impl-{i}" for i in range(6)]
+        results = run_together(self.root, [self.SPAWN.replace("NAME", repr(n)) for n in names])
+        self.assertTrue(all("已登記" in r["out"] for r in results), results)
+        self.assertEqual(sorted(s["address"] for s in self.sessions()), sorted(before + names))
+
+    def test_register_accept_seen_and_takeover_at_once_all_stay(self):
+        from tests.test_state_store import run_together
+        from tools.state_store import read_state, write_runtime
+        data = read_state(self.root)[0]
+        data["sessions"].append({"spec": "001-login", "role": "reviewer_bugs", "address": "watch-1",
+                                 "branch": "feat/001-login", "mira_address": "claude:w-1"})
+        write_runtime(self.root, data)
+        gone = data["sessions"][0]["address"]
+        names = [f"impl-{i}" for i in range(4)]
+        bodies = [self.SPAWN.replace("NAME", repr(n)) for n in names]
+        bodies.append("from tools.platform_ctl import main\n"
+                      "buf = io.StringIO()\n"
+                      "with contextlib.redirect_stdout(buf):\n"
+                      f"    main(['--project', str(root), '--platform', 'subagent', 'accept', {gone!r}])\n"
+                      "out = buf.getvalue()")
+        bodies.append("from tools import platform_ctl\n"
+                      "platform_ctl._mark_seen(root, {'claude:w-1': 'turn-9'})\nout = 'seen'")
+        bodies.append("from tools import platform_ctl\n"
+                      "platform_ctl._update_state(root, lambda d: d.update(coordinator={'mira_address': 'claude:new',"
+                      " 'taken_over_at': 't'}))\nout = 'took over'")
+        results = run_together(self.root, bodies)
+        self.assertIn("驗收通過", results[4]["out"], results)
+        now = read_state(self.root)[0]
+        addresses = [s["address"] for s in now["sessions"]]
+        self.assertNotIn(gone, addresses)
+        self.assertTrue(set(names) | {"watch-1"} <= set(addresses), addresses)
+        self.assertEqual(next(s for s in now["sessions"] if s["address"] == "watch-1").get("mira_seen"), "turn-9")
+        self.assertEqual(now["coordinator"]["mira_address"], "claude:new")
+
+    def test_a_lock_that_never_frees_leaves_the_spawn_done_but_unregistered(self):
+        from unittest import mock
+        from tests.test_state_store import hold_lock, stop
+        from tools import state_store
+        holder = hold_lock(self.root)
+        try:
+            with mock.patch.object(state_store, "LOCK_TIMEOUT", 0.3):
+                code, out = self.spawn("--name", "impl-9")
+        finally:
+            stop(holder)  # before tearDown: Windows cannot delete a lock file another process holds
+        self.assertEqual((code, len(self.ran)), (0, 1), out)  # the session was opened: not a failed spawn
+        self.assertIn("沒登記 impl-9", out)
+        self.assertIn("輪不到", out)  # why
+        self.assertIn("runtime.json", out)  # where to add it by hand
+        self.assertNotIn("已登記", out)
+        from tools.platform_ctl import register_session
+        with mock.patch.object(state_store, "LOCK_TIMEOUT", 0.3):
+            holder = hold_lock(self.root)
+            try:
+                out = register_session(self.root, "impl-m", "implementer", str(self.root), None, None,
+                                       mira_address="claude:m-1")
+            finally:
+                stop(holder)
+        self.assertIn("mira_address claude:m-1", out)  # what accept needs to find it later
+
+
+class TestSpawnNeedsState(SpawnCase):
+    """021: on platforms that register (herdr, mira) a spawn without a readable state.json opens nothing."""
+
+    def check_refused(self, content, platform):
+        if content is None:
+            self.state.unlink(missing_ok=True)
+        else:
+            self.state.write_text(content, encoding="utf-8")
+        self.ran.clear()
+        mira = FakeMira()
+        out = io.StringIO()
+        from contextlib import redirect_stdout
+        with redirect_stdout(out):
+            code = main(["--project", str(self.root), "--platform", platform, "spawn", "--role", "implementer",
+                         "--task", ".tmp/task.md", "--worktree", str(self.root), "--name", "impl-002"],
+                        runner=lambda argv, env=None, stdin_text=None: self.ran.append(argv) or mira(argv)
+                        if platform == "mira" else self.ran.append(argv) or (0, "", ""))
+        out = out.getvalue()
+        self.assertNotEqual(code, 0, out)
+        self.assertEqual(self.ran, [], out)
+        self.assertIn("[FAIL]", out)
+        self.assertIn("沒開", out)
+        self.assertNotIn("Traceback", out)
+        return out
+
+    def test_missing_state_names_the_init_command(self):
+        for platform in ("herdr", "mira"):
+            with self.subTest(platform=platform):
+                out = self.check_refused(None, platform)
+                self.assertIn("state_ctl.py", out)
+                self.assertIn(" init --project", out)
+                self.assertFalse(self.state.exists())
+
+    def test_broken_state_names_the_file_to_fix(self):
+        for platform in ("herdr", "mira"):
+            for content in ("{not json", "[]", json.dumps({"specs": 5})):
+                with self.subTest(platform=platform, content=content):
+                    out = self.check_refused(content, platform)
+                    self.assertIn("state.json", out)
+                    self.assertEqual(self.state.read_text(encoding="utf-8"), content)
+
+    def test_broken_runtime_names_that_file(self):
+        from tools.state_store import runtime_path
+        runtime = runtime_path(self.root)
+        runtime.parent.mkdir(parents=True, exist_ok=True)
+        runtime.write_text("{half", encoding="utf-8")
+        out = self.check_refused(self.state.read_text(encoding="utf-8"), "herdr")
+        self.assertIn("runtime.json", out)
+
+    def test_preview_warns_and_other_platforms_are_not_blocked(self):
+        self.state.unlink()
+        from contextlib import redirect_stdout
+        for args, want in ((["--platform", "subagent", "spawn"], 0), (["--platform", "herdr", "--dry-run", "spawn"], 0),
+                           (["--platform", "mira", "--dry-run", "spawn"], 0)):
+            with self.subTest(args=args):
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    code = main(["--project", str(self.root), *args, "--role", "implementer", "--task", ".tmp/task.md",
+                                 "--worktree", str(self.root)], runner=lambda argv, env: (0, "", ""))
+                self.assertEqual(code, want, out.getvalue())
+                if "--dry-run" in args:  # the preview opens nothing but says the real run would refuse
+                    self.assertIn("正式執行會拒絕", out.getvalue())
+
+
+class TestAcceptPreviewMatches(AcceptCase):
+    """021: `--dry-run accept` names the same target and refuses for the same reason as accept,
+ and only looks things up."""
+
+    def test_preview_names_the_terminal_accept_archives(self):
+        code, preview = self.run_main("herdr", "--dry-run", "accept", "impl-1")
+        self.assertEqual(code, 0, preview)
+        self.assertIn("hc label t1 archived=1", preview)
+        self.assertIn("hc kill t1", preview)
+        self.assertEqual([c[:2] for c in self.calls], [["hc", "ls"]])  # a lookup only
+        self.assertEqual((self.names(), self.events()), (["impl-1"], []))
+        self.calls.clear()
+        code, out = self.run_main("herdr", "accept", "impl-1")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.calls[1:], [["hc", "label", "t1", "archived=1"], ["hc", "kill", "t1"]])
+
+    def test_preview_refuses_this_very_terminal_like_accept(self):
+        for runtime in ("", "  auto_archive: false\n"):
+            with self.subTest(runtime=runtime):
+                self.setUp()
+                env = {"HC_TERMINAL_ID": "t1"}
+                code, preview = self.run_main("herdr", "--dry-run", "accept", "impl-1", runtime=runtime, env=env)
+                code2, real = self.run_main("herdr", "accept", "impl-1", runtime=runtime, env=env)
+                self.assertNotEqual(code, 0, preview)
+                self.assertNotEqual(code2, 0, real)
+                self.assertIn("不封存", preview)
+                self.assertEqual(preview, real)
+                self.assertEqual([c for c in self.calls if c[1] != "ls"], [])
+                self.assertEqual((self.names(), self.events()), (["impl-1"], []))
 
 
 if __name__ == "__main__":
